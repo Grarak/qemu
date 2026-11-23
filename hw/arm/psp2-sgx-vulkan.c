@@ -1019,7 +1019,8 @@ bool psp2_sgx_vulkan_draw(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **er
             return false;
         }
     }
-    if (draw->viewport[2] <= 0 || draw->viewport[3] <= 0 || draw->viewport[4] < 0 ||
+    /* A negative height flips y (Vulkan 1.1, VK_KHR_maintenance1). */
+    if (draw->viewport[2] <= 0 || draw->viewport[3] == 0 || draw->viewport[4] < 0 ||
         draw->viewport[5] > 1 || draw->viewport[4] > draw->viewport[5] ||
         (uint64_t)draw->scissor[0] + draw->scissor[2] > vk->frame_width ||
         (uint64_t)draw->scissor[1] + draw->scissor[3] > vk->frame_height) {

@@ -411,9 +411,14 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
     }
     memset(s->ta_sa, 0, sizeof(s->ta_sa));
     uint32_t secondary = state[7], primary = state[9];
-    if (!sgx_run_pds(s, (secondary & 0x7ffffff) << 4, secondary >> 27,
+    /* Word 8's BASEADD_SEC_MSB and BASEADD_PRIM_MSB are the addresses' bit 31. */
+    uint32_t secondary_va = (secondary & 0x7ffffff) << 4 |
+                            (state[8] & 0x4000 ? 0x80000000u : 0);
+    uint32_t primary_va = (primary & 0x7ffffff) << 4 |
+                          (state[8] & 0x2000 ? 0x80000000u : 0);
+    if (!sgx_run_pds(s, secondary_va, secondary >> 27,
                      0, 0, 0, 0, 0, false, false, secondary_task, NULL) ||
-        !sgx_run_pds(s, (primary & 0x7ffffff) << 4, primary >> 27,
+        !sgx_run_pds(s, primary_va, primary >> 27,
                      0, 0, 0, 0, 0, false, false, task, &pixel) ||
         secondary_task[3] > 1 || task[3] != 1 || s->ta_failed) {
         qemu_log_mask(LOG_GUEST_ERROR,
@@ -487,12 +492,16 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
         }
         fragment[n] = (uint64_t)hi << 32 | lo;
     }
-    /* Offset and scale for x, y and z. Only the observed orientation is supported. */
+    /*
+     * Offset and scale for x, y and z. The shell's y scale is negative (y up); Mesa's
+     * gallium driver renders to textures with a positive one (y down), which the host
+     * takes as a negative viewport height (Vulkan 1.1). A mirrored x is not supported.
+     */
     memcpy(viewport, state + 12, sizeof(viewport));
     if (!viewport[1] || !viewport[3] || !viewport[5]) {
         RASTER_REJECT(s, draw, "zero viewport scale");
     }
-    if (!(viewport[1] > 0) || !(viewport[3] < 0) || !(viewport[5] >= 0)) {
+    if (!(viewport[1] > 0) || !(viewport[5] >= 0)) {
         RASTER_REJECT(s, draw, "unsupported viewport orientation");
     }
     /*
@@ -504,9 +513,18 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
     double depth_min = (double)viewport[4] - viewport[5];
     double depth_max = (double)viewport[4] + viewport[5];
     bool beyond = false;
+    /*
+     * A depth range beyond [0, 1], such as gallium's blitter's scale 1 and offset 0
+     * (z already a depth), exceeds the host's. The depth is then computed here and
+     * the host given the unit range: z' = depth * w. That is exact while every
+     * vertex's depth lies in [0, 1] and within the TA's -w <= z <= w, as depth is
+     * linear across a primitive and neither side clips it.
+     */
+    const bool own_depth = !(depth_min >= 0 && depth_max <= 1);
 
-    if (!(depth_min >= 0 && depth_max <= 1)) {
-        RASTER_REJECT(s, draw, "viewport depth range outside [0, 1]");
+    if (own_depth) {
+        depth_min = 0;
+        depth_max = 1;
     }
     positions = g_new(float, vertices * 4);
     index = g_new(uint32_t, vertices * 3);
@@ -534,7 +552,16 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
             RASTER_REJECT(s, draw, "non-positive clip W under a wider viewport range");
         }
         beyond |= fabs(p[0]) > p[3] || fabs(p[1]) > p[3];
-        positions[n * 4 + 2] = ((double)p[2] + p[3]) / 2;
+        if (own_depth) {
+            double depth = viewport[4] + (double)viewport[5] * p[2] / p[3];
+
+            if (!(depth >= 0 && depth <= 1) || fabs(p[2]) > p[3]) {
+                RASTER_REJECT(s, draw, "depth outside [0, 1] under a wider viewport range");
+            }
+            positions[n * 4 + 2] = depth * p[3];
+        } else {
+            positions[n * 4 + 2] = ((double)p[2] + p[3]) / 2;
+        }
         if (point_sizes) {
             memcpy(&point_sizes[n], outputs + vertex_layout.point_size - 4, sizeof(float));
             if (!isfinite(point_sizes[n]) || !(point_sizes[n] > 0)) {
@@ -549,19 +576,6 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
                        layout_lanes(&vertex_layout, set) * sizeof(float));
             }
         }
-    }
-    /*
-     * The host also clips x and y to the viewport, where the TA clips only at its
-     * guard band. Both keep the
-     * same pixels unless geometry beyond the viewport meets scissored pixels the
-     * viewport does not cover.
-     */
-    if (beyond &&
-        !((double)viewport[0] - viewport[1] <= scissor[0] &&
-          (double)viewport[0] + viewport[1] >= (double)scissor[0] + scissor[2] &&
-          (double)viewport[2] + viewport[3] <= scissor[1] &&
-          (double)viewport[2] - viewport[3] >= (double)scissor[1] + scissor[3])) {
-        RASTER_REJECT(s, draw, "geometry beyond a viewport inside the scissor");
     }
     if (primitive == 1 || primitive == 2) {
         /*
@@ -610,6 +624,33 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
     if (!indices) {
         return true;
     }
+    /*
+     * The host clips x and y to its viewport, the TA only at its guard band.
+     * When geometry reaches
+     * beyond the guest viewport, the host viewport becomes the scissor rectangle,
+     * which bounds every pixel the draw can write, and each position moves by the
+     * linear map that keeps its device coordinates:
+     *   x' = (2 (xoffset - x0) / width - 1) w + 2 xscale / width x,
+     * the same for y. W is kept, so clipping at the host viewport is clipping at the
+     * scissor and interpolation is unchanged. Host y runs from y0 over a height with
+     * the sign of the guest's y scale, as the guest viewport's own does.
+     */
+    double host_x = (double)viewport[0] - viewport[1], host_width = (double)viewport[1] * 2;
+    double host_y = (double)viewport[2] - viewport[3], host_height = (double)viewport[3] * 2;
+
+        host_x = scissor[0];
+        host_width = scissor[2];
+        host_y = viewport[3] > 0 ? scissor[1] : (double)scissor[1] + scissor[3];
+        host_height = viewport[3] > 0 ? (double)scissor[3] : -(double)scissor[3];
+        for (unsigned n = 0; n < vertices; n++) {
+            float *p = positions + n * 4;
+            const double w = p[3];
+
+            p[0] = (2 * ((double)viewport[0] - host_x) / host_width - 1) * w +
+                   2 * (double)viewport[1] / host_width * p[0];
+            p[1] = (2 * ((double)viewport[2] - host_y) / host_height - 1) * w +
+                   2 * (double)viewport[3] / host_height * p[1];
+        }
     if (!sgx_fragment_compile(fragment, (task[0] >> 4) & 0xfffff, &interface, &program, &err)) {
         /* A PHAS successor is an absolute instruction index, so say where this window starts. */
         qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: raster draw %u fragment task %08x base %u "
@@ -637,8 +678,7 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
         .stencil_ref = state[1] & 0xff,
         /* Evaluated in double precision and rounded to float once. */
         .viewport = {
-            (double)viewport[0] - viewport[1], (double)viewport[2] + viewport[3],
-            (double)viewport[1] * 2, -(double)viewport[3] * 2, depth_min, depth_max,
+            host_x, host_y + host_height, host_width, -host_height, depth_min, depth_max,
         },
         .scissor = { scissor[0], scissor[1], scissor[2], scissor[3] },
         .vertices = vertices,

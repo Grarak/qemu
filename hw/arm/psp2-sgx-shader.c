@@ -1374,9 +1374,12 @@ static const FragmentHalfAdd fragment_half_adds[] = {
  * from source 1's. GL's ONE is a complemented ZERO. SOP2 selects its alpha
  * factors apart; SOPWM's selectors
  * scale all four channels, which alpha-only writes need.
- * alpha-only writes. Doubled or offset selectors, SOPWM's MINSRC1A1MSRC2A,
- * source complements, negated alpha, repeats, partial write masks, MIN and MAX
- * are not modelled.
+ * When the sources are swapped, source 1 is the target, so
+ * each selector's source and destination factors trade places. ADSTMOD negates
+ * the alpha result, which can turn a subtraction the
+ * wrong way round into the other one. Doubled or offset selectors, SOPWM's
+ * MINSRC1A1MSRC2A, source complements, a negated sum, the saturated alpha on
+ * the target, repeats, partial SOP2 write masks, MIN and MAX are not modelled.
  */
 static bool frag_blend_decode(uint64_t insn, SgxBlend *blend, Error **errp)
 {
@@ -1415,9 +1418,9 @@ static bool frag_blend_decode(uint64_t insn, SgxBlend *blend, Error **errp)
         op[0] = (hi >> 20) & 3;
         op[1] = (hi >> 9) & 3;
     } else {
-        /* SRC1MOD, ASRC1MOD and ADSTMOD. */
-        if (lo & 0x0010c000) {
-            error_setg(errp, "SOP2 source complement or negated alpha not modelled");
+        /* SRC1MOD and ASRC1MOD; ADSTMOD negates only a subtraction. */
+        if ((lo & 0x00108000) || ((lo & 0x4000) && !(lo & 0x10000))) {
+            error_setg(errp, "SOP2 source complement or negated sum not modelled");
             return false;
         }
         select[0] = sop2_color[(hi >> 6) & 7];
@@ -1432,9 +1435,14 @@ static bool frag_blend_decode(uint64_t insn, SgxBlend *blend, Error **errp)
         op[1] = (lo >> 16) & 3;
     }
     for (unsigned k = 0; k < 4; k++) {
-        if (select[k] == UINT8_MAX || (complement[k] && select[k] > 8)) {
+        if (select[k] == UINT8_MAX || (complement[k] && select[k] > 8) ||
+            (swapped && select[k] > 8)) {
             error_setg(errp, "%s factor selectors %08x not modelled", name, hi);
             return false;
+        }
+        /* SRC_COLOR and DST_COLOR, SRC_ALPHA and DST_ALPHA trade places. */
+        if (swapped && select[k] != 0) {
+            select[k] ^= select[k] == 2 || select[k] == 4 ? 6 : 14;
         }
     }
     /* ADD and SUB are VK_BLEND_OP_ADD and VK_BLEND_OP_SUBTRACT. */
@@ -1449,7 +1457,8 @@ static bool frag_blend_decode(uint64_t insn, SgxBlend *blend, Error **errp)
         .color_op = op[0] && swapped ? 2 : op[0],
         .src_alpha = select[swapped ? 3 : 2] + complement[swapped ? 3 : 2],
         .dst_alpha = select[swapped ? 2 : 3] + complement[swapped ? 2 : 3],
-        .alpha_op = op[1] && swapped ? 2 : op[1],
+        /* A negated subtraction is the subtraction the other way round. */
+        .alpha_op = op[1] && swapped != !!(lo & 0x4000) ? 2 : op[1],
         .write_mask = wm ? (hi >> 11) & 15 : 15,
     };
     return true;

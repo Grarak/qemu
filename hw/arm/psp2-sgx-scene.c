@@ -900,7 +900,12 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
             ((state[1] >> 25) & 7) > 1 ||
             state[2] ||
             ((state[1] & 0x100) && state[3] >> 28) ||
-            (state[4] & ~0x00100000u) != 0x00c00200 ||
+            /*
+             * The back words apply to back-facing primitives, which the host
+             * raster draws with the front words. That is exact when they are
+             */
+            ((state[4] & ~0x00100000u) != 0x00c00200 &&
+             (state[4] != state[1] || state[5] != state[2] || state[6] != state[3])) ||
             state[5] || state[6] != 0x0e000000 ||
             /*
              * PDSSTATEPTR's middle word is the pixel DMS information, which libgxm
@@ -908,11 +913,11 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
              * words. PIXELSIZE, PDSTASKSIZE,
              * SECATTRSIZE and USETASKSIZE size and batch per-pixel work; the host
              * raster runs the PDS and USE programs directly and needs none of
-             * them. PDSPARTIAL is unobserved, and the BASEADD_SEC_MSB and
-             * BASEADD_PRIM_MSB flags would put a PDS program at 2 GiB or above,
-             * where the raster does not look.
+             * them. PDSPARTIAL is unobserved. BASEADD_SEC_MSB and
+             * BASEADD_PRIM_MSB (bits 14 and 13) are bit 31 of the secondary and
+             * primary PDS addresses, for heaps above 2 GiB.
              */
-            (state[8] & 0x04006000) ||
+            (state[8] & 0x04000000) ||
             state[18] || !layout_ok || (textured && state[22] != 1) ||
             /*
              * MTECTRL sets WCLAMPEN (bit 15) and CULLMODE (bits 1..0:
@@ -1368,6 +1373,15 @@ static bool sgx_scene_reclaim(Psp2Sgx *s, SgxScene *scene, const char **failure)
      * ALLOC 1, observed in a boot. The pool and page link checks below tie the scene
      * to the loaded list instead.
      */
+    /*
+     * EUR_CR_DPM_3D_DEALLOCATE's ENABLE (bit 1) and GLOBAL (bit 0) clear: the render
+     * returns no pages, which stay allocated in the table. A driver that renders so
+     * relinks its free list itself before the next render loads it.
+     */
+    if (!(s->regs[0x63c / 4] & 3)) {
+        scene->owned = 0;
+        return true;
+    }
     *failure = "3D context";
     if ((s->regs[0x63c / 4] & 3) != 3) {
         return false;
