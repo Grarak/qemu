@@ -667,6 +667,7 @@ static void psp2_init(MachineState *machine)
     psp2_add_dmacs(sysmem, pic);
     /* After the DMACs: SceAudio's samples reach the mixer as DMAC4 writes. */
     psp2_add_audio(sysmem, pic);
+    psp2_add_camera(sysmem, pic);
     psp2_add_display(sysmem, pic);
     psp2_add_sgx(sysmem, pic);
     /*

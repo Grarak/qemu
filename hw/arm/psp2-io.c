@@ -2259,6 +2259,57 @@ bool psp2_pervasive_dsi_clocked(int head)
            !qatomic_read(&p->regs[(pll + 0x08) / 4]);
 }
 
+#define PSP2_PERVASIVE_CSI_RESET  0x1070
+#define PSP2_PERVASIVE_CSI_GATE   0x2070
+
+
+#define PSP2_PERVASIVE_SRCMIX_RESET 0x10e0
+#define PSP2_PERVASIVE_SRCMIX_GATE  0x20e0
+
+bool psp2_pervasive_srcmix_clocked(unsigned unit)
+{
+    Psp2Pervasive *pervasive = psp2_pervasive;
+
+    return unit < 3 && pervasive &&
+        (pervasive->regs[(PSP2_PERVASIVE_SRCMIX_GATE + 4 * unit) / 4] & 1) &&
+        !(pervasive->regs[(PSP2_PERVASIVE_SRCMIX_RESET + 4 * unit) / 4] & 1);
+}
+
+static void psp2_pervasive_audio_reset(void *opaque)
+{
+    Psp2Pervasive *pervasive = opaque;
+
+    for (unsigned unit = 0; unit < 3; unit++) {
+        pervasive->regs[(PSP2_PERVASIVE_SRCMIX_RESET + 4 * unit) / 4] = 0;
+        pervasive->regs[(PSP2_PERVASIVE_SRCMIX_GATE + 4 * unit) / 4] = 0;
+    }
+    psp2_dmac_audio_clock_changed();
+}
+
+bool psp2_pervasive_csi_in_reset(unsigned port)
+{
+    Psp2Pervasive *pervasive = psp2_pervasive;
+
+    return port >= 2 || !pervasive ||
+           (pervasive->regs[(PSP2_PERVASIVE_CSI_RESET + 4 * port) / 4] & 1);
+}
+
+bool psp2_pervasive_csi_clocked(unsigned port)
+{
+    return !psp2_pervasive_csi_in_reset(port) &&
+           (psp2_pervasive->regs[(PSP2_PERVASIVE_CSI_GATE + 4 * port) / 4] & 1);
+}
+
+static void psp2_pervasive_camera_reset(void *opaque)
+{
+    Psp2Pervasive *pervasive = opaque;
+
+    for (unsigned port = 0; port < 2; port++) {
+        pervasive->regs[(PSP2_PERVASIVE_CSI_RESET + 4 * port) / 4] = 0;
+        pervasive->regs[(PSP2_PERVASIVE_CSI_GATE + 4 * port) / 4] = 0;
+    }
+}
+
 void psp2_io_set_msif_present(bool present)
 {
     if (psp2_pervasive) {
@@ -2557,6 +2608,10 @@ static void psp2_pervasive_write(void *opaque, hwaddr addr, uint64_t value, unsi
     if (addr == PSP2_MSIF_DEVNULL_GATE) {
         psp2_msif_devnull_pervasive_update(p);
     }
+    if ((addr == PSP2_PERVASIVE_CSI_RESET ||
+         addr == PSP2_PERVASIVE_CSI_RESET + 4) && (value & 1)) {
+        psp2_camera_domain_reset((addr - PSP2_PERVASIVE_CSI_RESET) / 4);
+    }
     if (addr == PSP2_PERVASIVE_RESET_VENEZIA && psp2_venezia_dev) {
         /*
          * ScePervasiveForDriver_A7E64C6F clears bit 0 to release the cluster -
@@ -2701,6 +2756,7 @@ static void psp2_add_pervasive(MemoryRegion *sysmem, qemu_irq *pic,
     }
     qemu_register_reset(psp2_usb_phy_reset, p);
     qemu_register_reset(psp2_vnzwin_reset, p);
+    qemu_register_reset(psp2_pervasive_camera_reset, p);
     qemu_register_reset(psp2_pervasive_audio_reset, p);
     vmstate_register(NULL, 0, &vmstate_psp2_pervasive, p);
 
@@ -3041,6 +3097,17 @@ static void psp2_i2c_data(Psp2I2c *b, uint32_t cmd)
                       "psp2.i2c%d: codec %s %u byte(s) at reg 0x%04x\n",
                       b->bus, (cmd & PSP2_I2C_READ) ? "read" : "write", n,
                       b->codec_index);
+        return;
+    }
+    if (psp2_camera_i2c_present(b->bus, addr)) {
+        if (cmd & PSP2_I2C_READ) {
+            b->rx_head = 0;
+            b->rx_count = n;
+            psp2_camera_i2c_read(b->bus, addr, b->rx, n);
+        } else {
+            psp2_camera_i2c_write(b->bus, addr, b->tx, MIN(n, (uint32_t)b->tx_count));
+        }
+        b->tx_count = 0;
         return;
     }
     if (b->bus == 1 && psp2_adv_map(addr) >= 0) {

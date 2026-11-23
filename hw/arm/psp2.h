@@ -187,6 +187,15 @@ void psp2_add_audio(MemoryRegion *sysmem, qemu_irq *pic);
 int psp2_audio_dma_rate(hwaddr address);
 void psp2_dmac_audio_clock_changed(void);
 bool psp2_pervasive_srcmix_clocked(unsigned unit);
+/*
+ * The two cameras (psp2-camera.c): CSI receivers, CIF capture engines and the
+ * OmniVision sensors, which answer on I2C through the psp2_camera_i2c_* calls.
+ */
+void psp2_add_camera(MemoryRegion *sysmem, qemu_irq *pic);
+void psp2_camera_domain_reset(unsigned port);
+bool psp2_camera_i2c_present(int bus, uint8_t addr);
+void psp2_camera_i2c_write(int bus, uint8_t addr, const uint8_t *data, unsigned n);
+void psp2_camera_i2c_read(int bus, uint8_t addr, uint8_t *data, unsigned n);
 
 /*
  * The Cmep ("F00D") MeP security processor, in psp2-cmep.c.  Off by default:
@@ -306,5 +315,7 @@ extern const VMStateDescription vmstate_psp2_mep_cpu;
 bool psp2_oled_visible(void);
 /* DSI head @head's Pervasive gate, reset and PLL are set up for it to run. */
 bool psp2_pervasive_dsi_clocked(int head);
+bool psp2_pervasive_csi_clocked(unsigned port);
+bool psp2_pervasive_csi_in_reset(unsigned port);
 
 #endif /* HW_ARM_PSP2_H */
