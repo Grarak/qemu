@@ -24,6 +24,8 @@ static int par_el1_shareability(GetPhysAddrResult *res)
     return res->cacheattrs.shareability;
 }
 
+static uint32_t par32_attrs(const ARMCacheAttrs *ca);
+
 static uint64_t do_ats_write(CPUARMState *env, uint64_t value,
                              unsigned prot_check, ARMMMUIdx mmu_idx,
                              ARMSecuritySpace ss)
@@ -171,12 +173,14 @@ static uint64_t do_ats_write(CPUARMState *env, uint64_t value,
          * Convert it to a 32-bit PAR.
          */
         if (ok) {
-            /* We do not set any attribute bits in the PAR */
             if (res.f.lg_page_size == 24
                 && arm_feature(env, ARM_FEATURE_V7)) {
                 par64 = (res.f.phys_addr & 0xff000000) | (1 << 1);
             } else {
                 par64 = res.f.phys_addr & 0xfffff000;
+            }
+            if (arm_feature(env, ARM_FEATURE_V7)) {
+                par64 |= par32_attrs(&res.cacheattrs);
             }
             if (!res.f.attrs.secure) {
                 par64 |= (1 << 9); /* NS */
@@ -189,6 +193,37 @@ static uint64_t do_ats_write(CPUARMState *env, uint64_t value,
         }
     }
     return par64;
+}
+
+/*
+ * psp2: a short-descriptor PAR's memory attributes (VMSAv7: Outer [3:2], Inner [6:4], SH [7],
+ * NOS [10]) from the translation's MAIR byte and shareability, as the Cortex-A9 reports them.
+ */
+static uint32_t par32_attrs(const ARMCacheAttrs *ca)
+{
+    static const uint8_t inner_of[4] = { 0, 5, 6, 7 }; /* NC, WB-WA, WT, WB no WA */
+    uint32_t attrs = ca->attrs, par = 0;
+
+    if (attrs == 0x00) {
+        return (1 << 4) | (1 << 7); /* strongly-ordered, shareable */
+    }
+    if ((attrs & 0xf0) == 0) {
+        par = 3 << 4; /* device */
+    } else {
+        unsigned policy[2];
+        for (int i = 0; i < 2; i++) {
+            unsigned n = (attrs >> (i * 4)) & 0xf;
+            policy[i] = (n & 0xc) == 0xc ? ((n & 1) ? 1 : 3) : (n & 0xc) == 0x8 ? 2 : 0;
+        }
+        par = (inner_of[policy[0]] << 4) | (policy[1] << 2);
+    }
+    if (ca->shareability) {
+        par |= 1 << 7;
+        if (ca->shareability == 3) {
+            par |= 1 << 10; /* inner shareable only */
+        }
+    }
+    return par;
 }
 
 static void ats_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)

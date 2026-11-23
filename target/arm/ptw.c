@@ -1306,6 +1306,88 @@ do_fault:
     return false;
 }
 
+/*
+ * psp2: the memory attributes of a short-descriptor translation (TEX, C, B and S), as a MAIR
+ * byte and shareability, so that PAR reports them as the Cortex-A9 does. With SCTLR.TRE the
+ * region comes from PRRR and NMRR (MAIR0 and MAIR1 in QEMU).
+ */
+static void short_desc_cacheattrs(CPUARMState *env, ARMMMUIdx mmu_idx, uint32_t tex,
+                                  bool c, bool b, bool s, ARMCacheAttrs *ca)
+{
+    /* A policy (00 non-cacheable, 01 WB-WA, 10 WT, 11 WB no WA) as a MAIR nibble. */
+    static const uint8_t nibble[4] = { 0x4, 0xf, 0xa, 0xe };
+    uint32_t cb = (c << 1) | b;
+
+    ca->is_s2_format = false;
+    if (regime_sctlr(env, mmu_idx) & SCTLR_TRE) {
+        uint64_t mair = env->cp15.mair_el[regime_el(mmu_idx)];
+        uint32_t prrr = extract64(mair, 0, 32), nmrr = extract64(mair, 32, 32);
+        unsigned n = ((tex & 1) << 2) | cb;
+        switch (extract32(prrr, n * 2, 2)) {
+        case 0: /* strongly-ordered */
+            ca->attrs = 0x00;
+            ca->shareability = 2;
+            return;
+        case 1: /* device */
+            ca->attrs = 0x04;
+            ca->shareability = extract32(prrr, s ? 17 : 16, 1) ? 2 : 0;
+            return;
+        case 2: /* normal */
+            ca->attrs = (nibble[extract32(nmrr, 16 + n * 2, 2)] << 4) |
+                        nibble[extract32(nmrr, n * 2, 2)];
+            if (!extract32(prrr, s ? 19 : 18, 1)) {
+                ca->shareability = 0;
+            } else {
+                ca->shareability = extract32(prrr, 24 + n, 1) ? 3 : 2;
+            }
+            return;
+        default: /* reserved: treated as normal non-cacheable here */
+            ca->attrs = 0x44;
+            ca->shareability = 0;
+            return;
+        }
+    }
+    if (tex & 4) {
+        ca->attrs = (nibble[tex & 3] << 4) | nibble[cb];
+        ca->shareability = s ? 2 : 0;
+        return;
+    }
+    switch ((tex << 2) | cb) {
+    case 0: /* strongly-ordered */
+        ca->attrs = 0x00;
+        ca->shareability = 2;
+        break;
+    case 1: /* shareable device */
+        ca->attrs = 0x04;
+        ca->shareability = 2;
+        break;
+    case 2: /* WT, no write allocate */
+        ca->attrs = 0xaa;
+        ca->shareability = s ? 2 : 0;
+        break;
+    case 3: /* WB, no write allocate */
+        ca->attrs = 0xee;
+        ca->shareability = s ? 2 : 0;
+        break;
+    case 4: /* non-cacheable */
+        ca->attrs = 0x44;
+        ca->shareability = s ? 2 : 0;
+        break;
+    case 7: /* WB, write allocate */
+        ca->attrs = 0xff;
+        ca->shareability = s ? 2 : 0;
+        break;
+    case 8: /* non-shareable device */
+        ca->attrs = 0x04;
+        ca->shareability = 0;
+        break;
+    default: /* reserved */
+        ca->attrs = 0x44;
+        ca->shareability = 0;
+        break;
+    }
+}
+
 static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
                              uint32_t address, MMUAccessType access_type,
                              GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
@@ -1382,6 +1464,8 @@ static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
         ap = ((desc >> 10) & 3) | ((desc >> 13) & 4);
         xn = desc & (1 << 4);
         pxn = desc & 1;
+        short_desc_cacheattrs(env, mmu_idx, extract32(desc, 12, 3), desc & (1 << 3),
+                              desc & (1 << 2), desc & (1 << 16), &result->cacheattrs);
         ns = extract32(desc, 19, 1);
         ng = extract32(desc, 17, 1);
     } else {
@@ -1407,11 +1491,15 @@ static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
         case 1: /* 64k page.  */
             phys_addr = (desc & 0xffff0000) | (address & 0xffff);
             xn = desc & (1 << 15);
+            short_desc_cacheattrs(env, mmu_idx, extract32(desc, 12, 3), desc & (1 << 3),
+                                  desc & (1 << 2), desc & (1 << 10), &result->cacheattrs);
             result->f.lg_page_size = 16;
             break;
         case 2: case 3: /* 4k page.  */
             phys_addr = (desc & 0xfffff000) | (address & 0xfff);
             xn = desc & 1;
+            short_desc_cacheattrs(env, mmu_idx, extract32(desc, 6, 3), desc & (1 << 3),
+                                  desc & (1 << 2), desc & (1 << 10), &result->cacheattrs);
             result->f.lg_page_size = 12;
             break;
         default:
