@@ -365,12 +365,69 @@ static CPAccessResult access_tacr(CPUARMState *env, const ARMCPRegInfo *ri,
     return CP_ACCESS_OK;
 }
 
+/*
+ * Flush the TLB of the MMU indexes in @idxmap and forget what short-descriptor
+ * walks recorded for them.
+ */
+static void flush_walked_mmuidx(CPUARMState *env, MMUIdxMap idxmap)
+{
+    env->cp15.tlb_walked.indexes &= ~idxmap;
+    env->cp15.tlb_walked.nonglobal &= ~idxmap;
+    for (MMUIdxMap m = idxmap; m; m &= m - 1) {
+        int idx = ctz32(m);
+
+        env->cp15.tlb_walked.domains[idx] = 0;
+        env->cp15.tlb_walked.manager[idx] = 0;
+    }
+    tlb_flush_by_mmuidx(env_cpu(env), idxmap);
+}
+
+/*
+ * The TLB does not track domains, so a DACR write must flush entries whose
+ * permissions the new value restricts: entries from a domain that loses
+ * access, and entries that relied on manager access in a domain that becomes
+ * a client. A stale entry that is more restrictive is harmless, because an
+ * access it refuses walks the page tables again. The page table walk records
+ * per MMU index which domains its entries came from, and only the indexes
+ * holding restricted entries are flushed. Guests such as the PS Vita kernel
+ * rewrite the DACR on most kernel entries and exits, and flushing on each one
+ * dominated their run time. Most of those writes restrict only the domains of
+ * user mappings, which leaves the kernel's own index intact.
+ */
 static void dacr_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
 {
-    ARMCPU *cpu = env_archcpu(env);
+    unsigned bank = ri->fieldoffset == offsetoflow32(CPUARMState, cp15.dacr_s);
+    uint32_t old = raw_read(env, ri);
+    uint16_t lost = 0, demoted = 0;
+    MMUIdxMap flush = 0;
 
     raw_write(env, ri, value);
-    tlb_flush(CPU(cpu)); /* Flush TLB as domain not tracked in TLB */
+    for (int domain = 0; domain < 16; domain++) {
+        unsigned from = extract32(old, domain * 2, 2);
+        unsigned to = extract32(value, domain * 2, 2);
+
+        /* 0b00 is no access, 0b10 reserved and treated as no access. */
+        if ((from & 1) && !(to & 1)) {
+            lost |= 1 << domain;
+        } else if (from == 3 && to == 1) {
+            demoted |= 1 << domain;
+        }
+    }
+    for (MMUIdxMap m = env->cp15.tlb_walked.indexes; m; m &= m - 1) {
+        int idx = ctz32(m);
+
+        /* Walks read DACR_NS for the EL1&0 regime and DACR_S otherwise. */
+        if ((regime_el(core_to_arm_mmu_idx(env, idx)) != 1) != bank) {
+            continue;
+        }
+        if ((lost & env->cp15.tlb_walked.domains[idx]) ||
+            (demoted & env->cp15.tlb_walked.manager[idx])) {
+            flush |= 1 << idx;
+        }
+    }
+    if (flush) {
+        flush_walked_mmuidx(env, flush);
+    }
 }
 
 static void fcse_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
@@ -390,16 +447,18 @@ static void fcse_write(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
 static void contextidr_write(CPUARMState *env, const ARMCPRegInfo *ri,
                              uint64_t value)
 {
-    ARMCPU *cpu = env_archcpu(env);
-
     if (raw_read(env, ri) != value && !arm_feature(env, ARM_FEATURE_PMSA)
         && !extended_addresses_enabled(env)) {
         /*
          * For VMSA (when not using the LPAE long descriptor page table
-         * format) this register includes the ASID, so do a TLB flush.
+         * format) this register includes the ASID, so flush the TLB. Global
+         * entries do not depend on the ASID, so only the MMU indexes that a
+         * walk has put a non-global entry into need the flush.
          * For PMSA it is purely a process ID and no action is needed.
          */
-        tlb_flush(CPU(cpu));
+        if (env->cp15.tlb_walked.nonglobal) {
+            flush_walked_mmuidx(env, env->cp15.tlb_walked.nonglobal);
+        }
     }
     raw_write(env, ri, value);
 }

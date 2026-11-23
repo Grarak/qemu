@@ -366,6 +366,21 @@ typedef struct CPUArchState {
                 uint64_t dacr32_el2;
             };
         };
+        /*
+         * What short-descriptor walks have put into the TLB of each MMU
+         * index since a DACR or CONTEXTIDR write last flushed that index, so
+         * those writes flush only the indexes where they change something.
+         */
+        struct {
+            /* The MMU indexes holding entries from these walks */
+            MMUIdxMap indexes;
+            /* Per MMU index, the domains its entries came from */
+            uint16_t domains[NB_MMU_MODES];
+            /* Per MMU index, the domains whose entries exceed client permissions */
+            uint16_t manager[NB_MMU_MODES];
+            /* The MMU indexes holding a non-global entry, which depends on the ASID */
+            MMUIdxMap nonglobal;
+        } tlb_walked;
         uint32_t pmsav5_data_ap; /* PMSAv5 MPU data access permissions */
         uint32_t pmsav5_insn_ap; /* PMSAv5 MPU insn access permissions */
         uint64_t hcr_el2; /* Hypervisor configuration register */

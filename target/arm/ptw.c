@@ -1131,6 +1131,50 @@ static int simple_ap_to_rw_prot(CPUARMState *env, ARMMMUIdx mmu_idx, int ap)
     return simple_ap_to_rw_prot_is_user(ap, regime_is_user(mmu_idx));
 }
 
+/*
+ * Record what a short-descriptor walk puts into the TLB of its MMU index for
+ * the DACR and CONTEXTIDR writes that decide whether to flush that index: the
+ * domain the entry came from, whether manager access gave it more than
+ * @client_prot (negative when a client domain would fault), and whether it is
+ * non-global. Debug walks fill no TLB entry, and they run on other threads,
+ * where updating the vCPU's record could race with its own walks.
+ */
+static void note_short_desc_walk(CPUARMState *env, S1Translate *ptw,
+                                 int domain, int prot, int client_prot,
+                                 bool ng)
+{
+    int idx;
+
+    if (ptw->in_debug) {
+        return;
+    }
+
+    /* The EL1&0 regime walks under stage 1 indexes, which have no TLB. */
+    switch (ptw->in_mmu_idx) {
+    case ARMMMUIdx_Stage1_E0:
+        idx = arm_to_core_mmu_idx(ARMMMUIdx_E10_0);
+        break;
+    case ARMMMUIdx_Stage1_E1:
+        idx = arm_to_core_mmu_idx(ARMMMUIdx_E10_1);
+        break;
+    case ARMMMUIdx_Stage1_E1_PAN:
+        idx = arm_to_core_mmu_idx(ARMMMUIdx_E10_1_PAN);
+        break;
+    default:
+        idx = arm_to_core_mmu_idx(ptw->in_mmu_idx);
+        break;
+    }
+
+    env->cp15.tlb_walked.indexes |= 1 << idx;
+    env->cp15.tlb_walked.domains[idx] |= 1 << domain;
+    if (client_prot < 0 || (prot & ~client_prot)) {
+        env->cp15.tlb_walked.manager[idx] |= 1 << domain;
+    }
+    if (ng) {
+        env->cp15.tlb_walked.nonglobal |= 1 << idx;
+    }
+}
+
 static bool get_phys_addr_v5(CPUARMState *env, S1Translate *ptw,
                              uint32_t address, MMUAccessType access_type,
                              GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
@@ -1246,6 +1290,14 @@ static bool get_phys_addr_v5(CPUARMState *env, S1Translate *ptw,
         fi->type = ARMFault_Permission;
         goto do_fault;
     }
+    {
+        int client_prot = ap_to_rw_prot(env, ptw->in_mmu_idx, ap, 1);
+
+        /* The ARMv5 format has no nG bit, so every mapping is global. */
+        note_short_desc_walk(env, ptw, domain, result->f.prot,
+                             client_prot | (client_prot ? PAGE_EXEC : 0),
+                             false);
+    }
     result->f.phys_addr = phys_addr;
     return true;
 do_fault:
@@ -1272,6 +1324,7 @@ static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
     hwaddr phys_addr;
     uint32_t dacr;
     bool ns;
+    bool ng;
     ARMSecuritySpace out_space;
 
     /* Pagetable walk.  */
@@ -1330,6 +1383,7 @@ static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
         xn = desc & (1 << 4);
         pxn = desc & 1;
         ns = extract32(desc, 19, 1);
+        ng = extract32(desc, 17, 1);
     } else {
         if (cpu_isar_feature(aa32_pxn, cpu)) {
             pxn = (desc >> 2) & 1;
@@ -1345,6 +1399,7 @@ static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
             goto do_fault;
         }
         ap = ((desc >> 4) & 3) | ((desc >> 7) & 4);
+        ng = extract32(desc, 11, 1);
         switch (desc & 3) {
         case 0: /* Page translation fault.  */
             fi->type = ARMFault_Translation;
@@ -1373,33 +1428,43 @@ static bool get_phys_addr_v6(CPUARMState *env, S1Translate *ptw,
          */
         out_space = ARMSS_NonSecure;
     }
-    if (domain_prot == 3) {
-        result->f.prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
-    } else {
+    {
+        /* The permissions as a client domain, or -1 for an access flag fault. */
+        int client_prot = -1;
         int user_rw, prot_rw;
 
         if (arm_feature(env, ARM_FEATURE_V6K) &&
                 (regime_sctlr(env, mmu_idx) & SCTLR_AFE)) {
             /* The simplified model uses AP[0] as an access control bit.  */
-            if ((ap & 1) == 0) {
-                /* Access flag fault.  */
-                fi->type = ARMFault_AccessFlag;
-                goto do_fault;
+            if (ap & 1) {
+                prot_rw = simple_ap_to_rw_prot(env, mmu_idx, ap >> 1);
+                user_rw = simple_ap_to_rw_prot_is_user(ap >> 1, 1);
+                client_prot = get_S1prot(env, mmu_idx, false, user_rw, prot_rw,
+                                         xn, pxn, ptw->in_space, out_space);
             }
-            prot_rw = simple_ap_to_rw_prot(env, mmu_idx, ap >> 1);
-            user_rw = simple_ap_to_rw_prot_is_user(ap >> 1, 1);
         } else {
-            prot_rw = ap_to_rw_prot(env, mmu_idx, ap, domain_prot);
-            user_rw = ap_to_rw_prot_is_user(env, mmu_idx, ap, domain_prot, 1);
+            prot_rw = ap_to_rw_prot(env, mmu_idx, ap, 1);
+            user_rw = ap_to_rw_prot_is_user(env, mmu_idx, ap, 1, 1);
+            client_prot = get_S1prot(env, mmu_idx, false, user_rw, prot_rw,
+                                     xn, pxn, ptw->in_space, out_space);
         }
 
-        result->f.prot = get_S1prot(env, mmu_idx, false, user_rw, prot_rw,
-                                    xn, pxn, ptw->in_space, out_space);
-        if (ptw->in_prot_check & ~result->f.prot) {
-            /* Access permission fault.  */
-            fi->type = ARMFault_Permission;
+        if (domain_prot == 3) {
+            result->f.prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+        } else if (client_prot < 0) {
+            /* Access flag fault.  */
+            fi->type = ARMFault_AccessFlag;
             goto do_fault;
+        } else {
+            result->f.prot = client_prot;
+            if (ptw->in_prot_check & ~result->f.prot) {
+                /* Access permission fault.  */
+                fi->type = ARMFault_Permission;
+                goto do_fault;
+            }
         }
+        note_short_desc_walk(env, ptw, domain, result->f.prot,
+                             client_prot, ng);
     }
     result->f.attrs.space = out_space;
     result->f.attrs.secure = arm_space_is_secure(out_space);
