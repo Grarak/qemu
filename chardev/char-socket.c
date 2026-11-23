@@ -1127,12 +1127,11 @@ static void qemu_chr_socket_connected(QIOTask *task, void *opaque)
     s->connect_task = NULL;
 
     if (qio_task_propagate_error(task, &err)) {
+        /*
+         * No yank function to unregister: tcp_chr_new_client() registers it,
+         * and a failed connect never got there.
+         */
         tcp_chr_change_state(s, TCP_CHARDEV_STATE_DISCONNECTED);
-        if (s->registered_yank) {
-            yank_unregister_function(CHARDEV_YANK_INSTANCE(chr->label),
-                                     char_socket_yank_iochannel,
-                                     QIO_CHANNEL(sioc));
-        }
         check_report_connect_error(chr, err);
         goto cleanup;
     }
