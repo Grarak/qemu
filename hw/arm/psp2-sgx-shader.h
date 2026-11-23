@@ -54,6 +54,10 @@ typedef enum SgxTextureFormat {
     SGX_TEXTURE_U8U8U8U8_ABGR,
     SGX_TEXTURE_U8U8U8U8_1BGR,
     SGX_TEXTURE_U8U8U8U8_ARGB,
+    SGX_TEXTURE_U8U8U8_BGR,         /* three bytes, red first; decodes with alpha one */
+    SGX_TEXTURE_U8U8U8_RGB,         /* three bytes, blue first */
+    SGX_TEXTURE_U5U6U5_BGR,         /* 16 bits, red in 4..0; decodes with alpha one */
+    SGX_TEXTURE_U5U6U5_RGB,         /* 16 bits, red in 15..11 */
     SGX_TEXTURE_F16F16F16F16_RGBA,
     SGX_TEXTURE_F16F16F16F16_ABGR,
     SGX_TEXTURE_S8S8S8S8_ABGR,      /* signed normalised; decodes to half floats */
@@ -274,6 +278,11 @@ typedef struct SgxFragmentIssue {
     bool use_position;      /* USEISSUE_POSITION: the pixel centre, depth and 1/w, no set */
     uint8_t texture_set;    /* coordinates of the texture issue, perspective-correct */
     uint8_t texture_words;  /* the sample's 2 F16 or 4 F32 words, or 1 MINPACK F32 word */
+    /*
+     * FCONV NONE of a U8U8U8U8 texture: one word, the texel's bytes in memory order, which
+     * texture_bgra says the decoded lanes hold as blue, green, red and alpha (ARGB).
+     */
+    bool texture_u8, texture_bgra;
     bool texture_project;   /* TEXPROJ_T: the coordinate's x and y over its fourth lane */
     bool texture_zero;      /* a set the vertex program does not write: sampled at (0, 0) */
 } SgxFragmentIssue;

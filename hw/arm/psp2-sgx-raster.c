@@ -571,7 +571,22 @@ static bool raster_interface(const SgxPixelInputs *pixel, const SgxVertexLayout 
             const unsigned unit = textures++;
             const unsigned conversion = unit < SGX_PIXEL_TEXTURES ? pixel->conversion[unit] : 0;
             const bool minpack = unit < SGX_PIXEL_TEXTURES && (pixel->minpack >> unit) & 1;
-            const unsigned words = minpack ? (conversion == 3 ? 1 : 0) : conversion == 3 ? 4 : 2;
+            /*
+             * FCONV NONE returns a byte format's fields as they are, in field order,
+             * whatever the swizzle (psp2-sgx-tex.c tex_raw_words): for U8U8U8U8 one word,
+             * the texel's memory word. A program can sample its RGBA8 textures so and
+             * modulate the word with U8 SOP2.
+             */
+            SgxTextureLayout raw = { 0 };
+            Error *raw_err = NULL;
+            const bool u8 = conversion == 0 && !minpack && unit < SGX_PIXEL_TEXTURES &&
+                            sgx_texture_layout(pixel->texture[unit], &raw, &raw_err) &&
+                            (raw.format == SGX_TEXTURE_U8U8U8U8_ABGR ||
+                             raw.format == SGX_TEXTURE_U8U8U8U8_ARGB);
+            const unsigned words = u8 ? 1 :
+                                   minpack ? (conversion == 3 ? 1 : 0) : conversion == 3 ? 4 : 2;
+
+            error_free(raw_err);
 
             /*
              * TEXPROJ (9..8) RHW (1) iterates perspective-correct coordinates; T (2) also
@@ -593,7 +608,7 @@ static bool raster_interface(const SgxPixelInputs *pixel, const SgxVertexLayout 
                 (projection != 1 && projection != 2) ||
                 (!texture_absent && projection == 2 && layout_lanes(layout, texture) != 4) ||
                 unit >= pixel->textures ||
-                (conversion != 2 && conversion != 3) ||
+                (conversion != 2 && conversion != 3 && !u8) ||
                 pixel->tag_size[i] != words) {
                 error_setg(errp, "texture issue DOUTI %08x with TAGSIZE %u and FCONV %u "
                            "%snot modelled", douti, pixel->tag_size[i], conversion,
@@ -602,6 +617,8 @@ static bool raster_interface(const SgxPixelInputs *pixel, const SgxVertexLayout 
             }
             issue->texture_set = texture;
             issue->texture_words = words;
+            issue->texture_u8 = u8;
+            issue->texture_bgra = u8 && raw.format == SGX_TEXTURE_U8U8U8U8_ARGB;
             issue->texture_project = projection == 2;
             issue->texture_zero = texture_absent;
             if (texture_absent) {
