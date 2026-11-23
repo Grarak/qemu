@@ -2650,6 +2650,321 @@ static void test_texture_bc3(void)
     }
 }
 
+static void test_texture_x8u24(void)
+{
+    /*
+     * A game's depth read-back: NP2_STRIDE_EXT X8U24, 768x384, POINT and CLAMP,
+     * with a stride of 768 packed into DOUTT0. A 4x2 corner with a stride of 6 checks
+     * the decode.
+     */
+    static const uint32_t words[4] = { 0x00be0e90, 0xd52ff17f, 0x62520000, 0x80000000 };
+    static const uint32_t zs[2 * 6] = {
+        0x00000000, 0x00ffffff, 0x01800000, 0xff400000, 0xdeadbeef, 0xdeadbeef,
+        0x00000001, 0x02000000, 0x00c00000, 0x00ffffff, 0xdeadbeef, 0xdeadbeef,
+    };
+    SgxTextureLayout layout;
+    float texels[4 * 2 * 2];
+
+    g_assert_true(sgx_texture_layout(words, &layout, &error_abort));
+    g_assert_cmpuint(layout.format, ==, SGX_TEXTURE_X8U24);
+    g_assert_cmpuint(layout.width, ==, 768);
+    g_assert_cmpuint(layout.height, ==, 384);
+    g_assert_cmpuint(layout.stride, ==, 768);
+    g_assert_cmpuint(layout.levels, ==, 1);
+    g_assert_true(layout.nearest && !layout.repeat_u && !layout.repeat_v);
+    g_assert_true(layout.f32 && !layout.f16);
+    g_assert_cmpuint(layout.index_bytes, ==, 768 * 384 * 4);
+    g_assert_cmpuint(sgx_texture_decoded_bytes(&layout), ==, 768 * 384 * 8);
+
+    layout.width = 4;
+    layout.height = 2;
+    layout.stride = 6;
+    sgx_texture_decode(&layout, (const uint8_t *)zs, NULL, (uint8_t *)texels);
+    g_assert_cmpfloat(texels[0], ==, 0.0f);
+    g_assert_cmpfloat(texels[2], ==, 1.0f);
+    g_assert_cmpfloat(texels[4], ==, 0x800000 / 16777215.0f);
+    g_assert_cmpfloat(texels[5], ==, 1.0f);
+    g_assert_cmpfloat(texels[7], ==, 255.0f);
+    g_assert_cmpfloat(texels[8], ==, 1 / 16777215.0f);
+    g_assert_cmpfloat(texels[11], ==, 2.0f);
+    g_assert_cmpfloat(texels[14], ==, 1.0f);
+}
+
+static void test_texture_s8888(void)
+{
+    /* The second word of a game's 768-wide F32F32 G-buffer as a 1536-wide S8888. */
+    static const uint32_t words[4] = { 0x00000090, 0x6d5ff17f, 0x628800c4, 0x80000000 };
+    static const uint8_t texel[4] = { 0x7f, 0x81, 0x80, 0x00 };
+    SgxTextureLayout layout;
+    uint16_t half[4];
+
+    g_assert_true(sgx_texture_layout(words, &layout, &error_abort));
+    g_assert_cmpuint(layout.format, ==, SGX_TEXTURE_S8S8S8S8_ABGR);
+    g_assert_cmpuint(layout.width, ==, 1536);
+    g_assert_cmpuint(layout.height, ==, 384);
+    g_assert_true(layout.f16);
+    layout.width = layout.height = 1;
+    sgx_texture_decode(&layout, texel, NULL, (uint8_t *)half);
+    g_assert_cmphex(half[0], ==, 0x3c00);     /* 1.0 */
+    g_assert_cmphex(half[1], ==, 0xbc00);     /* -1.0 */
+    g_assert_cmphex(half[2], ==, 0xbc00);     /* -128 clamps to -1.0 */
+    g_assert_cmphex(half[3], ==, 0x0000);
+}
+
+static void test_texture_gamma(void)
+{
+    /* The first word of a game's G-buffer as a 1536-wide U8888 with DOUTT0 GAMMA. */
+    static const uint32_t words[4] = { 0x08000090, 0x6c5ff17f, 0x628800c0, 0x80000000 };
+    static const uint8_t texel[4] = { 0xff, 0x80, 0x0a, 0x80 };
+    SgxTextureLayout layout;
+    uint16_t half[4];
+
+    g_assert_true(sgx_texture_layout(words, &layout, &error_abort));
+    g_assert_cmpuint(layout.format, ==, SGX_TEXTURE_U8U8U8U8_ABGR);
+    g_assert_cmpuint(layout.width, ==, 1536);
+    g_assert_true(layout.gamma);
+    g_assert_true(layout.f16);
+    layout.width = layout.height = 1;
+    sgx_texture_decode(&layout, texel, NULL, (uint8_t *)half);
+    g_assert_cmphex(half[0], ==, 0x3c00);     /* 1.0 */
+    g_assert_cmphex(half[1], ==, 0x32e8);     /* sRGB 128: 0.2158 */
+    g_assert_cmphex(half[2], ==, 0x1a37);     /* sRGB 10, the linear segment: 0.003035 */
+    g_assert_cmphex(half[3], ==, 0x3804);     /* alpha as stored: 128/255 */
+}
+
+static void test_texture_gamma_bc3(void)
+{
+    /* A game's 32x32 BC3 cube map with DOUTT0 GAMMA. */
+    static const uint32_t words[4] = { 0x8bea1690, 0x47050005, 0x62f3c060, 0x80000000 };
+    uint8_t block[16] = { 255, 255 };
+    SgxTextureLayout layout;
+    uint16_t half[4 * 4 * 4];
+
+    g_assert_true(sgx_texture_layout(words, &layout, &error_abort));
+    g_assert_cmpuint(layout.format, ==, SGX_TEXTURE_BC3);
+    g_assert_cmpuint(layout.width, ==, 32);
+    g_assert_true(layout.cube);
+    g_assert_true(layout.gamma);
+    g_assert_true(layout.f16);
+
+    /* One solid 4x4 block, colour 0 at red 16 of 31, sRGB 132: 0.2307 linear. */
+    stw_le_p(block + 8, 0x8000);
+    stw_le_p(block + 10, 0x8000);
+    layout.width = layout.height = 4;
+    layout.levels = 1;
+    layout.cube = false;
+    sgx_texture_decode(&layout, block, NULL, (uint8_t *)half);
+    for (unsigned t = 0; t < 16; t++) {
+        g_assert_cmphex(half[t * 4], ==, 0x3362);
+        g_assert_cmphex(half[t * 4 + 1], ==, 0);
+        g_assert_cmphex(half[t * 4 + 2], ==, 0);
+        g_assert_cmphex(half[t * 4 + 3], ==, 0x3c00);   /* alpha as stored */
+    }
+}
+
+static void test_texture_cube_twiddled(void)
+{
+    /* A game's 32x32 U8888 cube map with DOUTT0 GAMMA, mip-mapped. */
+    static const uint32_t words[4] = { 0x0bea1690, 0x4c050005, 0x6326c060, 0x80000000 };
+    SgxTextureLayout layout;
+    /* Face alphas 0, 51, ... 255 of 255 as halves. */
+    static const uint16_t alpha[6] = { 0x0000, 0x3266, 0x3666, 0x38cd, 0x3a66, 0x3c00 };
+    uint8_t texels[6][4][4] = {};
+    uint16_t half[6][4][4];
+
+    g_assert_true(sgx_texture_layout(words, &layout, &error_abort));
+    g_assert_cmpuint(layout.format, ==, SGX_TEXTURE_U8U8U8U8_ABGR);
+    g_assert_cmpuint(layout.width, ==, 32);
+    g_assert_true(layout.cube);
+    g_assert_true(layout.twiddled);
+    g_assert_true(layout.gamma);
+    /* 32x32 down to 1x1 at four bytes, 5460 bytes, on 2 KiB. */
+    g_assert_cmpuint(layout.face_bytes, ==, 6144);
+
+    /* 2x2 faces, one level: the twiddled second texel is x 0, y 1. */
+    layout.width = layout.height = 2;
+    layout.levels = 1;
+    layout.face_bytes = sizeof(texels[0]);
+    for (unsigned face = 0; face < 6; face++) {
+        texels[face][1][1] = 255;
+        texels[face][1][3] = face * 51;
+    }
+    sgx_texture_decode(&layout, &texels[0][0][0], NULL, (uint8_t *)half);
+    for (unsigned face = 0; face < 6; face++) {
+        g_assert_cmphex(half[face][2][1], ==, 0x3c00);  /* (0, 1): green one */
+        g_assert_cmphex(half[face][1][1], ==, 0);       /* (1, 0) */
+        g_assert_cmphex(half[face][2][3], ==, alpha[face]);
+    }
+}
+
+static void test_texture_tiled(void)
+{
+    /* A game's 768x384 F16x4 G-buffer, stored by a tiled PBE, read back as a texture. */
+    static const uint32_t words[4] = { 0x00000090, 0x9b2ff17f, 0x62640000, 0x80000000 };
+    SgxTextureLayout layout;
+    g_autofree uint16_t *texels = g_new0(uint16_t, 2 * 1024 * 4);
+    g_autofree uint16_t *half = g_new0(uint16_t, 40 * 2 * 4);
+
+    g_assert_true(sgx_texture_layout(words, &layout, &error_abort));
+    g_assert_cmpuint(layout.format, ==, SGX_TEXTURE_F16F16F16F16_ABGR);
+    g_assert_true(layout.tiled);
+    g_assert_true(layout.f16);
+    g_assert_cmpuint(layout.width, ==, 768);
+    g_assert_cmpuint(layout.height, ==, 384);
+    g_assert_cmpuint(layout.index_bytes, ==, 768 * 384 * 8);
+    /* 40x2 spans two tiles; texel (33, 1) is the second tile's 33rd. */
+    layout.width = 40;
+    layout.height = 2;
+    for (unsigned k = 0; k < 4; k++) {
+        texels[(1024 + 32 + 1) * 4 + k] = 0x3c00 + k;
+        texels[(32 + 5) * 4 + k] = 0x4000 + k;
+    }
+    sgx_texture_decode(&layout, (uint8_t *)texels, NULL, (uint8_t *)half);
+    for (unsigned k = 0; k < 4; k++) {
+        g_assert_cmphex(half[(40 + 33) * 4 + k], ==, 0x3c00 + k);
+        g_assert_cmphex(half[(40 + 5) * 4 + k], ==, 0x4000 + k);
+    }
+}
+
+static void test_texture_f10(void)
+{
+    /* A game's 768x384 lighting result, U2F10F10F10, read back with TEXFEXT. */
+    static const uint32_t words[4] = { 0x80001490, 0x7a2ff17f, 0x62400000, 0x80000000 };
+    /* Red 1.0 (0x1e0), green 2.0 (0x200), blue 0.5 (0x1c0), alpha 2 of 3. */
+    const uint32_t texel = 0x1e0 | 0x200 << 10 | 0x1c0 << 20 | 2u << 30;
+    SgxTextureLayout layout;
+    uint16_t half[4];
+
+    g_assert_true(sgx_texture_layout(words, &layout, &error_abort));
+    g_assert_cmpuint(layout.format, ==, SGX_TEXTURE_U2F10F10F10_ABGR);
+    g_assert_true(layout.f16);
+    g_assert_false(layout.nearest);
+    g_assert_cmpuint(layout.width, ==, 768);
+    layout.width = layout.height = 1;
+    sgx_texture_decode(&layout, (const uint8_t *)&texel, NULL, (uint8_t *)half);
+    g_assert_cmphex(half[0], ==, 0x3c00);
+    g_assert_cmphex(half[1], ==, 0x4000);
+    g_assert_cmphex(half[2], ==, 0x3800);
+    g_assert_cmphex(half[3], ==, 0x3955);
+}
+
+static void test_texture_cube(void)
+{
+    /* A game's 64x64 BC1 cube map, mip-mapped to 1x1: faces of 2744 bytes on 2 KiB. */
+    static const uint32_t words[4] = { 0x830c1690, 0x45060006, 0x62fea060, 0x80000000 };
+    const size_t face = 4096, decoded_face = 5461 * 4;
+    SgxTextureLayout layout;
+    g_autofree uint8_t *data = NULL;
+    g_autofree uint8_t *rgba = NULL;
+
+    g_assert_true(sgx_texture_layout(words, &layout, &error_abort));
+    g_assert_cmpuint(layout.format, ==, SGX_TEXTURE_BC1);
+    g_assert_true(layout.cube);
+    g_assert_cmpuint(layout.width, ==, 64);
+    g_assert_cmpuint(layout.levels, ==, 7);
+    g_assert_cmpuint(layout.face_bytes, ==, face);
+    g_assert_cmpuint(layout.index_bytes, ==, 5 * face + 2744);
+    g_assert_cmpuint(sgx_texture_decoded_bytes(&layout), ==, 6 * decoded_face);
+    /* Each face's first block is one solid RGB565 colour: blue 1 to 6. */
+    data = g_malloc0(layout.index_bytes);
+    rgba = g_malloc0(sgx_texture_decoded_bytes(&layout));
+    for (unsigned n = 0; n < 6; n++) {
+        data[n * face] = data[n * face + 2] = n + 1;
+    }
+    sgx_texture_decode(&layout, data, NULL, rgba);
+    for (unsigned n = 0; n < 6; n++) {
+        g_assert_cmpuint(rgba[n * decoded_face + 2], ==, ((n + 1) << 3) | ((n + 1) >> 2));
+    }
+}
+
+static void test_fragment_cube(void)
+{
+    /*
+     * A game's lighting pass (fragment task 00030b84): a projected G-buffer read,
+     * two issued textures, and two SMP UVS samples at F16 directions of the BC1 cube
+     * map whose state words it holds in sa2 and again in sa6.
+     */
+    static const uint64_t code[] = {
+        0xfa44070000000000, 0x1040f206a0847000, 0x3020029280400104, 0x102423a6a0c40002,
+        0x1040f086a0047043, 0x10240082b0000005, 0x042082a6a0401003, 0xe001888ce0004080,
+        0xf920000000000000, 0x10a41386b0c40000, 0xe001888de0004180, 0xf920000100000000,
+        0x04a0828ee0200003, 0x04809286a0002003, 0x10a443a660041000, 0x04809286900c3000,
+        0x10a4f78960368000, 0xf804014000000000,
+    };
+    SgxFragmentInterface interface = {
+        .issues = 3, .output_f16 = true, .dest_read = true,
+        .issue = {
+            { .texture_set = 0, .texture_words = 2, .texture_project = true },
+            { .texture_set = 0, .texture_words = 2 },
+            { .texture_set = 0, .texture_words = 2 },
+        },
+    };
+    SgxFragmentProgram program;
+
+    g_assert_true(sgx_fragment_compile(code, 0, &interface, &program, &error_abort));
+    g_assert_cmpint(program.texture_state[0], ==, 2);
+    g_assert_cmpint(program.texture_state[1], ==, 6);
+    g_assert_cmpuint(program.texture_cube, ==, 3u << 3);
+    g_array_unref(program.spirv);
+}
+
+static void test_fragment_f32_copy_end(void)
+{
+    /*
+     * A program for a one-float F32 target that ends by copying its result:
+     * or.end o0, pa0, #0 (a game's 32x32 pass). PA0 is the issued texture's
+     * first F32 word.
+     */
+    static const uint64_t code[] = { 0x50a50009a0000000 };
+    SgxFragmentInterface interface = {
+        .issues = 1, .output_f32 = true, .output_one = true,
+        .issue = { { .texture_set = 0, .texture_words = 4 } },
+    };
+    SgxFragmentProgram program;
+    Error *err = NULL;
+
+    g_assert_true(sgx_fragment_compile(code, 0, &interface, &program, &error_abort));
+    g_array_unref(program.spirv);
+    /* An F32F32 target also needs o1. */
+    interface.output_one = false;
+    g_assert_false(sgx_fragment_compile(code, 0, &interface, &program, &err));
+    g_assert_nonnull(strstr(error_get_pretty(err), "F32 output words are unwritten"));
+    error_free(err);
+}
+
+static void test_fragment_reads_dest(void)
+{
+    /*
+     * A game's light accumulation: three F16 samples, then VMAD2 o0, pa1, pa0, o0
+     * adds the light into the pixel the F16 target already holds, and nop.end.
+     */
+    static const uint64_t code[] = {
+        0xfa44070000000000, 0x10c0f086b084700f, 0x10c0f106b0847010, 0x10c0f206b084700b,
+        0x04800086f00c2289, 0x10800406b084500e, 0x10a5078690846080, 0x04800086f00c2207,
+        0x10a40786a0440040, 0x10c00786e00400c2, 0x04809286e0042040, 0x04809286e0082000,
+        0x04a0928590001000, 0xf804014000000000,
+    };
+    SgxFragmentInterface interface = {
+        .issues = 3, .output_f16 = true,
+        .issue = {
+            /* The G-buffer read projected: DOUTI 0x2e801202's TEXPROJ_T. */
+            { .texture_set = 0, .texture_words = 2, .texture_project = true },
+            { .texture_set = 0, .texture_words = 2 },
+            { .texture_set = 0, .texture_words = 2 },
+        },
+    };
+    SgxFragmentProgram program;
+    Error *err = NULL;
+
+    g_assert_false(sgx_fragment_compile(code, 0, &interface, &program, &err));
+    g_assert_nonnull(strstr(error_get_pretty(err), "read of unwritten word 0 in bank"));
+    error_free(err);
+    interface.dest_read = true;
+    g_assert_true(sgx_fragment_compile(code, 0, &interface, &program, &error_abort));
+    g_assert_true(program.reads_dest);
+    g_array_unref(program.spirv);
+}
+
 static void test_texture_mip_chain(void)
 {
     /*
@@ -2968,6 +3283,8 @@ int main(int argc, char **argv)
     g_test_add_func("/psp2-sgx/texture/mip-chain", test_texture_mip_chain);
     g_test_add_func("/psp2-sgx/texture/pvrtc", test_texture_pvrtc);
     g_test_add_func("/psp2-sgx/texture/bc3", test_texture_bc3);
+    g_test_add_func("/psp2-sgx/texture/x8u24", test_texture_x8u24);
+    g_test_add_func("/psp2-sgx/fragment/reads-dest", test_fragment_reads_dest);
     g_test_add_func("/psp2-sgx/texture/s8888", test_texture_s8888);
     g_test_add_func("/psp2-sgx/texture/gamma", test_texture_gamma);
     g_test_add_func("/psp2-sgx/texture/gamma-bc3", test_texture_gamma_bc3);

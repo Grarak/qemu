@@ -16,10 +16,15 @@
 
 typedef struct Psp2SgxVulkan Psp2SgxVulkan;
 
-/* Render target and texture pixels, red first: RGBA8 bytes or RGBA16F half-float words. */
+/*
+ * Render target and texture pixels, red first: RGBA8 bytes, RGBA16F half-float words
+ * or RG32F floats (a game's 768x384 F32F32 targets).
+ */
 typedef enum Psp2SgxTargetFormat {
     PSP2_SGX_TARGET_RGBA8,
     PSP2_SGX_TARGET_RGBA16F,
+    PSP2_SGX_TARGET_RG32F,
+    PSP2_SGX_TARGET_R32F,
     PSP2_SGX_TARGET_FORMATS,
 } Psp2SgxTargetFormat;
 
@@ -40,6 +45,7 @@ typedef struct Psp2SgxTexture {
 typedef struct Psp2SgxDraw {
     const uint32_t *fragment;       /* SPIR-V words, see sgx_fragment_compile() */
     size_t fragment_words;
+    bool reads_dest;                /* the program reads the target (reads_dest) */
     SgxBlend blend;                 /* the fragment program's blend over the target */
     uint8_t depth_compare;          /* ISPA DCMPMODE: NEVER to ALWAYS, as VkCompareOp */
     bool depth_write;
@@ -105,6 +111,18 @@ bool psp2_sgx_vulkan_begin(Psp2SgxVulkan *vk, const uint8_t *pixels, unsigned wi
                            unsigned height, Psp2SgxTargetFormat format, float depth,
                            unsigned samples, Error **errp);
 bool psp2_sgx_vulkan_draw(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **errp);
+/*
+ * Ask the open frame's end to also store its depth and stencil, as I24ZI8S
+ * words of the frame's size (a single-sampled frame only; a multisampled one
+ * leaves zs untouched).
+ */
+void psp2_sgx_vulkan_depth_readback(Psp2SgxVulkan *vk, uint32_t *zs);
+/*
+ * Start the open frame's depth and stencil from I24ZI8S words of its size
+ * instead of the clear values (single-sampled only). zs must stay valid until
+ * the frame ends.
+ */
+void psp2_sgx_vulkan_depth_load(Psp2SgxVulkan *vk, const uint32_t *zs);
 bool psp2_sgx_vulkan_end(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp);
 
 #endif

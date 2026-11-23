@@ -104,40 +104,6 @@ static void psp2_uart_module_watch(Psp2UartState *s, uint8_t ch)
                 }
             }
         }
-        if (s->line[0] == '[' && strstr((const char *)s->line, "]:Starting...")) {
-            const char *l = (const char *)s->line;
-            char name[32];
-            size_t len = strcspn(l + 1, " ]");
-
-            if (len < sizeof(name)) {
-                memcpy(name, l + 1, len);
-                name[len] = 0;
-                psp2_module_started(name);
-            }
-        }
-        if (s->line[0] == '[' && strstr((const char *)s->line, "]:text=0x")) {
-            const char *l = (const char *)s->line;
-            const char *text = strstr(l, "text=0x"), *data = strstr(l, "data=0x");
-            char name[32];
-            size_t len = strcspn(l + 1, " ]");
-
-            if (len < sizeof(name)) {
-                memcpy(name, l + 1, len);
-                name[len] = 0;
-                psp2_module_loaded(name, (uint32_t)strtoul(text + 7, NULL, 16),
-                                   data ? (uint32_t)strtoul(data + 7, NULL, 16) : 0);
-            }
-        }
-        if (strstr((const char *)s->line, "[SceAppMgr")) {
-            const char *text = strstr((const char *)s->line, "text=0x");
-            if (text) {
-                uint32_t base = (uint32_t)strtoul(text + 7, NULL, 16);
-                if (base) {
-                    psp2_appmgr_probe_install(base);
-                    psp2_env_probe_install();
-                }
-            }
-        }
         /*
          * Linux has started: it has no SceKernelCorelock barrier, so the SEV
          * progress rule that barrier needs would only throttle its spinlocks.

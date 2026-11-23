@@ -159,7 +159,7 @@ typedef struct SgxPixelInputs {
     uint32_t texture[SGX_PIXEL_TEXTURES][4];
     uint8_t conversion[SGX_PIXEL_TEXTURES];
     unsigned textures, iterators;
-    bool minpack;
+    uint16_t minpack;       /* DOUTT MINPACK, a bit per texture issue */
     /* Each iterator issue in PDS order: its DOUTI word, TAGSIZE and ITRSIZE words. */
     uint32_t douti[SGX_PIXEL_ITERATORS];
     uint8_t tag_size[SGX_PIXEL_ITERATORS], itr_size[SGX_PIXEL_ITERATORS];
@@ -374,7 +374,7 @@ void sgx_isp_tick(Psp2Sgx *s);
  * caller selects the 3D MMU, validates the control stream and preserves TA
  * registers. */
 bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t record,
-                     const uint32_t scissor[4], bool f16_target);
+                     const uint32_t scissor[4], Psp2SgxTargetFormat target);
 
 /*
  * Reads the texture that four texture state words describe through the current

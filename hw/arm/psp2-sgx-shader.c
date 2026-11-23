@@ -27,6 +27,7 @@
 #define USSE_NOP    UINT64_C(0xf800094000000000)
 #define USSE_EMIT   UINT64_C(0xfb275000a0200000)    /* EMITVTX */
 #define USSE_END    (UINT64_C(1) << 50)
+#define USSE_NOP_END UINT64_C(0xf804014000000000)   /* libgxm's NOP.end */
 
 /*
  * An immediate PHAS, whose USE1 half carries IMM (bit 18, always set
@@ -141,6 +142,7 @@ enum {
     SPV_OP_TYPE_FUNCTION = 33,
     SPV_OP_CONSTANT = 43,
     SPV_OP_CONSTANT_COMPOSITE = 44,
+    SPV_OP_MEMORY_MODEL = 14,
     SPV_OP_FUNCTION = 54,
     SPV_OP_FUNCTION_END = 56,
     SPV_OP_VARIABLE = 59,
@@ -155,6 +157,7 @@ enum {
     SPV_OP_COMPOSITE_INSERT = 82,
     SPV_OP_IMAGE_SAMPLE_IMPLICIT_LOD = 87,
     SPV_OP_IMAGE_FETCH = 95,
+    SPV_OP_IMAGE_READ = 98,
     SPV_OP_IMAGE = 100,
     SPV_OP_CONVERT_F_TO_S = 110,
     SPV_OP_BITCAST = 124,
@@ -206,6 +209,7 @@ enum {
     SPV_DECORATION_LOCATION = 30,
     SPV_DECORATION_BINDING = 33,
     SPV_DECORATION_DESCRIPTOR_SET = 34,
+    SPV_DECORATION_INPUT_ATTACHMENT_INDEX = 43,
     SPV_DECORATION_OFFSET = 35,
     SPV_BUILT_IN_POSITION = 0,
     SPV_BUILT_IN_FRAG_COORD = 15,
@@ -226,8 +230,10 @@ enum {
     SPV_MODE_ORIGIN_UPPER_LEFT = 7,
     SPV_MODE_LOCAL_SIZE = 17,
     SPV_CAPABILITY_SHADER = 1,
+    SPV_CAPABILITY_INPUT_ATTACHMENT = 40,
     SPV_DIM_2D = 1,
     SPV_DIM_CUBE = 3,
+    SPV_DIM_SUBPASS_DATA = 6,
     GLSL_ROUND = 1,
     GLSL_FABS = 4,
     GLSL_FLOOR = 8,
@@ -346,6 +352,8 @@ static GArray *spv_finish(SpvModule *m, uint32_t model)
     spv_emit(m, SPV_PREAMBLE, SPV_OP_EXT_INST_IMPORT,
              SPV_WORDS(m->glsl, glsl_name[0], glsl_name[1], glsl_name[2], glsl_name[3]), 5);
     memcpy(entry + 4, m->interface, m->interfaces * sizeof(uint32_t));
+    /* Logical addressing, GLSL450 memory model: required before the entry point. */
+    SPV_EMIT(m, SPV_PREAMBLE, SPV_OP_MEMORY_MODEL, 0, 1);
     spv_emit(m, SPV_PREAMBLE, SPV_OP_ENTRY_POINT, entry, 4 + m->interfaces);
     if (model == SPV_MODEL_FRAGMENT) {
         SPV_EMIT(m, SPV_PREAMBLE, SPV_OP_EXECUTION_MODE, m->main, SPV_MODE_ORIGIN_UPPER_LEFT);
@@ -546,6 +554,7 @@ typedef struct FragmentState {
     uint32_t pa[SGX_USSE_REGISTERS], r[SGX_USSE_REGISTERS], o[SGX_USSE_REGISTERS];
     bool initialized[SGX_USSE_REGISTERS], r_initialized[SGX_USSE_REGISTERS];
     bool o_initialized[SGX_USSE_REGISTERS];
+    bool dest_wanted;       /* a read of o0 or o1 found them unwritten */
     /*
      * F16 halves (bit 0 low, bit 1 high) with no defined value in a word that is
      * not initialized; a write computed them from an unwritten FPINTERNAL lane or
@@ -568,6 +577,7 @@ typedef struct FragmentState {
     uint32_t secondary[SGX_FRAGMENT_SECONDARY_WORDS];
     uint32_t sa_block, sa_word, texture[SGX_FRAGMENT_TEXTURES], texture_type, unit[2];
     uint32_t cube_type;         /* the sampled cube image type, made on first use */
+    bool output_one;            /* an F32 target: o0 is the only output word */
     uint16_t texture_cube;      /* bindings less one declared as cube maps */
     uint32_t varying[SGX_VERTEX_SETS][2];   /* perspective-correct, then linear */
     uint32_t predicate[4];      /* p0..p3 as SPIR-V bools, 0 while unwritten */
@@ -795,6 +805,7 @@ static bool frag_load(FragmentState *f, unsigned bank, unsigned word, uint32_t *
         return true;
     }
     if (word >= SGX_USSE_REGISTERS || (!written[word] && !halves[word])) {
+        f->dest_wanted |= bank == SGX_VEC_OUTPUT && word < 2;
         error_setg(errp, "read of unwritten word %u in bank %u", word, bank);
         return false;
     }
@@ -1690,11 +1701,148 @@ static bool frag_blend_decode(uint64_t insn, SgxBlend *blend, Error **errp)
     return true;
 }
 
+/*
+ * o0 and o1 as the target holds the pixel before the program runs: the output
+ * buffer is the tile's colour, and a program that reads it before writing blends
+ * in the shader (a game's lighting adds each light with VMAD2 o0, ..., o0).
+ * The host reads the pixel from the colour attachment as a subpass input at set
+ * 1, binding 0, and packs it as the end of the program unpacks it: two half
+ * words, two float words or one U8 word.
+ */
+/*
+ * The colour of a float target from o0 and o1 as the program ends: an F32F32
+ * target's two floats, or an F16 target's four halves, which the PBE orders
+ * x..w, red to alpha, as its swizzle says. Returns 0 when a word is unwritten.
+ */
+static uint32_t frag_end_float(FragmentState *f, bool output_f32, Error **errp)
+{
+    SpvModule *m = &f->m;
+    uint32_t lane[4];
+    uint8_t undefined = 0;
+
+    for (unsigned k = 0; k < 2; k++) {
+        if (output_f32 && f->output_one && k) {
+            lane[k] = spv_float(m, 0);      /* an F32 target has no second lane */
+            continue;
+        }
+        if (!f->o_initialized[k] && !f->o_undefined[k]) {
+            error_setg(errp, "%s output words are unwritten", output_f32 ? "F32" : "F16");
+            return 0;
+        }
+        if (output_f32) {
+            undefined |= (!f->o_initialized[k]) << k;
+            lane[k] = f->o_initialized[k] ? SPV_OP(m, SPV_OP_BITCAST, m->type_float, f->o[k]) :
+                                            spv_float(m, 0);
+        } else {
+            undefined |= frag_halves(f, f->o[k], f->o_initialized[k], f->o_undefined[k],
+                                     lane + k * 2) << (k * 2);
+        }
+    }
+    if (output_f32) {
+        /* An F32F32 target stores o0 and o1 as its two float components. */
+        return frag_color(f, SPV_OP(m, SPV_OP_COMPOSITE_CONSTRUCT, m->type_vec4,
+                                    lane[0], lane[1], spv_float(m, 0), spv_float(m, 0)),
+                          undefined);
+    }
+    return frag_color(f, SPV_OP(m, SPV_OP_COMPOSITE_CONSTRUCT, m->type_vec4,
+                                lane[0], lane[1], lane[2], lane[3]),
+                      undefined);
+}
+
+static void frag_dest(FragmentState *f, bool output_f16, bool output_f32)
+{
+    SpvModule *m = &f->m;
+    uint32_t image = spv_id(m), ivec2 = spv_id(m), origin = spv_id(m), variable, texel;
+    const uint32_t zero = spv_constant(m, m->type_int, 0);
+
+    SPV_EMIT(m, SPV_PREAMBLE, SPV_OP_CAPABILITY, SPV_CAPABILITY_INPUT_ATTACHMENT);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_IMAGE, image, m->type_float, SPV_DIM_SUBPASS_DATA,
+             0, 0, 0, 2, 0);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_VECTOR, ivec2, m->type_int, 2);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_CONSTANT_COMPOSITE, ivec2, origin, zero, zero);
+    variable = spv_variable(m, SPV_STORAGE_UNIFORM_CONSTANT, image);
+    SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, variable, SPV_DECORATION_DESCRIPTOR_SET, 1);
+    SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, variable, SPV_DECORATION_BINDING, 0);
+    SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, variable,
+             SPV_DECORATION_INPUT_ATTACHMENT_INDEX, 0);
+    texel = SPV_OP(m, SPV_OP_IMAGE_READ, m->type_vec4, SPV_OP(m, SPV_OP_LOAD, image, variable),
+                   origin);
+    for (unsigned k = 0; k < 2; k++) {
+        f->o[k] = output_f16 ? frag_pack_half(f, frag_pair(f, texel, k * 2)) :
+                  output_f32 ? frag_bits(f, frag_lane(f, texel, k)) :
+                  SPV_OP(m, SPV_OP_EXT_INST, m->type_uint, m->glsl, GLSL_PACK_UNORM4X8, texel);
+        f->o_initialized[k] = true;
+        f->o_undefined[k] = 0;
+    }
+}
+
+static bool frag_compile(const uint64_t *code, uint32_t entry_pc,
+                         const SgxFragmentInterface *interface, bool read_dest,
+                         SgxFragmentProgram *program, bool *dest_wanted, Error **errp);
+static bool frag_test(FragmentState *f, uint64_t insn, Error **errp);
+
+/*
+ * ATST8 with feedback, as the GXM compiler emits it for a discard: the pixel
+ * passes where the instruction predicate holds and is killed elsewhere (Vita3K's
+ * usse_program_analyzer reads SPRED as the negated kill predicate). The sources
+ * are unused temporaries; the ISP takes the pass or fail as punch-through
+ * feedback, which a phase waiting on WAITCOND_PT follows.
+ */
+static bool frag_visibility_test(FragmentState *f, uint64_t insn, Error **errp)
+{
+    SpvModule *m = &f->m;
+    const uint32_t hi = insn >> 32;
+    const unsigned spred = (hi >> 9) & 3;
+    const unsigned predicate = spred == 2 ? 1 : 0;
+    uint32_t pass, merge = spv_id(m), kill = spv_id(m);
+
+    /* END, SYNCS, C10, PDSTENABLE, TWOSIDED, OPTDWD, DISABLEFEEDBACK. */
+    if ((insn & USSE_END) || (hi & 0x00c00078) || !spred) {
+        error_setg(errp, "ATST8 form not modelled");
+        return false;
+    }
+    if (!f->predicate[predicate]) {
+        error_setg(errp, "ATST8 predicate p%u is unwritten", predicate);
+        return false;
+    }
+    pass = f->predicate[predicate];
+    if (spred == 3) {
+        pass = SPV_OP(m, SPV_OP_LOGICAL_NOT, f->type_bool, pass);
+    }
+    SPV_EMIT(m, SPV_CODE, SPV_OP_SELECTION_MERGE, merge, 0);
+    SPV_EMIT(m, SPV_CODE, SPV_OP_BRANCH_CONDITIONAL, pass, merge, kill);
+    SPV_EMIT(m, SPV_CODE, SPV_OP_LABEL, kill);
+    spv_emit(m, SPV_CODE, SPV_OP_KILL, NULL, 0);
+    SPV_EMIT(m, SPV_CODE, SPV_OP_LABEL, merge);
+    return true;
+}
+
 bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
                           const SgxFragmentInterface *interface,
                           SgxFragmentProgram *program, Error **errp)
 {
+    bool dest_wanted = false;
+    Error *local = NULL;
+
+    program->reads_dest = false;
+    if (frag_compile(code, entry_pc, interface, false, program, &dest_wanted, &local)) {
+        return true;
+    }
+    if (!dest_wanted || !interface->dest_read) {
+        error_propagate(errp, local);
+        return false;
+    }
+    error_free(local);
+    program->reads_dest = true;
+    return frag_compile(code, entry_pc, interface, true, program, &dest_wanted, errp);
+}
+
+static bool frag_compile(const uint64_t *code, uint32_t entry_pc,
+                         const SgxFragmentInterface *interface, bool read_dest,
+                         SgxFragmentProgram *program, bool *dest_wanted, Error **errp)
+{
     const bool output_f16 = interface->output_f16;
+    const bool output_f32 = interface->output_f32;
     g_autofree FragmentState *f = g_new0(FragmentState, 1);
     SpvModule *m = &f->m;
     Error *local = NULL;
@@ -1702,6 +1850,8 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
     unsigned count = 0, words = 0, issued = 0, phase_end = 0, kills = 0;
     int texture_state[SGX_FRAGMENT_TEXTURES];
     SgxBlend blend = { .write_mask = 15 };
+
+    f->output_one = interface->output_one;
 
     for (unsigned t = 0; t < SGX_FRAGMENT_TEXTURES; t++) {
         texture_state[t] = -1;
@@ -1728,7 +1878,8 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
             (issue->use_lanes && (issue->use_lanes > 4 ||
                                   (issue->use_set >= SGX_VERTEX_SETS &&
                                    !issue->use_position))) ||
-            (issue->texture_words && ((issue->texture_words != 2 &&
+            (issue->texture_words && ((issue->texture_words != 1 &&
+                                       issue->texture_words != 2 &&
                                        issue->texture_words != 4) ||
                                       issue->texture_set >= SGX_VERTEX_SETS))) {
             FRAG_FAIL("PDS issue %u not modelled", i);
@@ -1777,7 +1928,7 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
             /* Issues take the low texture units in PDS order; dependent reads follow them. */
             texel = frag_sample(f, issued++, coordinate, false);
             for (unsigned lane = 0; lane < 4; lane += 4 / issue->texture_words) {
-                f->pa[words++] = issue->texture_words == 4 ?
+                f->pa[words++] = issue->texture_words != 2 ?
                                  frag_bits(f, frag_lane(f, texel, lane)) :
                                  frag_pack_half(f, frag_pair(f, texel, lane));
             }
@@ -1785,6 +1936,9 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
     }
     for (unsigned word = 0; word < words; word++) {
         f->initialized[word] = true;
+    }
+    if (read_dest) {
+        frag_dest(f, output_f16, output_f32);
     }
     /*
      * A PHAS at the entry hands over to a successor phase, which the shell's textured
@@ -1827,6 +1981,23 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
         /* A NOP.end that closes the first phase is a NOP with its END cleared. */
         if (insn == USSE_PHAS || insn == USSE_NOP || insn == (USSE_NOP_END & ~USSE_END) ||
             (!n && phase_end)) {
+            continue;
+        }
+        if (insn == USSE_NOP_END) {
+            /* The previous instruction left the output words; the NOP ends the program. */
+            if (output_f16 || output_f32) {
+                output = frag_end_float(f, output_f32, &local);
+                if (!output) {
+                    goto unsupported;
+                }
+            } else {
+                if (!f->o_initialized[0]) {
+                    FRAG_FAIL("U8 output word is unwritten at NOP.end");
+                }
+                output = frag_color(f, SPV_OP(m, SPV_OP_EXT_INST, m->type_vec4, m->glsl,
+                                              GLSL_UNPACK_UNORM4X8, f->o[0]),
+                                    f->o_packed_undefined[0]);
+            }
             continue;
         }
         if ((insn >> 59) == 1 && ((lo >> 12) & 7) == 1 && ((hi >> 7) & 15) == 3 &&
@@ -2118,8 +2289,8 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
                 if (!to_output || pck.dest != 0) {
                     FRAG_FAIL("end instruction does not write output zero");
                 }
-                if (output_f16) {
-                    FRAG_FAIL("U8 output into an F16 target");
+                if (output_f16 || output_f32) {
+                    FRAG_FAIL("U8 output into a float target");
                 }
                 output = frag_color(f, SPV_OP(m, SPV_OP_EXT_INST, m->type_vec4, m->glsl,
                                               GLSL_UNPACK_UNORM4X8, f->o[0]),
@@ -2155,8 +2326,8 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
             if (!f->packed[0] && f->o_packed_undefined[0]) {
                 FRAG_FAIL("%s blends undefined lanes", name);
             }
-            if (output_f16) {
-                FRAG_FAIL("U8 output into an F16 target");
+            if (output_f16 || output_f32) {
+                FRAG_FAIL("U8 output into a float target");
             }
             output = SPV_OP(m, SPV_OP_EXT_INST, m->type_vec4, m->glsl, GLSL_UNPACK_UNORM4X8,
                             f->packed[0] ? f->pa[0] : f->o[0]);
@@ -2167,7 +2338,7 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
             UsseWordCopy copy;
             SgxVecInsn vec[SGX_VEC_OPS];
             unsigned operations;
-            uint32_t bits, lane[4];
+            uint32_t bits;
             uint8_t undefined = 0;
 
             if (usse_word_copy(insn, &copy)) {
@@ -2196,20 +2367,13 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
                     goto unsupported;
                 }
                 if (vec->end) {
-                    /* The PBE orders lanes x..w, red to alpha, as its swizzle says. */
-                    if (!output_f16) {
+                    if (!output_f16 && !output_f32) {
                         FRAG_FAIL("vector end instruction needs an F16 target");
                     }
-                    for (unsigned k = 0; k < 2; k++) {
-                        if (!f->o_initialized[k] && !f->o_undefined[k]) {
-                            FRAG_FAIL("F16 output words are unwritten");
-                        }
-                        undefined |= frag_halves(f, f->o[k], f->o_initialized[k],
-                                                 f->o_undefined[k], lane + k * 2) << (k * 2);
+                    output = frag_end_float(f, output_f32, &local);
+                    if (!output) {
+                        goto unsupported;
                     }
-                    output = frag_color(f, SPV_OP(m, SPV_OP_COMPOSITE_CONSTRUCT, m->type_vec4,
-                                                  lane[0], lane[1], lane[2], lane[3]),
-                                        undefined);
                 }
                 continue;
             }
@@ -2233,6 +2397,7 @@ unsupported:
     error_propagate_prepend(errp, local, "unsupported USSE at +0x%x: %016" PRIx64 ": ",
                             (count - 1) * 8, code[count - 1]);
 fail:
+    *dest_wanted = f->dest_wanted;
     spv_free(m);
     return false;
 }
@@ -5717,9 +5882,11 @@ static unsigned texture_texel_bytes(SgxTextureFormat format)
     case SGX_TEXTURE_F16_R000:
         return 2;
     case SGX_TEXTURE_U8U8U8U8_ABGR:
+    case SGX_TEXTURE_U8U8U8U8_1BGR:
     case SGX_TEXTURE_U8U8U8U8_ARGB:
     case SGX_TEXTURE_S8S8S8S8_ABGR:
     case SGX_TEXTURE_U2F10F10F10_ABGR:
+    case SGX_TEXTURE_X8U24:
         return 4;
     case SGX_TEXTURE_F16F16F16F16_RGBA:
     case SGX_TEXTURE_F16F16F16F16_ABGR:
@@ -6010,6 +6177,8 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
      * and an RGBA F16F16F16F16 texel ends with its red word. The initial setup's
      * iris reads U8 R000 and an ARGB mip chain, and a later draw into its target
      * a U8 1RRR texture; SWIZ takes gxm's SCE_GXM_TEXTURE_SWIZZLE1 numbering (R000 6,
+     * 1RRR 5), so a game's 384x192 U8 with SWIZ 1 is 000R, the texel in red alone; libpaf reads F16 R000, its ABGR and RGBA render targets
+     * and ABGR textures; A game samples a 960x544 X8U8U8U8_1BGR (SWIZ 4) texture.
      */
     static const struct {
         uint32_t format, word3;
@@ -6022,6 +6191,7 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
         { 0x60000000, 0x90000000, SGX_TEXTURE_U8_000R, false },
         { 0x6b000000, 0xe0000000, SGX_TEXTURE_F16_R000, true },
         { 0x6c000000, 0x80000000, SGX_TEXTURE_U8U8U8U8_ABGR, false },
+        { 0x6c000000, 0xc0000000, SGX_TEXTURE_U8U8U8U8_1BGR, false },
         { 0x6c000000, 0x90000000, SGX_TEXTURE_U8U8U8U8_ARGB, false },
         { 0x7b000000, 0xa0000000, SGX_TEXTURE_F16F16F16F16_RGBA, true },
         { 0x7b000000, 0x80000000, SGX_TEXTURE_F16F16F16F16_ABGR, true },
@@ -6066,6 +6236,11 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
     layout->width = twiddled ? 1u << ((words[1] >> 16) & 15) : ((words[1] >> 12) & 4095) + 1;
     layout->height = twiddled ? 1u << (words[1] & 15) : (words[1] & 4095) + 1;
     layout->levels = 1;
+    layout->f32 = false;
+    layout->gamma = false;
+    layout->tiled = tiled;
+    layout->twiddled = twiddled;
+    layout->stride = 0;
     layout->addr_u = layout->addr_v = SGX_TEXTURE_ADDR_CLAMP;
     layout->mip_linear = false;
     layout->cube = false;
@@ -6097,6 +6272,27 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
         layout->f16 = false;
         layout->index_bytes = ROUND_UP(layout->width, 8) / (p8 ? 1 : 2) * layout->height;
         layout->palette_bytes = p8 ? 1024 : 64;
+        return true;
+    }
+    /*
+     */
+    if (format == 0xd5000000 && words[3] == 0x80000000 && !(words[2] & 3) &&
+        texture_sampling(words[0] & ~0x07fe0e06u, layout) && layout->levels == 1 &&
+        !layout->mip_linear) {
+        const unsigned stride = ((((words[0] >> 17) & 0x3ff) << 3) | ((words[0] >> 9) & 7) |
+                                 (((words[0] >> 1) & 3) << 13)) + 1;
+
+        if (stride < layout->width) {
+            error_setg(errp, "X8U24 stride %u under its width %u", stride, layout->width);
+            return false;
+        }
+        layout->format = SGX_TEXTURE_X8U24;
+        layout->min_nearest = layout->mag_nearest;
+        layout->f16 = false;
+        layout->f32 = true;
+        layout->stride = stride;
+        layout->index_bytes = (stride * (layout->height - 1) + layout->width) * 4;
+        layout->palette_bytes = 0;
         return true;
     }
     /*
@@ -6183,7 +6379,8 @@ size_t sgx_texture_decoded_bytes(const SgxTextureLayout *layout)
 
     for (unsigned level = 0; level < layout->levels; level++) {
         bytes += (size_t)texture_level_size(layout->width, level) *
-                 texture_level_size(layout->height, level) * (layout->f16 ? 8 : 4);
+                 texture_level_size(layout->height, level) *
+                 (layout->f16 || layout->f32 ? 8 : 4);
     }
     return layout->cube ? bytes * 6 : bytes;
 }
@@ -6193,6 +6390,19 @@ void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
 {
     const unsigned bytes = texture_texel_bytes(layout->format);
 
+    if (layout->format == SGX_TEXTURE_X8U24) {
+        for (unsigned y = 0; y < layout->height; y++) {
+            for (unsigned x = 0; x < layout->width; x++) {
+                const uint32_t zs = ldl_le_p(indices + ((size_t)y * layout->stride + x) * 4);
+                const float depth = (zs & 0xffffff) / 16777215.0f, stencil = zs >> 24;
+
+                memcpy(rgba, &depth, 4);
+                memcpy(rgba + 4, &stencil, 4);
+                rgba += 8;
+            }
+        }
+        return;
+    }
     if (texture_bc(layout->format) || texture_pvrtc(layout->format)) {
         /* A cube map's faces follow each other, each a face_bytes chain; others have one. */
         for (unsigned face = 0; face < (layout->cube ? 6 : 1); face++) {
@@ -6277,6 +6487,11 @@ void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
                     break;
                 case SGX_TEXTURE_U8U8U8U8_ABGR:
                     memcpy(rgba, texel, 4);
+                    break;
+                case SGX_TEXTURE_U8U8U8U8_1BGR:
+                    /* 1BGR: the ABGR bytes' colour, alpha one (a game's 960x544 X8U8U8U8). */
+                    memcpy(rgba, texel, 3);
+                    rgba[3] = 0xff;
                     break;
                 case SGX_TEXTURE_U8U8U8U8_ARGB:
                     /* Blue, green, red and alpha bytes. */

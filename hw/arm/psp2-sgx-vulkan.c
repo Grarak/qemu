@@ -23,9 +23,10 @@
 
 /* Indexed by Psp2SgxTargetFormat. */
 static const VkFormat vulkan_target_formats[PSP2_SGX_TARGET_FORMATS] = {
-    VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT,
+    VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
+    VK_FORMAT_R32_SFLOAT,
 };
-static const unsigned vulkan_target_bytes[] = { 4, 8 };
+static const unsigned vulkan_target_bytes[PSP2_SGX_TARGET_FORMATS] = { 4, 8, 8, 4 };
 #define VULKAN_DEPTH_FORMAT VK_FORMAT_D32_SFLOAT_S8_UINT
 
 typedef struct VulkanPipeline {
@@ -56,6 +57,7 @@ typedef struct VulkanTexture {
 
 typedef struct VulkanDraw {
     VkPipeline pipeline;
+    bool reads_dest;                    /* binds the target as set 1 */
     unsigned sets;                      /* texture coordinate sets at binding 1 */
     unsigned textures;
     VkViewport viewport;
@@ -84,6 +86,10 @@ struct Psp2SgxVulkan {
     /* Indexed by texture count: the SA uniform block at binding 0, then the textures. */
     VkDescriptorSetLayout set_layout[SGX_FRAGMENT_TEXTURES + 1];
     VkPipelineLayout layout[SGX_FRAGMENT_TEXTURES + 1];
+    /* Set 1 of a program that reads its target: the colour attachment as a subpass input. */
+    VkDescriptorSetLayout dest_set_layout;
+    VkPipelineLayout dest_layout[SGX_FRAGMENT_TEXTURES + 1];
+    bool order_access;                  /* VK_EXT_rasterization_order_attachment_access */
     bool mirror_clamp;                  /* VK_KHR_sampler_mirror_clamp_to_edge */
     VkDeviceSize uniform_alignment;     /* of uniform buffer offsets, at least 4 */
     /*
@@ -95,6 +101,7 @@ struct Psp2SgxVulkan {
     VkRenderPass render_pass[PSP2_SGX_TARGET_FORMATS];        /* indexed by Psp2SgxTargetFormat */
     /* Four samples a pixel resolved into the target, indexed by Psp2SgxTargetFormat. */
     VkRenderPass multisample_pass[PSP2_SGX_TARGET_FORMATS];
+    VkRenderPass depth_load_pass[PSP2_SGX_TARGET_FORMATS];  /* single-sampled, depth loaded */
     GArray *background;                 /* SPIR-V of the background fragment stage */
     VkBuffer staging;
     VkDeviceMemory staging_memory;
@@ -138,6 +145,8 @@ struct Psp2SgxVulkan {
     Psp2SgxTargetFormat frame_format;
     float frame_depth;
     unsigned frame_samples;
+    uint32_t *depth_out;                /* this frame's I24ZI8S depth store, if any */
+    const uint32_t *depth_in;           /* and the I24ZI8S depth it starts from */
     GByteArray *target, *geometry;
     GArray *draws;                      /* VulkanDraw */
     GArray *textures;                   /* VulkanFrameTexture: this frame's uploads */
@@ -342,7 +351,8 @@ static bool vulkan_render_passes(Psp2SgxVulkan *vk, Error **errp)
 {
     /*
      * Each pass loads the uploaded target and leaves it ready for readback. Its
-     * depth starts at the frame's clear value and is discarded.
+     * depth starts at the frame's clear value and is kept for a depth store
+     * (psp2_sgx_vulkan_depth_readback).
      */
     VkAttachmentDescription attachments[2] = {
         {
@@ -357,20 +367,30 @@ static bool vulkan_render_passes(Psp2SgxVulkan *vk, Error **errp)
             .format = VULKAN_DEPTH_FORMAT,
             .samples = VK_SAMPLE_COUNT_1_BIT,
             .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
             .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-            .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            .stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
             .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         },
     };
-    VkAttachmentReference color = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+    /*
+     * Single-sampled passes also read the colour attachment as a subpass input,
+     * for programs that blend in the shader (sgx_fragment_compile reads_dest). With
+     * rasterization order access, each fragment reads what earlier ones wrote.
+     */
+    VkAttachmentReference color = { 0, VK_IMAGE_LAYOUT_GENERAL };
+    const VkAttachmentReference input = { 0, VK_IMAGE_LAYOUT_GENERAL };
     VkAttachmentReference depth = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
     VkSubpassDescription subpass = {
         .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
         .colorAttachmentCount = 1,
         .pColorAttachments = &color,
         .pDepthStencilAttachment = &depth,
+        .inputAttachmentCount = 1,
+        .pInputAttachments = &input,
+        .flags = vk->order_access ?
+                 VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT : 0,
     };
     VkSubpassDependency dependencies[] = {
         {
@@ -411,6 +431,22 @@ static bool vulkan_render_passes(Psp2SgxVulkan *vk, Error **errp)
             return false;
         }
     }
+    /*
+     * A depth load copies the depth and stencil in before the pass, which then
+     * keeps them. Load operations do not affect render pass compatibility, so
+     * the same pipelines and framebuffers serve both.
+     */
+    attachments[1].loadOp = attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    attachments[1].initialLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    for (unsigned i = 0; i < ARRAY_SIZE(vk->depth_load_pass); i++) {
+        attachments[0].format = vulkan_target_formats[i];
+        if (!vulkan_ok(vkCreateRenderPass(vk->device, &info, NULL, &vk->depth_load_pass[i]),
+                       "vkCreateRenderPass", errp)) {
+            return false;
+        }
+    }
+    attachments[1].loadOp = attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attachments[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     /*
      * The multisampled passes render four samples a pixel with four-sample depth
@@ -426,6 +462,10 @@ static bool vulkan_render_passes(Psp2SgxVulkan *vk, Error **errp)
     multisampled[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     multisampled[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     subpass.pResolveAttachments = &resolve;
+    subpass.inputAttachmentCount = 0;
+    subpass.pInputAttachments = NULL;
+    subpass.flags = 0;
+    color.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     info.attachmentCount = ARRAY_SIZE(multisampled);
     info.pAttachments = multisampled;
     for (unsigned i = 0; i < ARRAY_SIZE(vk->multisample_pass); i++) {
@@ -454,6 +494,11 @@ static bool vulkan_init(Psp2SgxVulkan *vk, Error **errp)
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
         .queueCount = 1,
         .pQueuePriorities = &priority,
+    };
+    const char *enabled[2];
+    VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT order_features = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT,
+        .rasterizationOrderColorAttachmentAccess = VK_TRUE,
     };
     VkDeviceCreateInfo device_info = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -529,6 +574,26 @@ static bool vulkan_init(Psp2SgxVulkan *vk, Error **errp)
     vk->storage_alignment = MAX(properties.limits.minStorageBufferOffsetAlignment, 4);
     vkGetPhysicalDeviceMemoryProperties(vk->physical, &vk->memory);
     queue_info.queueFamilyIndex = pool_info.queueFamilyIndex = vk->family;
+    {
+        uint32_t extensions = 0;
+        g_autofree VkExtensionProperties *extension = NULL;
+
+        vkEnumerateDeviceExtensionProperties(vk->physical, NULL, &extensions, NULL);
+        extension = g_new0(VkExtensionProperties, MAX(extensions, 1));
+        vkEnumerateDeviceExtensionProperties(vk->physical, NULL, &extensions, extension);
+        for (uint32_t e = 0; e < extensions; e++) {
+            vk->order_access |= !strcmp(extension[e].extensionName,
+                                        VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME);
+            vk->mirror_clamp |= !strcmp(extension[e].extensionName,
+                                        VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
+        }
+    }
+    device_info.ppEnabledExtensionNames = enabled;
+    if (vk->order_access) {
+        enabled[device_info.enabledExtensionCount++] =
+            VK_EXT_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXTENSION_NAME;
+        device_info.pNext = &order_features;
+    }
     if (vk->mirror_clamp) {
         enabled[device_info.enabledExtensionCount++] =
             VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME;
@@ -574,7 +639,21 @@ static bool vulkan_init(Psp2SgxVulkan *vk, Error **errp)
         }
     }
     vk->background = sgx_fragment_background();
+    {
+        const VkDescriptorSetLayoutBinding dest = {
+            0, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL,
+        };
+
+        set_info.bindingCount = 1;
+        set_info.pBindings = &dest;
+        if (!vulkan_ok(vkCreateDescriptorSetLayout(vk->device, &set_info, NULL,
+                                                   &vk->dest_set_layout),
+                       "vkCreateDescriptorSetLayout", errp)) {
+            return false;
+        }
+    }
     for (unsigned n = 0; n < ARRAY_SIZE(vk->layout); n++) {
+        const VkDescriptorSetLayout both[2] = { vk->set_layout[n], vk->dest_set_layout };
         VkPipelineLayoutCreateInfo layout_info = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
             .setLayoutCount = 1,
@@ -582,6 +661,13 @@ static bool vulkan_init(Psp2SgxVulkan *vk, Error **errp)
         };
 
         if (!vulkan_ok(vkCreatePipelineLayout(vk->device, &layout_info, NULL, &vk->layout[n]),
+                       "vkCreatePipelineLayout", errp)) {
+            return false;
+        }
+        layout_info.setLayoutCount = 2;
+        layout_info.pSetLayouts = both;
+        if (!vulkan_ok(vkCreatePipelineLayout(vk->device, &layout_info, NULL,
+                                              &vk->dest_layout[n]),
                        "vkCreatePipelineLayout", errp)) {
             return false;
         }
@@ -640,11 +726,14 @@ static void vulkan_release(Psp2SgxVulkan *vk)
         }
         for (unsigned n = 0; n < ARRAY_SIZE(vk->layout); n++) {
             vkDestroyPipelineLayout(vk->device, vk->layout[n], NULL);
+            vkDestroyPipelineLayout(vk->device, vk->dest_layout[n], NULL);
             vkDestroyDescriptorSetLayout(vk->device, vk->set_layout[n], NULL);
         }
+        vkDestroyDescriptorSetLayout(vk->device, vk->dest_set_layout, NULL);
         for (unsigned i = 0; i < ARRAY_SIZE(vk->render_pass); i++) {
             vkDestroyRenderPass(vk->device, vk->render_pass[i], NULL);
             vkDestroyRenderPass(vk->device, vk->multisample_pass[i], NULL);
+            vkDestroyRenderPass(vk->device, vk->depth_load_pass[i], NULL);
         }
         for (unsigned i = 0; i < sizeof(vk->sampler) / sizeof(VkSampler); i++) {
             vkDestroySampler(vk->device, (&vk->sampler[0][0][0][0][0][0])[i], NULL);
@@ -736,10 +825,12 @@ static bool vulkan_target(Psp2SgxVulkan *vk, uint32_t width, uint32_t height,
     if (!vulkan_image(vk, width, height, 1, false, VK_SAMPLE_COUNT_1_BIT,
                       vulkan_target_formats[format],
                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
                       &vk->image, &vk->image_memory, &vk->view, errp) ||
         !vulkan_image(vk, width, height, 1, false, rate, VULKAN_DEPTH_FORMAT,
-                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                       &vk->depth_image, &vk->depth_memory, &vk->depth_view, errp) ||
         (samples == 4 &&
          !vulkan_image(vk, width, height, 1, false, rate, vulkan_target_formats[format],
@@ -815,6 +906,9 @@ static VkPipeline vulkan_pipeline(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Er
     };
     VkPipelineColorBlendStateCreateInfo color = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .flags = draw->reads_dest ?
+                 VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT :
+                 0,
         .attachmentCount = 1,
         .pAttachments = &blend,
     };
@@ -864,7 +958,8 @@ static VkPipeline vulkan_pipeline(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Er
         .pDepthStencilState = &depth,
         .pColorBlendState = &color,
         .pDynamicState = &dynamic,
-        .layout = vk->layout[draw->textures],
+        .layout = draw->reads_dest ? vk->dest_layout[draw->textures] :
+                                     vk->layout[draw->textures],
         .renderPass = vk->frame_samples == 4 ? vk->multisample_pass[vk->frame_format] :
                                                vk->render_pass[vk->frame_format],
     };
@@ -878,7 +973,9 @@ static VkPipeline vulkan_pipeline(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Er
             n + 1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 16 * n,
         };
     }
-    words[0] = draw->textures | draw->blend.enable << 3 | draw->depth_compare << 5 | draw->depth_write << 8 | sets << 9 |
+    /* The texture count takes a field of its own: three bits held only up to 7. */
+    words[0] = draw->blend.enable << 3 | draw->reads_dest << 4 |
+               draw->depth_compare << 5 | draw->depth_write << 8 | sets << 9 |
                (vk->frame_samples == 4) << 13 | draw->blend.write_mask << 14;
     words[1] = draw->blend.src_color | draw->blend.dst_color << 5 | draw->blend.color_op << 10 |
                draw->blend.src_alpha << 13 | draw->blend.dst_alpha << 18 |
@@ -961,6 +1058,8 @@ bool psp2_sgx_vulkan_begin(Psp2SgxVulkan *vk, const uint8_t *pixels, unsigned wi
     vk->frame_format = format;
     vk->frame_depth = depth;
     vk->frame_samples = samples;
+    vk->depth_out = NULL;
+    vk->depth_in = NULL;
     vk->open = true;
     if (samples == 4) {
         /* A full-screen triangle loads each pixel into all of its samples. */
@@ -1009,6 +1108,7 @@ static VkDeviceSize vulkan_geometry(Psp2SgxVulkan *vk, const void *data, size_t 
 bool psp2_sgx_vulkan_draw(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **errp)
 {
     VulkanDraw queued = {
+        .reads_dest = draw->reads_dest,
         .textures = draw->textures,
         .sets = draw->varyings ? draw->varying_sets : 0,
         .viewport = { draw->viewport[0], draw->viewport[1], draw->viewport[2],
@@ -1460,6 +1560,13 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
                               vulkan_target_bytes[vk->frame_format];
     /* The geometry follows the target and its readback, at a uniform buffer offset. */
     const VkDeviceSize base = ROUND_UP(size * 2, vk->uniform_alignment);
+    /* A depth store reads the depth, then the stencil, back after the geometry. */
+    const VkDeviceSize depth_base = ROUND_UP(base + vk->geometry->len, 16);
+    const VkDeviceSize pixels_count = (VkDeviceSize)width * height;
+    const bool store_depth = vk->depth_out && vk->frame_samples == 1;
+    const bool load_depth = vk->depth_in && vk->frame_samples == 1;
+    /* A depth load's float depth and stencil bytes follow the store's. */
+    const VkDeviceSize load_base = depth_base + pixels_count * 5;
     const guint count = vk->draws->len;
     const guint image_count = count * SGX_FRAGMENT_TEXTURES;
     g_autofree VkImage *images = g_new0(VkImage, image_count);
@@ -1468,13 +1575,16 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
     g_autofree VkDescriptorSet *sets = g_new0(VkDescriptorSet, count);
     g_autofree VkDescriptorSetLayout *set_layouts = g_new0(VkDescriptorSetLayout, count);
     VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
-    VkDescriptorPoolSize pool_sizes[2] = {
+    VkDescriptorPoolSize pool_sizes[3] = {
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, count },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 0 },
+        { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1 },
     };
+    VkDescriptorSet dest_set = VK_NULL_HANDLE;
+    bool reads_dest = false;
     VkDescriptorPoolCreateInfo pool_info = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = count,
+        .maxSets = count + 1,
         .poolSizeCount = 1,
         .pPoolSizes = pool_sizes,
     };
@@ -1513,7 +1623,8 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
     guint images_used = 0;
     bool ok = false;
 
-    if (!vulkan_staging(vk, base + vk->geometry->len, errp) ||
+    if (!vulkan_staging(vk, store_depth || load_depth ? load_base + pixels_count * 5 :
+                                                        base + vk->geometry->len, errp) ||
         !vulkan_target(vk, width, height, vk->frame_format, vk->frame_samples, errp)) {
         goto out;
     }
@@ -1524,8 +1635,20 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
 
         set_layouts[i] = vk->set_layout[draw->textures];
         pool_sizes[1].descriptorCount += draw->textures;
+        reads_dest |= draw->reads_dest;
     }
-    pool_info.poolSizeCount = pool_sizes[1].descriptorCount ? 2 : 1;
+    if (reads_dest && (vk->frame_samples != 1 || !vk->order_access)) {
+        error_setg(errp, "a program reading its %s target is not modelled",
+                   vk->frame_samples != 1 ? "multisampled" : "unordered");
+        goto out;
+    }
+    /* The sampler count may be zero: pool sizes must not be, so keep it last but one. */
+    if (!pool_sizes[1].descriptorCount) {
+        pool_sizes[1] = pool_sizes[2];
+        pool_info.poolSizeCount = 2;
+    } else {
+        pool_info.poolSizeCount = 3;
+    }
     if (!vulkan_ok(vkCreateDescriptorPool(vk->device, &pool_info, NULL, &descriptor_pool),
                    "vkCreateDescriptorPool", errp)) {
         goto out;
@@ -1534,6 +1657,30 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
     if (!vulkan_ok(vkAllocateDescriptorSets(vk->device, &allocate, sets),
                    "vkAllocateDescriptorSets", errp)) {
         goto out;
+    }
+    if (reads_dest) {
+        const VkDescriptorSetAllocateInfo dest_allocate = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = descriptor_pool,
+            .descriptorSetCount = 1,
+            .pSetLayouts = &vk->dest_set_layout,
+        };
+        const VkDescriptorImageInfo target = {
+            VK_NULL_HANDLE, vk->view, VK_IMAGE_LAYOUT_GENERAL,
+        };
+        VkWriteDescriptorSet write = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,
+            .pImageInfo = &target,
+        };
+
+        if (!vulkan_ok(vkAllocateDescriptorSets(vk->device, &dest_allocate, &dest_set),
+                       "vkAllocateDescriptorSets", errp)) {
+            goto out;
+        }
+        write.dstSet = dest_set;
+        vkUpdateDescriptorSets(vk->device, 1, &write, 0, NULL);
     }
     /* Set i belongs to draw i: its SA words, then its textures in the next images. */
     for (guint i = 0; i < count; i++) {
@@ -1643,8 +1790,41 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
     vkCmdCopyBufferToImage(vk->command, vk->staging, vk->image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    if (load_depth) {
+        float *depth = (float *)(vk->mapped + load_base);
+        uint8_t *stencil = vk->mapped + load_base + pixels_count * 4;
+        VkBufferImageCopy aspects[2] = {
+            {
+                .bufferOffset = load_base,
+                .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
+                .imageExtent = { width, height, 1 },
+            }, {
+                .bufferOffset = load_base + pixels_count * 4,
+                .imageSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 },
+                .imageExtent = { width, height, 1 },
+            },
+        };
+
+        for (VkDeviceSize n = 0; n < pixels_count; n++) {
+            depth[n] = (vk->depth_in[n] & 0xffffff) / 16777215.0f;
+            stencil[n] = vk->depth_in[n] >> 24;
+        }
+        barrier.image = vk->depth_image;
+        barrier.subresourceRange = (VkImageSubresourceRange){
+            VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1,
+        };
+        barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.srcAccessMask = 0;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(vk->command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
+        vkCmdCopyBufferToImage(vk->command, vk->staging, vk->depth_image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, aspects);
+    }
     pass.renderPass = vk->frame_samples == 4 ? vk->multisample_pass[vk->frame_format] :
-                                               vk->render_pass[vk->frame_format];
+                      load_depth ? vk->depth_load_pass[vk->frame_format] :
+                                   vk->render_pass[vk->frame_format];
     pass.framebuffer = vk->framebuffer;
     vkCmdBeginRenderPass(vk->command, &pass, VK_SUBPASS_CONTENTS_INLINE);
     for (guint i = 0; i < count; i++) {
@@ -1663,8 +1843,15 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
         if (draw->sets) {
             vkCmdBindVertexBuffers(vk->command, 1, 1, &vk->staging, &varyings);
         }
-        vkCmdBindDescriptorSets(vk->command, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                vk->layout[draw->textures], 0, 1, &sets[i], 0, NULL);
+        if (draw->reads_dest) {
+            const VkDescriptorSet both[2] = { sets[i], dest_set };
+
+            vkCmdBindDescriptorSets(vk->command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    vk->dest_layout[draw->textures], 0, 2, both, 0, NULL);
+        } else {
+            vkCmdBindDescriptorSets(vk->command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                    vk->layout[draw->textures], 0, 1, &sets[i], 0, NULL);
+        }
         vkCmdBindIndexBuffer(vk->command, vk->staging, base + draw->index,
                              VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(vk->command, draw->indices, 1, 0, 0, 0);
@@ -1673,6 +1860,32 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
     copy.bufferOffset = size;
     vkCmdCopyImageToBuffer(vk->command, vk->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            vk->staging, 1, &copy);
+    if (store_depth) {
+        VkBufferImageCopy aspects[2] = {
+            {
+                .bufferOffset = depth_base,
+                .imageSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1 },
+                .imageExtent = { width, height, 1 },
+            }, {
+                .bufferOffset = depth_base + pixels_count * 4,
+                .imageSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 },
+                .imageExtent = { width, height, 1 },
+            },
+        };
+
+        barrier.image = vk->depth_image;
+        barrier.subresourceRange = (VkImageSubresourceRange){
+            VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1,
+        };
+        barrier.oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(vk->command, VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
+        vkCmdCopyImageToBuffer(vk->command, vk->depth_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               vk->staging, 2, aspects);
+    }
     submit.pCommandBuffers = &vk->command;
 
     if (!vulkan_ok(vkEndCommandBuffer(vk->command), "vkEndCommandBuffer", errp) ||
@@ -1682,6 +1895,17 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
         goto out;
     }
     memcpy(pixels, vk->mapped + size, size);
+    if (store_depth) {
+        const float *depth = (const float *)(vk->mapped + depth_base);
+        const uint8_t *stencil = vk->mapped + depth_base + pixels_count * 4;
+
+        /* I24ZI8S: 24-bit unsigned normalised depth under the stencil byte. */
+        for (VkDeviceSize n = 0; n < pixels_count; n++) {
+            const float z = MIN(MAX(depth[n], 0.0f), 1.0f);
+
+            vk->depth_out[n] = (uint32_t)lrintf(z * 16777215.0f) | (uint32_t)stencil[n] << 24;
+        }
+    }
     ok = true;
 
 out:
@@ -1695,15 +1919,42 @@ out:
     return ok;
 }
 
+void psp2_sgx_vulkan_depth_load(Psp2SgxVulkan *vk, const uint32_t *zs)
+{
+    assert(vk->open);
+    vk->depth_in = zs;
+}
+
+void psp2_sgx_vulkan_depth_readback(Psp2SgxVulkan *vk, uint32_t *zs)
+{
+    assert(vk->open);
+    vk->depth_out = zs;
+}
+
 bool psp2_sgx_vulkan_end(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
 {
+    bool ok;
+
     assert(vk->open);
     vk->open = false;
     if (!vk->draws->len) {
         memcpy(pixels, vk->target->data, vk->target->len);
+        if (vk->depth_out) {
+            /* Nothing drew: every pixel keeps the loaded, or clear, depth and stencil. */
+            const uint32_t z = lrintf(MIN(MAX(vk->frame_depth, 0.0f), 1.0f) * 16777215.0f);
+
+            for (size_t n = 0; n < (size_t)vk->frame_width * vk->frame_height; n++) {
+                vk->depth_out[n] = vk->depth_in && vk->frame_samples == 1 ? vk->depth_in[n] : z;
+            }
+        }
+        vk->depth_out = NULL;
+        vk->depth_in = NULL;
         return true;
     }
-    if (!vulkan_render(vk, pixels, errp)) {
+    ok = vulkan_render(vk, pixels, errp);
+    vk->depth_out = NULL;
+    vk->depth_in = NULL;
+    if (!ok) {
         /* A failed call can leave the command buffer pending or the device lost. */
         vulkan_release(vk);
         return false;

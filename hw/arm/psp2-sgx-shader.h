@@ -52,6 +52,7 @@ typedef enum SgxTextureFormat {
     SGX_TEXTURE_U8_000R,
     SGX_TEXTURE_F16_R000,
     SGX_TEXTURE_U8U8U8U8_ABGR,
+    SGX_TEXTURE_U8U8U8U8_1BGR,
     SGX_TEXTURE_U8U8U8U8_ARGB,
     SGX_TEXTURE_F16F16F16F16_RGBA,
     SGX_TEXTURE_F16F16F16F16_ABGR,
@@ -65,6 +66,8 @@ typedef enum SgxTextureFormat {
     SGX_TEXTURE_BC1,
     SGX_TEXTURE_BC2,
     SGX_TEXTURE_BC3,
+    /* A depth-stencil store sampled back; texels decode to F32 depth and stencil words. */
+    SGX_TEXTURE_X8U24,
 } SgxTextureFormat;
 
 /*
@@ -84,6 +87,7 @@ typedef struct SgxTextureLayout {
     unsigned index_bytes, palette_bytes;    /* texel data and palette sizes */
     SgxTextureFormat format;
     bool f16;               /* decodes to half-float words, otherwise to bytes */
+    bool f32;               /* decodes to two float words (depth, stencil) instead */
     bool gamma;             /* DOUTT0 GAMMA: sRGB colour bytes decode to linear halves */
     bool tiled;             /* TEXTYPE TILED: 32x32 tiles, each row-major, in row-major order */
     bool twiddled;          /* TEXTYPE 2D: power-of-two sides, texels in Morton order */
@@ -94,6 +98,7 @@ typedef struct SgxTextureLayout {
     uint8_t addr_u, addr_v; /* UADDRMODE and VADDRMODE, SgxTextureAddr */
     bool mip_linear;        /* MIPFILTER: filtering between mip levels */
     uint8_t dadjust;        /* DADJUST: level of detail bias in eighths from -3.875, 0 at 31 */
+    unsigned stride;        /* texels a row in memory, where the format has its own */
 } SgxTextureLayout;
 
 #define SGX_VERTEX_TEXTURES 2
@@ -205,7 +210,8 @@ typedef struct SgxFragmentIssue {
     bool use_zero;          /* a set the vertex program does not write: zero words */
     bool use_position;      /* USEISSUE_POSITION: the pixel centre, depth and 1/w, no set */
     uint8_t texture_set;    /* coordinates of the texture issue, perspective-correct */
-    uint8_t texture_words;  /* the sample's 2 F16 or 4 F32 words */
+    uint8_t texture_words;  /* the sample's 2 F16 or 4 F32 words, or 1 MINPACK F32 word */
+    bool texture_project;   /* TEXPROJ_T: the coordinate's x and y over its fourth lane */
     bool texture_zero;      /* a set the vertex program does not write: sampled at (0, 0) */
 } SgxFragmentIssue;
 
@@ -214,6 +220,10 @@ typedef struct SgxFragmentInterface {
     unsigned issues;
     SgxFragmentIssue issue[SGX_FRAGMENT_ISSUES];
     bool output_f16;        /* o0/o1 hold four half-float colour lanes */
+    bool output_f32;        /* o0/o1 hold two float lanes (an F32F32 target) */
+    bool output_one;        /* with output_f32: o0 alone, an F32 target's one lane */
+    /* A program that reads o0 or o1 before writing them may read the target's pixel. */
+    bool dest_read;
 } SgxFragmentInterface;
 
 #define SGX_FRAGMENT_SECONDARY_WORDS 128    /* SA words in the fragment uniform block */
@@ -238,6 +248,8 @@ typedef struct SgxFragmentProgram {
     int texture_state[SGX_FRAGMENT_TEXTURES];
     /* Bit n: texture n is sampled as a cube map (SMP CDIM UVS), otherwise as 2D. */
     uint16_t texture_cube;
+    /* o0 and o1 start as the target's pixel, a subpass input at set 1, binding 0. */
+    bool reads_dest;
 } SgxFragmentProgram;
 
 /*

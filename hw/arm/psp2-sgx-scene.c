@@ -598,6 +598,12 @@ static bool sgx_host_vertices(Psp2Sgx *s)
         uint8_t *data = sgx_texture_load(s, s->ta_sa + program->texture_state[t],
                                          &textures[t].layout, &err);
 
+        if (data && (textures[t].layout.f32 || textures[t].layout.cube)) {
+            g_free(data);
+            data = NULL;
+            error_setg(&err, "vertex texture %u: %s textures not modelled", t,
+                       textures[t].layout.cube ? "cube map" : "depth-stencil");
+        }
         if (!data) {
             return sgx_host_vertices_failed(s, task, code, err);
         }
@@ -893,13 +899,21 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
              * ALWAYS without depth writes, its ripple surface opaque LE, SceShell's
              * quads translucent ALWAYS and InitialSetup's iris translucent LE.
              * Every back word seen is opaque LE, with or without DWRITEDIS.
+             * TAGWRITEDIS (bit 21) marks a game's depth-only draws; the host
+             * raster masks their colour store.
              * CPRES adds the front ISPC word and SREF: the
              * stencil comparison, its three operations and both masks, which the
              * host raster applies. Without CPRES there is no stencil test, and
              * state[3] is whatever ISPC word an earlier draw left.
              */
-            (state[1] & ~(widened ? 0xffd781ffu : 0x0fd001ffu)) != 0x200 ||
-            ((state[1] >> 25) & 7) > 1 ||
+            (state[1] & ~(widened ? 0xfff781ffu : 0x0ff001ffu)) != 0x200 ||
+            /*
+             * PASSTYPE opaque, translucent or TRANSPT, translucent punch-through:
+             * A game's frontend has one. A
+             * punch-through pass differs only where its pixel program kills pixels,
+             * and the fragment decoder refuses the instructions that do.
+             */
+            ((state[1] >> 25) & 7) > 2 ||
             state[2] ||
             ((state[1] & 0x100) && state[3] >> 28) ||
             /*
@@ -1451,6 +1465,127 @@ static bool sgx_scene_reclaim(Psp2Sgx *s, SgxScene *scene, const char **failure)
 }
 
 
+/* A half float's value; scene.c has no softfloat. */
+static float sgx_half_value(uint16_t h)
+{
+    const int exponent = (h >> 10) & 31;
+    float value = exponent == 31 ? ((h & 1023) ? NAN : INFINITY) :
+                  ldexpf(exponent ? 1024 + (h & 1023) : (h & 1023),
+                         (exponent ? exponent : 1) - 25);
+
+    return h & 0x8000 ? -value : value;
+}
+
+/* A value in [0, 1] as a half float, rounded to nearest. */
+static uint16_t sgx_half_unit(float value)
+{
+    int exponent;
+    float mantissa;
+
+    if (!(value > 0)) {
+        return 0;
+    }
+    if (value >= 1) {
+        return 0x3c00;
+    }
+    if (value < 0x1p-14f) {
+        return lrintf(ldexpf(value, 24));
+    }
+    mantissa = frexpf(value, &exponent);        /* value = mantissa * 2^exponent */
+    return ((exponent + 14) << 10) + lrintf((mantissa * 2 - 1) * 1024);
+}
+
+/*
+ * Guest U8 pixels to the renderer's RGBA16F ones, or back, with sRGB red, green and
+ * blue under gamma. Alpha is linear either way.
+ */
+static void sgx_frame_u8(uint8_t *packed, uint8_t *half, unsigned pixels, bool to_half,
+                         bool gamma)
+{
+    for (unsigned n = 0; n < pixels * 4; n++) {
+        const bool colour = gamma && n % 4 != 3;
+
+        if (to_half) {
+            float c = packed[n] / 255.0f;
+
+            if (colour) {
+                c = c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
+            }
+            stw_le_p(half + n * 2, sgx_half_unit(c));
+        } else {
+            float c = sgx_half_value(lduw_le_p(half + n * 2));
+
+            c = isnan(c) ? 0 : MIN(MAX(c, 0.0f), 1.0f);
+            if (colour) {
+                c = c <= 0.0031308f ? c * 12.92f : 1.055f * powf(c, 1 / 2.4f) - 0.055f;
+            }
+            packed[n] = lrintf(c * 255);
+        }
+    }
+}
+
+/* Guest U8 pixels to the renderer's RGBA8 ones as red under opaque alpha, or back. */
+static void sgx_frame_r8(uint8_t *packed, uint8_t *rgba, unsigned pixels, bool to_rgba)
+{
+    for (unsigned n = 0; n < pixels; n++) {
+        if (to_rgba) {
+            stl_le_p(rgba + n * 4, 0xff000000u | packed[n]);
+        } else {
+            packed[n] = rgba[n * 4];
+        }
+    }
+}
+
+/* The renderer's target for a guest format, and whether the F10 conversion joins them. */
+static Psp2SgxTargetFormat sgx_frame_target(uint32_t format, unsigned bpp, bool converted)
+{
+    return format == SGX_PBE_U8_R ? PSP2_SGX_TARGET_RGBA8 :
+           format == SGX_PBE_F32F32_GR ? PSP2_SGX_TARGET_RG32F :
+           format == SGX_PBE_F32_R ? PSP2_SGX_TARGET_R32F :
+           bpp == 8 || converted ? PSP2_SGX_TARGET_RGBA16F : PSP2_SGX_TARGET_RGBA8;
+}
+
+/* A half float as an unsigned 10-bit float, rounded to nearest even; negatives are 0. */
+static uint32_t sgx_f10_from_half(uint16_t h)
+{
+    if (h & 0x8000) {
+        return (h & 0x7fff) > 0x7c00 ? 0x3ff : 0;       /* a NaN stays one */
+    }
+    if (h >= 0x7c00) {
+        return h > 0x7c00 ? 0x3ff : 0x3e0;
+    }
+    return (h + 0xf + ((h >> 5) & 1)) >> 5;
+}
+
+/*
+ * Guest U2F10F10F10 pixels to the renderer's RGBA16F ones, or back. The F10
+ * fields share the half float's exponent bias, so they widen by a shift.
+ */
+static void sgx_frame_f10(uint8_t *packed, uint8_t *half, unsigned pixels, bool to_half)
+{
+    for (unsigned n = 0; n < pixels; n++) {
+        if (to_half) {
+            const uint32_t word = ldl_le_p(packed + n * 4);
+            static const uint16_t alpha[4] = { 0x0000, 0x3555, 0x3955, 0x3c00 };
+
+            for (unsigned c = 0; c < 3; c++) {
+                stw_le_p(half + n * 8 + c * 2, ((word >> (c * 10)) & 0x3ff) << 5);
+            }
+            stw_le_p(half + n * 8 + 6, alpha[word >> 30]);
+        } else {
+            /* Alpha rounds to thirds: positive halves order as their bits do. */
+            const uint16_t a = lduw_le_p(half + n * 8 + 6);
+            uint32_t word = (uint32_t)((a & 0x8000) || a > 0x7c00 ? 0 : a >= 0x3aab ? 3 :
+                                       a >= 0x3800 ? 2 : a >= 0x3155 ? 1 : 0) << 30;
+
+            for (unsigned c = 0; c < 3; c++) {
+                word |= sgx_f10_from_half(lduw_le_p(half + n * 8 + c * 2)) << (c * 10);
+            }
+            stl_le_p(packed + n * 4, word);
+        }
+    }
+}
+
 /* Guest pixels to the renderer's red-first layout, or back: reversing an RGBA
  * F16 pixel's words is its own inverse. ABGR U8 bytes are already red first. */
 static void sgx_frame_swizzle(uint8_t *data, unsigned pixels, uint32_t format)
@@ -1488,12 +1623,94 @@ static bool sgx_frame_io(const hwaddr *pages, unsigned origin, unsigned offset,
     return true;
 }
 
-/* Diagnostic recording only: RGBA F16 guest pixels clamped to RGBA8. */
-static void sgx_frame_preview(const uint8_t *f16, uint8_t *rgba, unsigned pixels)
+/*
+ * A span of pixels [x0, x1) on each row [y0, y1) between the linear image data
+ * and the framebuffer. A tiled surface
+ * stores 32x32-pixel tiles one after another, row by row across the stride,
+ * and each tile's pixels row by row (the layout Vita3K's
+ * tiled_texture_to_linear_texture reads back), so a span is contiguous only
+ * within one tile.
+ */
+static bool sgx_frame_span(const hwaddr *pages, unsigned origin, uint8_t *data,
+                           unsigned width, unsigned bpp, bool tiled, unsigned y0,
+                           unsigned y1, unsigned x0, unsigned x1, bool write)
 {
+    for (unsigned y = y0; y < y1; y++) {
+        for (unsigned x = x0; x < x1;) {
+            const unsigned end = tiled ? MIN(x1, (x | 31) + 1) : x1;
+            const unsigned at = tiled ? ((y / 32) * (width / 32) + x / 32) * 1024 +
+                                        (y % 32) * 32 + x % 32 : y * width + x;
+
+            if (!sgx_frame_io(pages, origin, at * bpp, data + (y * width + x) * bpp,
+                              (end - x) * bpp, write)) {
+                return false;
+            }
+            x = end;
+        }
+    }
+    return true;
+}
+
+/*
+ * A linear depth-stencil buffer's rows between zs and GPU virtual memory: each
+ * row is ZLSEXTENT tiles of I24ZI8S words, of which the frame's width are used.
+ */
+static bool sgx_zls_rows(Psp2Sgx *s, uint32_t zls, uint32_t base, uint32_t *zs,
+                         unsigned width, unsigned height, bool write)
+{
+    const uint32_t stride = (((zls >> 3) & 0xff) + 1) * 32 * 4;
+
+    for (unsigned y = 0; y < height; y++) {
+        uint8_t *row = (uint8_t *)(zs + (size_t)y * width);
+
+        for (unsigned done = 0; done < width * 4;) {
+            const uint32_t va = base + y * stride + done;
+            const unsigned count = MIN(width * 4 - done, 4096 - (va & 4095));
+            hwaddr pa;
+
+            if (!sgx_xlate(s, va, &pa, write ? "ISP depth store" : "ISP depth load")) {
+                return false;
+            }
+            if (write) {
+                sgx_phys_write(pa, row + done, count);
+            } else {
+                sgx_phys_read(pa, row + done, count);
+            }
+            done += count;
+        }
+    }
+    return true;
+}
+
+/* Diagnostic recording only: RGBA F16 or RG F32 guest pixels clamped to RGBA8. */
+static void sgx_frame_preview(const uint8_t *src, uint8_t *rgba, unsigned pixels, uint32_t format)
+{
+    if (format == SGX_PBE_U8_R) {
+        for (unsigned n = 0; n < pixels; n++) {
+            stl_le_p(rgba + n * 4, 0xff000000u | src[n] * 0x010101u);
+        }
+        return;
+    }
+    if (format == SGX_PBE_F32F32_GR || format == SGX_PBE_F32_R) {
+        const unsigned floats = format == SGX_PBE_F32_R ? 1 : 2;
+
+        for (unsigned n = 0; n < pixels; n++) {
+            for (unsigned c = 0; c < 4; c++) {
+                float value = 0;
+
+                if (c < floats) {
+                    memcpy(&value, src + (n * floats + c) * 4, sizeof(value));
+                }
+                rgba[n * 4 + c] = c == 3 ? 255 : isnan(value) ? 0 :
+                                  lrint(MIN(MAX(value, 0.0f), 1.0f) * 255);
+            }
+        }
+        return;
+    }
     for (unsigned n = 0; n < pixels * 4; n++) {
-        /* Words A, B, G, R become bytes R, G, B, A. */
-        uint16_t h = lduw_le_p(f16 + (n / 4 * 4 + 3 - n % 4) * 2);
+        /* Words A, B, G, R become bytes R, G, B, A; ABGR words are R, G, B, A already. */
+        uint16_t h = lduw_le_p(src + (format == SGX_PBE_F16F16F16F16_ABGR ? n :
+                                      n / 4 * 4 + 3 - n % 4) * 2);
         int exponent = (h >> 10) & 31;
         double value = exponent == 31 ? ((h & 1023) ? NAN : INFINITY) :
                        ldexp(exponent ? 1024 + (h & 1023) : (h & 1023),
@@ -1525,11 +1742,16 @@ void sgx_isp_tick(Psp2Sgx *s)
     uint32_t base = s->regs[0xcac / 4] & 0xfff00000, framebuffer, format, zls;
     unsigned zloads = 0;
     float background;
-    unsigned width, height, right, bpp, bytes, origin, page_count;
+    unsigned width, height, right, bpp, bytes, extent, origin, page_count;
+    bool tiled;
     SgxRegionLayout l;
     g_autofree uint8_t *readback = NULL;
     g_autofree uint8_t *pixels = NULL;
+    g_autofree uint8_t *converted = NULL;  /* the renderer's pixels, when they differ */
+    uint8_t *host;
     g_autofree hwaddr *frame_pages = NULL;
+    g_autofree uint32_t *zstore = NULL;
+    g_autofree uint32_t *zload = NULL;
     Error *err = NULL;
     const char *failure = "entry state";
 
@@ -1563,10 +1785,12 @@ void sgx_isp_tick(Psp2Sgx *s)
      * clip. Source 2's size nibbles only describe twiddled layouts. Tiles the
      * region layout leaves out are never emitted, so they bound the surface.
      */
-    format = packet[0] & 0xfffe0000;
+    format = packet[0] & 0xf3fe0000;
+    tiled = ((packet[0] >> 26) & 3) == 1;
     framebuffer = packet[1] & ~3u;
     width = ((packet[2] & 0x3fff) + 1) * 2;
-    bpp = format == SGX_PBE_F16F16F16F16_RGBA ? 8 : 4;
+    bpp = format == SGX_PBE_F16F16F16F16_RGBA || format == SGX_PBE_F16F16F16F16_ABGR ||
+          format == SGX_PBE_F32F32_GR ? 8 : format == SGX_PBE_U8_R ? 1 : 4;
     if (!sgx_isp_regions(s, &l, regions)) {
         failure = "region layout";
         goto done;
@@ -1612,20 +1836,31 @@ void sgx_isp_tick(Psp2Sgx *s)
         samples = 4;
         sideband = 5;       /* TILERELATIVE and SCALE_AA */
     }
+    /* GAMMACORRECT on the one format that converts half floats to bytes. */
+    if (format == SGX_PBE_U8U8U8U8_ABGR_F16 &&
+        (s->pbe_sideband & 0x3000) == SGX_PBESB_GAMMA) {
+        sideband |= SGX_PBESB_GAMMA;
+    }
     right = MIN(MIN((packet[5] & 0xfff) + 1, width), (l.xmax + 1) * tile);
     height = MIN(((packet[5] >> 12) & 0xfff) + 1, (l.ymax + 1) * tile);
     bytes = width * height * bpp;
+    /* A tiled surface takes whole tiles. */
+    extent = tiled ? width * ROUND_UP(height, 32) * bpp : bytes;
     origin = framebuffer & 4095;
-    if ((format != SGX_PBE_U8U8U8U8_ABGR && format != SGX_PBE_F16F16F16F16_RGBA) ||
+    if ((format != SGX_PBE_U8U8U8U8_ABGR && format != SGX_PBE_F16F16F16F16_RGBA &&
+         format != SGX_PBE_F16F16F16F16_ABGR && format != SGX_PBE_F32F32_GR &&
+         format != SGX_PBE_U2F10F10F10_ABGR_F16 && format != SGX_PBE_F32_R &&
+         format != SGX_PBE_U8U8U8U8_ABGR_F16 && format != SGX_PBE_U8_R) ||
+        ((packet[0] >> 26) & 3) > 1 || (tiled && width % 32) ||
         ((packet[0] >> 8) & 0x1ff) != 32 * 32 / partitions || (packet[0] & 0xff) ||
         (packet[1] & 3) || (packet[2] & ~0x3fffu) || packet[3] ||
         (packet[4] & 0xffffff) || (packet[5] & 0xff000000) || width > 2048 ||
-        (uint64_t)framebuffer + bytes > (1ULL << 32) ||
+        (uint64_t)framebuffer + extent > (1ULL << 32) ||
         s->pbe_sideband != sideband || s->pbe_flags != 1) {
         failure = "PBE surface packet";
         goto done;
     }
-    page_count = (origin + bytes + 4095) / 4096;
+    page_count = (origin + extent + 4095) / 4096;
     readback = g_malloc(bytes);
     pixels = g_malloc(bytes);
     frame_pages = g_new(hwaddr, page_count);
@@ -1636,7 +1871,8 @@ void sgx_isp_tick(Psp2Sgx *s)
             goto done;
         }
     }
-    if (!sgx_frame_io(frame_pages, origin, 0, pixels, bytes, false)) {
+    if (!sgx_frame_span(frame_pages, origin, pixels, width, bpp, tiled, 0, height, 0, width,
+                        false)) {
         failure = "framebuffer mapping";
         goto done;
     }
@@ -1666,6 +1902,21 @@ void sgx_isp_tick(Psp2Sgx *s)
             }
             zloads += (zls & 0xe000) && ((zls & 2) || (header & 0x20000000));
         }
+    }
+    /*
+     * The one load modelled mirrors the store below: FORCEZLOAD with ZLOADEN (and
+     * SLOADEN, the stencil byte of the same words), no mask, ZLOADFORMAT I24ZI8S,
+     * linear (LOADTILED clear), single-sampled, ZLSEXTENT covering the surface.
+     * A game's lighting pass loads its scene depth this way (ZLSCTL 013660be).
+     */
+    if (zloads && (zls & 0x00e0d002) == 0x00204002 && samples == 1 &&
+        (((zls >> 3) & 0xff) + 1) * 32 >= width) {
+        zload = g_new(uint32_t, (size_t)width * height);
+        if (!sgx_zls_rows(s, zls, s->regs[0x0484 / 4] & ~15u, zload, width, height, false)) {
+            failure = "depth load mapping";
+            goto done;
+        }
+        zloads = 0;
     }
     if (zloads) {
         failure = "depth, stencil or mask load";
@@ -1716,12 +1967,41 @@ void sgx_isp_tick(Psp2Sgx *s)
             goto done;
         }
     }
+    host = pixels;
+    if (format == SGX_PBE_U2F10F10F10_ABGR_F16) {
+        converted = g_malloc((size_t)width * height * 8);
+        sgx_frame_f10(pixels, converted, width * height, true);
+        host = converted;
+    } else if (format == SGX_PBE_U8U8U8U8_ABGR_F16) {
+        converted = g_malloc((size_t)width * height * 8);
+        sgx_frame_u8(pixels, converted, width * height, true, sideband & SGX_PBESB_GAMMA);
+        host = converted;
+    } else if (format == SGX_PBE_U8_R) {
+        converted = g_malloc((size_t)width * height * 4);
+        sgx_frame_r8(pixels, converted, width * height, true);
+        host = converted;
+    }
     /* No guest pixels are published unless every retained draw succeeds. */
-    if (!psp2_sgx_vulkan_begin(s->renderer, pixels, width, height,
-                               bpp == 8 ? PSP2_SGX_TARGET_RGBA16F : PSP2_SGX_TARGET_RGBA8,
+    if (!psp2_sgx_vulkan_begin(s->renderer, host, width, height,
+                               sgx_frame_target(format, bpp, converted),
                                background, samples, &err)) {
         failure = "host raster frame";
         goto done;
+    }
+    /*
+     * The one depth store modelled: FORCEZSTORE with ZSTOREEN, ZSTOREFORMAT
+     * I24ZI8S and a linear layout (STORETILED clear), single-sampled, whose
+     * ZLSEXTENT (the last tile column) covers the surface. A game stores its
+     * 768x384 scene depth this way (ZLSCTL 013660bc) and samples it back as an
+     * X8U24 texture. Other stores are still dropped.
+     */
+    if ((zls & 0x07050004) == 0x01040004 && samples == 1 &&
+        (((zls >> 3) & 0xff) + 1) * 32 >= width) {
+        zstore = g_new(uint32_t, (size_t)width * height);
+        psp2_sgx_vulkan_depth_readback(s->renderer, zstore);
+    }
+    if (zload) {
+        psp2_sgx_vulkan_depth_load(s->renderer, zload);
     }
     scissor[2] = right;
     scissor[3] = height;
@@ -1729,7 +2009,7 @@ void sgx_isp_tick(Psp2Sgx *s)
         sgx_isp_service(s, &ta);
         if (!sgx_raster_draw(s, retained, draw,
                              base + sgx_scene_address(retained->pages, record[draw]),
-                             scissor, bpp == 8)) {
+                             scissor, sgx_frame_target(format, bpp, converted))) {
             failure = "host raster draw";
             goto done;
         }
@@ -1740,7 +2020,7 @@ void sgx_isp_tick(Psp2Sgx *s)
 
     memcpy(pass.packet, packet, sizeof(pass.packet));
     /* Paired with "render finished": between them the render is on the host GPU. */
-    if (!sgx_isp_render(s, pixels, &ta, sgx_tile_pass_progress, &pass, &err)) {
+    if (!sgx_isp_render(s, host, &ta, sgx_tile_pass_progress, &pass, &err)) {
         failure = "host raster frame";
         goto done;
     }
@@ -1753,6 +2033,19 @@ void sgx_isp_tick(Psp2Sgx *s)
         failure = pass.failure;
         goto done;
     }
+    if (converted && format == SGX_PBE_U8_R) {
+        sgx_frame_r8(pixels, converted, width * height, false);
+    } else if (converted && format == SGX_PBE_U8U8U8U8_ABGR_F16) {
+        sgx_frame_u8(pixels, converted, width * height, false, sideband & SGX_PBESB_GAMMA);
+    } else if (converted) {
+        sgx_frame_f10(pixels, converted, width * height, false);
+    }
+    /* ZSTORE_BASE is a GPU virtual address. */
+    if (zstore && !sgx_zls_rows(s, zls, s->regs[0x0488 / 4] & ~15u, zstore, width, height,
+                                true)) {
+        failure = "depth store mapping";
+        goto done;
+    }
     sgx_frame_swizzle(pixels, width * height, format);
     /* The tasks above validated each tile; committing its rows is all that needs pixels. */
     for (unsigned ty = 0; ty <= l.ymax; ty++) {
@@ -1763,9 +2056,8 @@ void sgx_isp_tick(Psp2Sgx *s)
                     unsigned left = tx * tile, end = MIN(right, left + tile);
 
                     if (left < end &&
-                        !sgx_frame_io(frame_pages, origin, (y * width + left) * bpp,
-                                      pixels + (y * width + left) * bpp,
-                                      (end - left) * bpp, true)) {
+                        !sgx_frame_span(frame_pages, origin, pixels, width, bpp, tiled,
+                                        y, y + 1, left, end, true)) {
                         failure = "framebuffer write";
                         goto done;
                     }
@@ -1778,7 +2070,8 @@ void sgx_isp_tick(Psp2Sgx *s)
         goto done;
     }
     s->pbe_pending = 0;
-    if (!sgx_frame_io(frame_pages, origin, 0, readback, bytes, false) ||
+    if (!sgx_frame_span(frame_pages, origin, readback, width, bpp, tiled, 0, height, 0, width,
+                        false) ||
         memcmp(readback, pixels, bytes)) {
         failure = "framebuffer readback";
         goto done;
@@ -1815,10 +2108,10 @@ void sgx_isp_tick(Psp2Sgx *s)
             /* Colour under a dead alpha and a target nothing drew into look alike. */
             unsigned cmin = 255, cmax = 0, covered = 0;
 
-            /* An F16 target is clamped to RGBA8 the way the frame recording does it. */
-            if (bpp == 8) {
+            /* A float target is clamped to RGBA8 the way the frame recording does it. */
+            if (bpp != 4 || format == SGX_PBE_F32_R) {
                 rgba = g_malloc((size_t)width * height * 4);
-                sgx_frame_preview(pixels, rgba, width * height);
+                sgx_frame_preview(pixels, rgba, width * height, format);
                 src = rgba;
             }
             g_string_append_printf(ppm, "P6\n%u %u\n255\n", width, height);
@@ -1857,9 +2150,9 @@ void sgx_isp_tick(Psp2Sgx *s)
                                                 ",\"format\":%u}", framebuffer, physical, format);
         g_autofree uint8_t *preview = NULL;
 
-        if (bpp == 8) {
+        if (bpp != 4 || format == SGX_PBE_F32_R) {
             preview = g_malloc(width * height * 4);
-            sgx_frame_preview(readback, preview, width * height);
+            sgx_frame_preview(readback, preview, width * height, format);
         }
         psp2_frame_stream_write(PSP2_FRAME_SGX, now, preview ? preview : readback, width, height,
                                 framebuffer, true, meta);

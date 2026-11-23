@@ -223,19 +223,6 @@ void psp2_npdrm_patch_moduli(uint32_t text_va);
 extern bool psp2_msif_ecdsa_root_set;
 extern uint8_t psp2_msif_ecdsa_root[PSP2_MSIF_ECDSA_TABLE_SIZE];
 void psp2_msif_patch_ecdsa_root(uint32_t text_va);
-/*
- * Appmgr launch probes (PSP2_APP_TRACE=1): psp2_probe_add/psp2_probe_arm_va are
- * defined in target/arm/helper.c next to the BKPT interception; probe hits are
- * logged as "psp2.probe:" lines on stderr.
- */
-bool psp2_probe_add(uint32_t va, uint8_t id, uint16_t orig);
-bool psp2_probe_arm_va(CPUState *cs, uint32_t va);
-void psp2_appmgr_probe_install(uint32_t text_va);
-void psp2_env_probe_install(void);
-void psp2_module_loaded(const char *name, uint32_t text, uint32_t data);
-void psp2_module_started(const char *name);
-void psp2_env_probes_pause(void);
-void psp2_pfsmgr_probe_install(uint32_t text_va);
 /* The MAIKA register file at 0xE0000000 that the ARM and the Cmep share. */
 typedef struct Psp2Maika Psp2Maika;
 typedef void (*Psp2MaikaCry2ArmNotify)(void *opaque, unsigned channel,

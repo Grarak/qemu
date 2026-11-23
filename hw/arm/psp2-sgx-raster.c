@@ -225,10 +225,9 @@ static bool raster_interface(const SgxPixelInputs *pixel, const SgxVertexLayout 
     unsigned textures = 0;
     int last_use = -1, last_texture = -1;
 
-    if (pixel->iterators > SGX_FRAGMENT_ISSUES || pixel->textures > SGX_PIXEL_TEXTURES ||
-        pixel->minpack) {
-        error_setg(errp, "%u iterator issues, %u texture issues and MINPACK %u not modelled",
-                   pixel->iterators, pixel->textures, pixel->minpack);
+    if (pixel->iterators > SGX_FRAGMENT_ISSUES || pixel->textures > SGX_PIXEL_TEXTURES) {
+        error_setg(errp, "%u iterator issues and %u texture issues not modelled",
+                   pixel->iterators, pixel->textures);
         return false;
     }
     interface->issues = pixel->iterators;
@@ -350,11 +349,15 @@ static bool raster_interface(const SgxPixelInputs *pixel, const SgxVertexLayout 
              * The DOUTI's TEXISSUE field names the coordinate set the issue is projected
              * from, never a texture, so
              * the n-th issuing DOUTI takes the n-th DOUTT's state words, both in PDS order.
-             * DOUTT FCONV 2 samples into two F16 words, 3 into four F32 words.
+             * DOUTT FCONV 2 samples into two F16 words, 3 into four F32 words. MINPACK
+             * packs the converted sample into as few words as its channels take
+             * (minimal packing); modelled for
+             * F32 with TAGSIZE 1, one channel's word, as a game reads its depth.
              */
             const unsigned unit = textures++;
             const unsigned conversion = unit < SGX_PIXEL_TEXTURES ? pixel->conversion[unit] : 0;
-            const unsigned words = conversion == 3 ? 4 : 2;
+            const bool minpack = unit < SGX_PIXEL_TEXTURES && (pixel->minpack >> unit) & 1;
+            const unsigned words = minpack ? (conversion == 3 ? 1 : 0) : conversion == 3 ? 4 : 2;
 
             /*
              * TEXPROJ (9..8) RHW (1) iterates perspective-correct coordinates; T (2) also
@@ -379,7 +382,8 @@ static bool raster_interface(const SgxPixelInputs *pixel, const SgxVertexLayout 
                 (conversion != 2 && conversion != 3) ||
                 pixel->tag_size[i] != words) {
                 error_setg(errp, "texture issue DOUTI %08x with TAGSIZE %u and FCONV %u "
-                           "not modelled", douti, pixel->tag_size[i], conversion);
+                           "%snot modelled", douti, pixel->tag_size[i], conversion,
+                           minpack ? "and MINPACK " : "");
                 return false;
             }
             issue->texture_set = texture;
@@ -422,7 +426,7 @@ static void raster_log_interface(unsigned draw, const SgxPixelInputs *pixel)
 }
 
 bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t record,
-                     const uint32_t scissor[4], bool f16_target)
+                     const uint32_t scissor[4], Psp2SgxTargetFormat target)
 {
     const uint32_t *state = sgx_draw_state(scene, draw);
     bool textured = state[19] == 0x06001000, ok;
@@ -438,7 +442,11 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
     g_autofree uint32_t *index = NULL;
     SgxPixelInputs pixel = { 0 };
     SgxVertexLayout vertex_layout;
-    SgxFragmentInterface interface = { .output_f16 = f16_target };
+    SgxFragmentInterface interface = { .output_f16 = target == PSP2_SGX_TARGET_RGBA16F,
+                                       .output_f32 = target == PSP2_SGX_TARGET_RG32F ||
+                                                     target == PSP2_SGX_TARGET_R32F,
+                                       .output_one = target == PSP2_SGX_TARGET_R32F,
+                                       .dest_read = true };
     SgxFragmentProgram program;
     g_autoptr(GArray) spirv = NULL;
     g_autoptr(GPtrArray) texels = g_ptr_array_new_with_free_func(g_free);
@@ -712,6 +720,7 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
     host = (Psp2SgxDraw){
         .fragment = &g_array_index(program.spirv, uint32_t, 0),
         .fragment_words = program.spirv->len,
+        .reads_dest = program.reads_dest,
         .blend = program.blend,
         /*
          * ISPA DCMPMODE (bits 24..22) and DWRITEDIS (bit 20). The front-face
@@ -736,6 +745,14 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
         .indices = indices,
         .index = index,
     };
+    /*
+     * ISPA TAGWRITEDIS (bit 21): the primitive updates depth and stencil but writes
+     * no tag, so no pixel is shaded or stored. A game's depth-only passes set it;
+     * the host raster keeps the depth and stencil state and masks the colour store.
+     */
+    if (state[1] & (1u << 21)) {
+        host.blend.write_mask = 0;
+    }
     /*
      * The issued texture is texture 0 and dependent reads follow. A dependent
      * read's texture state is in the SA image the program reads.
@@ -768,7 +785,8 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
             .width = layout.width,
             .height = layout.height,
             .levels = layout.levels,
-            .format = layout.f16 ? PSP2_SGX_TARGET_RGBA16F : PSP2_SGX_TARGET_RGBA8,
+            .format = layout.f32 ? PSP2_SGX_TARGET_RG32F :
+                      layout.f16 ? PSP2_SGX_TARGET_RGBA16F : PSP2_SGX_TARGET_RGBA8,
             .nearest = layout.nearest,
             .repeat_u = layout.repeat_u,
             .repeat_v = layout.repeat_v,

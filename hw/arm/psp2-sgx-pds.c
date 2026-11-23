@@ -134,7 +134,7 @@ bool sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0, uint32
                     pixel->texture[issue][n] = src[(n + ((w & (1u << 11)) ? 2 : 0)) % 4];
                 }
                 pixel->conversion[issue] = (w >> 4) & 3;
-                pixel->minpack |= (w & 64) != 0;
+                pixel->minpack |= ((w & 64) != 0) << issue;
                 continue;
             }
             if (pixel && typ == 0 && dest == 2) {
