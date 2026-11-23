@@ -915,6 +915,12 @@ bool psp2_pervasive_dsi_clocked(int head)
 static void psp2_pervasive2_write(void *opaque, hwaddr addr,
                                   uint64_t value, unsigned size)
 {
+    if (getenv("PSP2_PERVASIVE_TRACE")) {
+        fprintf(stderr, "PERVASIVE2 write +%04" HWADDR_PRIx " = %08" PRIx64 " ns=%" PRId64 " cpu%d %s\n",
+                addr, value, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                current_cpu ? current_cpu->cpu_index : -1,
+                current_cpu && arm_is_secure(&ARM_CPU(current_cpu)->env) ? "S" : "NS");
+    }
     Psp2Pervasive *p = opaque;
 
     if (psp2_vnzwin_reg(addr)) {
@@ -958,6 +964,23 @@ static void psp2_usb_phy_reset(void *opaque)
     p->usb_ready = 0;
     p->usb_irq_status = 0;
     psp2_usb_phy_update(p);
+}
+
+/*
+ * ScePervasiveReset +0x10 bit 0 holds the GPU in reset (wiki Pervasive; the
+ * kernel asserts it right before the standby power-off).  A register access
+ * to a block held in reset hangs the bus on the hardware.
+ */
+/*
+ * The GPU domain as the secure world leaves it.  SMC 0x110(0, 0) (SceGpuEs4's
+ * suspend callback) asserts reset +0x1010, gates +0x2010 and sets misc +0x34 = 1;
+ * 0x110(0, 1) clears +0x34 and releases the reset (traced with
+ * PSP2_PERVASIVE_TRACE, writes marked S).  Either state hangs an SGX access.
+ */
+bool psp2_gpu_in_reset(void)
+{
+    return psp2_pervasive &&
+           ((psp2_pervasive->regs[0x1010 / 4] & 1) || (psp2_pervasive->regs[0x34 / 4] & 1));
 }
 
 static uint64_t psp2_pervasive_read(void *opaque, hwaddr addr, unsigned size)
@@ -1011,6 +1034,13 @@ static void psp2_pervasive_write(void *opaque, hwaddr addr, uint64_t value, unsi
 {
     Psp2Pervasive *p = opaque;
 
+    /* PSP2_PERVASIVE_TRACE: every write, with the world (S/NS) of the writing CPU. */
+    if (getenv("PSP2_PERVASIVE_TRACE")) {
+        fprintf(stderr, "PERVASIVE write +%04" HWADDR_PRIx " = %08" PRIx64 " (was %08x) ns=%" PRId64 " cpu%d %s\n",
+                addr, value, p->regs[addr / 4], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                current_cpu ? current_cpu->cpu_index : -1,
+                current_cpu && arm_is_secure(&ARM_CPU(current_cpu)->env) ? "S" : "NS");
+    }
     /*
      * Sony's secure ARM firmware writes bit 0 to +0x54/+0x58/+0x5c/+0x60,
      * waits for it to clear, then acknowledges +0xc0 bits 1/2/3/4 respectively.

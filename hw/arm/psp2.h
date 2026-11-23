@@ -67,6 +67,7 @@
 
 /* The machine's syscon-rtc-lost property: leave the scratch pad's stored date unset. */
 extern bool psp2_syscon_rtc_lost;
+bool psp2_gpu_in_reset(void);
 
 /* The secure world: an SMC trampoline at MVBAR into a device that answers in C. */
 void psp2_add_secmon(MemoryRegion *sysmem);

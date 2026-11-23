@@ -249,7 +249,9 @@ unimp:
 static const MemoryRegionOps psp2_timer_ops = {
     .read = psp2_timer_read,
     .write = psp2_timer_write,
-    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    /* An ldrd of the 64-bit counter is split into two words. */
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
 
