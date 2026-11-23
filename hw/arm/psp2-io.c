@@ -8,6 +8,7 @@
 
 
 #include "qemu/osdep.h"
+#include "qemu/cutils.h"
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
@@ -33,6 +34,8 @@
 #include "hw/core/cpu.h"
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
+#include "ui/console.h"
+#include "ui/input.h"
 #include "psp2.h"
 #include "trace.h"
 
@@ -621,7 +624,7 @@ static Psp2Gpio *psp2_add_gpio(MemoryRegion *sysmem, int bus, hwaddr base, qemu_
  * GPIO0 port 3 high after the words are out; the MCU answers with
  * status_lo, status_hi, length, result, data..., checksum and pulses GPIO0 port 4.
  * Only what the boot asks for is answered; unknown commands get
- * result 0 with a zero payload of four bytes.
+ * result 0 and no payload.
  */
 typedef struct Psp2Syscon {
     Psp2Spi *spi;
@@ -635,7 +638,320 @@ typedef struct Psp2Syscon {
      */
     uint32_t clock_ticks;
     int64_t clock_ns;           /* virtual time clock_ticks was set at */
+    /* HLE input: the SceCtrl button bits held, as the syscon-input schedule sets them. */
+    uint32_t buttons;
+    uint32_t input_next;
+    QEMUTimer *input_timer;
+    GArray *input;              /* Psp2SysconInput steps in time order; configuration */
+    /* HLE input: one front panel contact, as the syscon-touch schedule sets it. */
+    uint16_t touch_x;
+    uint16_t touch_y;
+    uint8_t touch_force;
+    bool touch_present;
+    uint32_t touch_next;
+    QEMUTimer *touch_timer;
+    GArray *touch;              /* Psp2SysconTouch steps in time order; configuration */
+    /*
+     * HLE input from the display window: the keys held now, and the pointer as the one
+     * contact while its left button is down. Written under the BQL by the input handlers
+     * and merged with the schedules in the replies.
+     */
+    uint32_t live_buttons;
+    uint16_t live_x;
+    uint16_t live_y;
+    bool live_touch;
+    /* The console's software cursor, in console pixels; shown while grabbed. */
+    int cursor_x;
+    int cursor_y;
+    bool cursor_defined;
 } Psp2Syscon;
+
+typedef struct Psp2SysconInput {
+    int64_t ns;                 /* guest virtual time */
+    uint32_t buttons;
+} Psp2SysconInput;
+
+typedef struct Psp2SysconTouch {
+    int64_t ns;                 /* guest virtual time */
+    uint16_t x;
+    uint16_t y;
+    uint8_t force;
+    bool present;
+} Psp2SysconTouch;
+
+/*
+ * The front panel's active area, the units TouchDecodeReport clamps a report to,
+ * and which are exactly twice the 960x544 screen.
+ */
+#define PSP2_SYSCON_TOUCH_MAX_X 0x77f
+#define PSP2_SYSCON_TOUCH_MAX_Y 0x43f
+/* SceTouch clamps force to the panel's own 1..0x80, so a firm press is the maximum. */
+#define PSP2_SYSCON_TOUCH_FORCE 0x80
+
+/* The SceCtrl button bits a controls reply can carry. */
+#define PSP2_SYSCON_BUTTONS 0x603ffcf9u
+
+/*
+ * SceCtrl's CtrlSysconPollDone maps the four button bytes of a
+ * 0x0100, 0x0101 or 0x0104 reply onto its button bits and XORs them with 0x4037fcf9, so
+ * every button is active low except HEADPHONE (b3 0x08) and b3 0x02. This is the inverse
+ * mapping. Bits SceCtrl does not read keep the values this model has always answered.
+ */
+static void psp2_syscon_encode_buttons(uint32_t buttons, uint8_t *out)
+{
+    uint32_t raw = buttons ^ 0x4037fcf9u;
+
+    out[0] = (raw >> 4 & 0x0f) | (raw >> 8 & 0xf0);
+    out[1] = (raw & 0x09) | (raw >> 9 & 0x06) | (raw >> 12 & 0x30) | (raw >> 24 & 0x40) | 0x80;
+    out[2] = (raw >> 20 & 0x03) | 0xfc;
+    out[3] = (raw >> 16 & 0x0c) | (raw >> 28 & 0x02) | 0x70;
+}
+
+static void psp2_syscon_input_step(void *opaque)
+{
+    Psp2Syscon *sc = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    while (sc->input_next < sc->input->len) {
+        const Psp2SysconInput *step =
+            &g_array_index(sc->input, Psp2SysconInput, sc->input_next);
+
+        if (step->ns > now) {
+            timer_mod(sc->input_timer, step->ns);
+            return;
+        }
+        sc->buttons = step->buttons;
+        sc->input_next++;
+    }
+}
+
+/* The syscon-input schedule: SECONDS:BUTTONS steps separated by ';', in time order. */
+static void psp2_syscon_parse_input(Psp2Syscon *sc, const char *spec)
+{
+    g_auto(GStrv) steps = g_strsplit(spec, ";", -1);
+
+    sc->input = g_array_new(false, false, sizeof(Psp2SysconInput));
+    for (unsigned i = 0; steps[i]; i++) {
+        g_auto(GStrv) fields = g_strsplit(steps[i], ":", 2);
+        Psp2SysconInput step;
+        double seconds;
+        uint64_t buttons;
+
+        if (g_strv_length(fields) != 2 || qemu_strtod(fields[0], NULL, &seconds) ||
+            !(seconds >= 0 && seconds < INT64_MAX / (double)NANOSECONDS_PER_SECOND) ||
+            qemu_strtou64(fields[1], NULL, 0, &buttons) ||
+            (buttons & ~(uint64_t)PSP2_SYSCON_BUTTONS)) {
+            error_report("psp2.syscon: invalid syscon-input step '%s'; expected "
+                         "SECONDS:BUTTONS with button bits in 0x%08x",
+                         steps[i], PSP2_SYSCON_BUTTONS);
+            exit(EXIT_FAILURE);
+        }
+        step.ns = (int64_t)(seconds * NANOSECONDS_PER_SECOND + 0.5);
+        step.buttons = buttons;
+        if (sc->input->len &&
+            step.ns < g_array_index(sc->input, Psp2SysconInput, sc->input->len - 1).ns) {
+            error_report("psp2.syscon: syscon-input steps must be in time order");
+            exit(EXIT_FAILURE);
+        }
+        g_array_append_val(sc->input, step);
+    }
+    sc->input_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, psp2_syscon_input_step, sc);
+    psp2_syscon_input_step(sc);
+}
+
+/*
+ * One front panel contact, laid out as SceTouch's report decoder reads it: six bytes a slot, an id whose bit 7 marks the slot empty, then 11-bit
+ * x and y each split across two bytes, and a force byte SceTouch copies straight into
+ * the report.  This is the finger; SceTouch polls for it with command 0x0301.
+ */
+static void psp2_syscon_encode_touch(const Psp2Syscon *sc, uint8_t *out)
+{
+    const uint16_t x = sc->live_touch ? sc->live_x : sc->touch_x;
+    const uint16_t y = sc->live_touch ? sc->live_y : sc->touch_y;
+
+    out[0] = 0;                             /* contact id 0, bit 7 clear: present */
+    out[1] = x & 0xff;
+    out[2] = x >> 8 & 0x07;
+    out[3] = y & 0xff;
+    out[4] = y >> 8 & 0x07;
+    out[5] = sc->live_touch ? PSP2_SYSCON_TOUCH_FORCE : sc->touch_force;
+}
+
+/*
+ * The display window's keyboard as the pad: arrows are the d-pad, X cross, Z circle (C too),
+ * S square, A triangle (D too), Q and W the shoulders, Return start, Backspace select,
+ * Home or P the PS button, = and - the volume.
+ */
+static Psp2Syscon *psp2_syscon_live;  /* the handlers below get no opaque pointer */
+
+static const struct {
+    QKeyCode key;
+    uint32_t button;
+} psp2_syscon_keys[] = {
+    { Q_KEY_CODE_UP, 0x10 }, { Q_KEY_CODE_RIGHT, 0x20 }, { Q_KEY_CODE_DOWN, 0x40 },
+    { Q_KEY_CODE_LEFT, 0x80 }, { Q_KEY_CODE_Q, 0x400 }, { Q_KEY_CODE_W, 0x800 },
+    { Q_KEY_CODE_A, 0x1000 }, { Q_KEY_CODE_D, 0x1000 }, { Q_KEY_CODE_Z, 0x2000 },
+    { Q_KEY_CODE_C, 0x2000 }, { Q_KEY_CODE_X, 0x4000 }, { Q_KEY_CODE_S, 0x8000 },
+    { Q_KEY_CODE_RET, 0x8 }, { Q_KEY_CODE_BACKSPACE, 0x1 }, { Q_KEY_CODE_HOME, 0x10000 },
+    { Q_KEY_CODE_P, 0x10000 }, { Q_KEY_CODE_EQUAL, 0x100000 }, { Q_KEY_CODE_MINUS, 0x200000 },
+    { Q_KEY_CODE_END, PSP2_SYSCON_BUTTON_POWER },
+};
+
+static void psp2_syscon_key_event(DeviceState *dev, QemuConsole *src, QemuInputEvent *evt)
+{
+    Psp2Syscon *sc = psp2_syscon_live;
+    const QemuInputKeyEvent *key = &evt->key;
+    const QKeyCode code = qemu_input_linux_to_qcode(key->key);
+
+    for (unsigned i = 0; i < ARRAY_SIZE(psp2_syscon_keys); i++) {
+        if (psp2_syscon_keys[i].key == code) {
+            if (key->down) {
+                sc->live_buttons |= psp2_syscon_keys[i].button;
+            } else {
+                sc->live_buttons &= ~psp2_syscon_keys[i].button;
+            }
+        }
+    }
+}
+
+static void psp2_syscon_pointer_event(DeviceState *dev, QemuConsole *src, QemuInputEvent *evt)
+{
+    Psp2Syscon *sc = psp2_syscon_live;
+
+    if (evt->type == INPUT_EVENT_KIND_BTN) {
+        if (evt->btn.button == INPUT_BUTTON_LEFT) {
+            sc->live_touch = evt->btn.down;
+        }
+    } else if (evt->type == INPUT_EVENT_KIND_ABS) {
+        const InputMoveEvent *move = &evt->abs;
+        const int value = MIN(MAX(move->value, INPUT_EVENT_ABS_MIN), INPUT_EVENT_ABS_MAX);
+
+        if (move->axis == INPUT_AXIS_X) {
+            sc->live_x = (int64_t)value * PSP2_SYSCON_TOUCH_MAX_X / INPUT_EVENT_ABS_MAX;
+        } else if (move->axis == INPUT_AXIS_Y) {
+            sc->live_y = (int64_t)value * PSP2_SYSCON_TOUCH_MAX_Y / INPUT_EVENT_ABS_MAX;
+        }
+    }
+
+    /*
+     * While the window holds the pointer the host cursor is hidden, and the UI
+     * (SDL and GTK alike) draws the console's own cursor sprite instead. Define
+     * one arrow and place it at the contact, so the mouse stays visible when
+     * grabbed. It also marks the touch position between presses on the panel.
+     */
+    if (src) {
+        DisplaySurface *surface = qemu_console_surface(src);
+
+        if (surface) {
+            if (!sc->cursor_defined) {
+                QEMUCursor *arrow = cursor_builtin_left_ptr();
+
+                qemu_console_set_cursor(src, arrow);
+                cursor_unref(arrow);
+                sc->cursor_defined = true;
+            }
+            if (evt->type == INPUT_EVENT_KIND_ABS) {
+                const int value = MIN(MAX(evt->abs.value, INPUT_EVENT_ABS_MIN),
+                                      INPUT_EVENT_ABS_MAX);
+                int width = surface_width(surface) - 1;
+                int height = surface_height(surface) - 1;
+
+                if (evt->abs.axis == INPUT_AXIS_X) {
+                    sc->cursor_x = qemu_input_scale_axis(value,
+                                INPUT_EVENT_ABS_MIN, INPUT_EVENT_ABS_MAX, 0, width);
+                } else if (evt->abs.axis == INPUT_AXIS_Y) {
+                    sc->cursor_y = qemu_input_scale_axis(value,
+                                INPUT_EVENT_ABS_MIN, INPUT_EVENT_ABS_MAX, 0, height);
+                }
+            }
+            qemu_console_set_mouse(src, sc->cursor_x, sc->cursor_y, true);
+        }
+    }
+}
+
+static const QemuInputHandler psp2_syscon_key_handler = {
+    .name = "psp2 pad",
+    .mask = INPUT_EVENT_MASK_KEY,
+    .event = psp2_syscon_key_event,
+};
+
+static const QemuInputHandler psp2_syscon_pointer_handler = {
+    .name = "psp2 front touch panel",
+    .mask = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS,
+    .event = psp2_syscon_pointer_event,
+};
+
+static void psp2_syscon_touch_step(void *opaque)
+{
+    Psp2Syscon *sc = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    while (sc->touch_next < sc->touch->len) {
+        const Psp2SysconTouch *step =
+            &g_array_index(sc->touch, Psp2SysconTouch, sc->touch_next);
+
+        if (step->ns > now) {
+            timer_mod(sc->touch_timer, step->ns);
+            return;
+        }
+        sc->touch_x = step->x;
+        sc->touch_y = step->y;
+        sc->touch_force = step->force;
+        sc->touch_present = step->present;
+        sc->touch_next++;
+    }
+}
+
+/*
+ * The syscon-touch schedule: SECONDS:X/Y[/FORCE] puts a finger on the front panel from
+ * that guest virtual second on, and SECONDS:none lifts it again.  The coordinates are
+ * separated by '/' rather than a comma, which -M keeps for its own parameters.
+ */
+static void psp2_syscon_parse_touch(Psp2Syscon *sc, const char *spec)
+{
+    g_auto(GStrv) steps = g_strsplit(spec, ";", -1);
+
+    sc->touch = g_array_new(false, false, sizeof(Psp2SysconTouch));
+    for (unsigned i = 0; steps[i]; i++) {
+        g_auto(GStrv) fields = g_strsplit(steps[i], ":", 2);
+        g_auto(GStrv) point = NULL;
+        Psp2SysconTouch step = { 0 };
+        uint64_t x = 0, y = 0, force = PSP2_SYSCON_TOUCH_FORCE;
+        double seconds = 0;
+        bool ok;
+
+        ok = g_strv_length(fields) == 2 && !qemu_strtod(fields[0], NULL, &seconds) &&
+             seconds >= 0 && seconds < INT64_MAX / (double)NANOSECONDS_PER_SECOND;
+        if (ok && strcmp(fields[1], "none")) {
+            point = g_strsplit(fields[1], "/", 3);
+            ok = g_strv_length(point) >= 2 && !qemu_strtou64(point[0], NULL, 0, &x) &&
+                 !qemu_strtou64(point[1], NULL, 0, &y) &&
+                 (!point[2] || !qemu_strtou64(point[2], NULL, 0, &force)) &&
+                 x <= PSP2_SYSCON_TOUCH_MAX_X && y <= PSP2_SYSCON_TOUCH_MAX_Y &&
+                 force > 0 && force <= 0xff;
+            step.present = true;
+        }
+        if (!ok) {
+            error_report("psp2.syscon: invalid syscon-touch step '%s'; expected "
+                         "SECONDS:X/Y[/FORCE] with X in 0..0x%x and Y in 0..0x%x, "
+                         "or SECONDS:none", steps[i],
+                         PSP2_SYSCON_TOUCH_MAX_X, PSP2_SYSCON_TOUCH_MAX_Y);
+            exit(EXIT_FAILURE);
+        }
+        step.ns = (int64_t)(seconds * NANOSECONDS_PER_SECOND + 0.5);
+        step.x = x;
+        step.y = y;
+        step.force = force;
+        if (sc->touch->len &&
+            step.ns < g_array_index(sc->touch, Psp2SysconTouch, sc->touch->len - 1).ns) {
+            error_report("psp2.syscon: syscon-touch steps must be in time order");
+            exit(EXIT_FAILURE);
+        }
+        g_array_append_val(sc->touch, step);
+    }
+    sc->touch_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, psp2_syscon_touch_step, sc);
+    psp2_syscon_touch_step(sc);
+}
 
 static int psp2_syscon_read_store(const uint8_t *store, size_t store_size,
                                  const uint8_t *req, int req_len, uint8_t *data)
@@ -749,13 +1065,42 @@ static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
     case 0x1083:    /* write non-volatile storage: offset, length, data */
         return psp2_syscon_write_store(sc->nvs, sizeof(sc->nvs),
                                        req, req_len);
-    case 0x0100:    /* runtime controls: buttons are active low */
-        if (PSP2_ENV_SET("PSP2_SYSCON_TRACE")) {
-            fprintf(stderr, "SYSCON controls=%08x now=%" PRId64 "\n",
-                    0x74ffbfffu, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    case 0x0100:    /* controls, digital: the four button bytes */
+    case 0x0101:    /* controls, analog: button bytes and four analog bytes */
+    case 0x0104:    /* controls, analog: button bytes and eight analog bytes */
+        psp2_syscon_encode_buttons(sc->buttons | sc->live_buttons, data);
+        if (cmd == 0x0100) {
+            return 4;
         }
-        stl_le_p(data, 0x74ffbfff);
-        return 4;
+        /* At rest, the value CtrlSysconPollDone gives analog bytes a reply does not carry. */
+        memset(data + 4, 0x80, cmd == 0x0101 ? 4 : 8);
+        return cmd == 0x0101 ? 8 : 12;
+    case 0x0300:    /* both touch panels: front report, then back */
+    case 0x0301:    /* front touch panel report */
+    case 0x0302:    /* back touch panel report */
+    {
+        /*
+         * SceTouch's TouchSysconReportDone polls 0x0301 for
+         * the front panel, 0x0302 for the back and 0x0300 for both once an application
+         * samples the back panel; TouchDecodeReport (0x81004510) then reads 0x3c bytes a
+         * panel, front first: six six-byte contacts on the front, four on the back (id,
+         * 11-bit x, 11-bit y, force) where id bit 7 marks an empty slot, and bytes
+         * 0x30..0x35 in one mode only. Left unanswered, 0x0300 decoded as a stuck front
+         * finger and four back ones. HLE: the back panel is never touched.
+         */
+        unsigned panels = cmd == 0x0300 ? 2 : 1;
+
+        memset(data, 0, 0x3c * panels);
+        for (unsigned p = 0; p < panels; p++) {
+            for (unsigned i = 0; i < 0x24; i += 6) {
+                data[p * 0x3c + i] = 0x80;
+            }
+        }
+        if (cmd != 0x0302 && (sc->touch_present || sc->live_touch)) {
+            psp2_syscon_encode_touch(sc, data);
+        }
+        return 0x3c * panels;
+    }
     case 0x0103:    /* multi-connector state: nothing connected */
         stl_le_p(data, 0x00006000);
         return 4;
@@ -788,7 +1133,7 @@ static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
 static void psp2_syscon_transact(Psp2Syscon *sc)
 {
     Psp2Spi *spi = sc->spi;
-    uint8_t req[128], rsp[128], data[64] = {};
+    uint8_t req[128], rsp[0x78 + 8], data[0x78] = {};   /* 0x0300: both touch panels */
     int i, req_len, n, len, sum;
     bool failed;
     uint16_t cmd;
@@ -803,7 +1148,7 @@ static void psp2_syscon_transact(Psp2Syscon *sc)
 
     n = psp2_syscon_reply(sc, cmd, req + 3, req_len - 1, data);
     failed = n < 0;
-    n = MAX(n, 0);
+    n = MIN(MAX(n, 0), (int)sizeof(data));
     len = n + 2;                        /* result + data + checksum */
     memset(rsp, 0, sizeof(rsp));
     rsp[0] = 0;                         /* Ernie status: normal mode */
@@ -833,6 +1178,26 @@ static void psp2_syscon_gpio_changed(Psp2Gpio *g, uint32_t old, uint32_t new)
     }
 }
 
+static bool psp2_syscon_input_needed(void *opaque)
+{
+    Psp2Syscon *sc = opaque;
+
+    return sc->input_timer != NULL;
+}
+
+static const VMStateDescription vmstate_psp2_syscon_input = {
+    .name = "psp2.syscon/input",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = psp2_syscon_input_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(buttons, Psp2Syscon),
+        VMSTATE_UINT32(input_next, Psp2Syscon),
+        VMSTATE_TIMER_PTR(input_timer, Psp2Syscon),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_psp2_syscon = {
     .name = "psp2.syscon",
     .version_id = 2,
@@ -843,6 +1208,10 @@ static const VMStateDescription vmstate_psp2_syscon = {
         VMSTATE_UINT32_V(clock_ticks, Psp2Syscon, 2),
         VMSTATE_INT64_V(clock_ns, Psp2Syscon, 2),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_psp2_syscon_input,
+        NULL
     }
 };
 
@@ -872,6 +1241,16 @@ static void psp2_add_syscon(Psp2Spi *spi, Psp2Gpio *gpio,
         }
         memcpy(sc->nvs, contents, length);
     }
+    if (touch) {
+        psp2_syscon_parse_touch(sc, touch);
+    }
+    if (input) {
+        psp2_syscon_parse_input(sc, input);
+    }
+    psp2_syscon_live = sc;
+    qemu_input_handler_activate(qemu_input_handler_register(NULL, &psp2_syscon_key_handler));
+    qemu_input_handler_activate(qemu_input_handler_register(NULL,
+                                                            &psp2_syscon_pointer_handler));
     gpio->slave = sc;
     gpio->output_changed = psp2_syscon_gpio_changed;
     vmstate_register(NULL, 0, &vmstate_psp2_syscon, sc);

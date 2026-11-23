@@ -82,6 +82,9 @@ static char *skbl_prefix;
 static char *skbl_auth_self;
 static char *skbl_prog_rvk;
 static char *syscon_nvs_path;
+static char *syscon_input;
+static char *syscon_touch;
+bool psp2_syscon_rtc_lost;
 
 /* --------------------------------------------------------------------------------------
  * kbl_param: SceBootArgs as SBL leaves it (layout: vitasdk psp2kern/kernel/kbl/kbl.h, enso_ex
@@ -506,6 +509,139 @@ static void psp2_set_syscon_nvs(Object *obj, const char *value, Error **errp)
     syscon_nvs_path = g_strdup(value);
 }
 
+static char *psp2_get_syscon_input(Object *obj, Error **errp)
+{
+    return g_strdup(syscon_input);
+}
+
+static void psp2_set_syscon_input(Object *obj, const char *value, Error **errp)
+{
+    g_free(syscon_input);
+    syscon_input = g_strdup(value);
+}
+
+static bool psp2_get_hdmi(Object *obj, Error **errp)
+{
+    return psp2_hdmi_connected;
+}
+
+static void psp2_set_hdmi(Object *obj, bool value, Error **errp)
+{
+    psp2_hdmi_connected = value;
+}
+
+static char *psp2_get_frame_stream(Object *obj, Error **errp)
+{
+    return g_strdup(psp2_frame_stream_path);
+}
+
+static void psp2_set_frame_stream(Object *obj, const char *value, Error **errp)
+{
+    g_free(psp2_frame_stream_path);
+    psp2_frame_stream_path = g_strdup(value);
+}
+
+static void psp2_get_frame_stream_fps(Object *obj, Visitor *visitor, const char *name,
+                                      void *opaque, Error **errp)
+{
+    uint32_t fps = psp2_frame_stream_fps;
+
+    visit_type_uint32(visitor, name, &fps, errp);
+}
+
+static void psp2_set_frame_stream_fps(Object *obj, Visitor *visitor, const char *name,
+                                      void *opaque, Error **errp)
+{
+    uint32_t fps;
+
+    if (!visit_type_uint32(visitor, name, &fps, errp)) {
+        return;
+    }
+    if (fps < 1 || fps > 60) {
+        error_setg(errp, "frame-stream-fps must be 1..60");
+        return;
+    }
+    psp2_frame_stream_fps = fps;
+}
+
+static char *psp2_get_audio_stream(Object *obj, Error **errp)
+{
+    return g_strdup(psp2_audio_stream_path);
+}
+
+static void psp2_set_audio_stream(Object *obj, const char *value, Error **errp)
+{
+    g_free(psp2_audio_stream_path);
+    psp2_audio_stream_path = g_strdup(value);
+}
+
+static char *psp2_get_camera_back(Object *obj, Error **errp)
+{
+    return g_strdup(psp2_camera_input[0]);
+}
+
+static void psp2_set_camera_back(Object *obj, const char *value, Error **errp)
+{
+    g_free(psp2_camera_input[0]);
+    psp2_camera_input[0] = g_strdup(value);
+}
+
+static char *psp2_get_camera_front(Object *obj, Error **errp)
+{
+    return g_strdup(psp2_camera_input[1]);
+}
+
+static void psp2_set_camera_front(Object *obj, const char *value, Error **errp)
+{
+    g_free(psp2_camera_input[1]);
+    psp2_camera_input[1] = g_strdup(value);
+}
+
+static char *psp2_get_sgx_renderer(Object *obj, Error **errp)
+{
+    return g_strdup(psp2_sgx_vulkan ? "vulkan" : "software");
+}
+
+static void psp2_set_sgx_renderer(Object *obj, const char *value, Error **errp)
+{
+    if (strcmp(value, "software") && strcmp(value, "vulkan")) {
+        error_setg(errp, "sgx-renderer must be software or vulkan");
+        return;
+    }
+    psp2_sgx_vulkan = !strcmp(value, "vulkan");
+}
+
+static bool psp2_get_sgx_slc(Object *obj, Error **errp)
+{
+    return !psp2_sgx_slc_off;
+}
+
+static void psp2_set_sgx_slc(Object *obj, bool value, Error **errp)
+{
+    psp2_sgx_slc_off = !value;
+}
+
+static bool psp2_get_syscon_rtc_lost(Object *obj, Error **errp)
+{
+    return psp2_syscon_rtc_lost;
+}
+
+static void psp2_set_syscon_rtc_lost(Object *obj, bool value, Error **errp)
+{
+    psp2_syscon_rtc_lost = value;
+}
+
+static char *psp2_get_syscon_touch(Object *obj, Error **errp)
+{
+    return g_strdup(syscon_touch);
+}
+
+static void psp2_set_syscon_touch(Object *obj, const char *value, Error **errp)
+{
+    g_free(syscon_touch);
+    syscon_touch = g_strdup(value);
+}
+
 static char *psp2_get_cmep(Object *obj, Error **errp)
 {
     return g_strdup(cmep_firmware);
@@ -648,6 +784,25 @@ static void psp2_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "syscon-nvs",
         "raw 0x400-byte secure or 0xb60-byte complete Syscon NVS image; "
         "writes remain local to the running machine and snapshots");
+    object_class_property_add_str(oc, "syscon-input",
+                                  psp2_get_syscon_input,
+                                  psp2_set_syscon_input);
+    object_class_property_set_description(oc, "syscon-input",
+        "HLE controls schedule SECONDS:BUTTONS[;SECONDS:BUTTONS...]: from each "
+        "guest virtual second on, Syscon reports those SceCtrl button bits held");
+    object_class_property_add_str(oc, "syscon-touch",
+                                  psp2_get_syscon_touch,
+                                  psp2_set_syscon_touch);
+    object_class_property_set_description(oc, "syscon-touch",
+        "HLE front panel schedule SECONDS:X/Y[/FORCE][;SECONDS:none...]: from each "
+        "guest virtual second on, Syscon reports a contact there, in the panel's "
+        "0..0x77f by 0..0x43f units, until a 'none' step lifts it");
+    object_class_property_add_bool(oc, "syscon-rtc-lost",
+                                   psp2_get_syscon_rtc_lost,
+                                   psp2_set_syscon_rtc_lost);
+    object_class_property_set_description(oc, "syscon-rtc-lost",
+        "power on with the Syscon's battery-backed date lost, as a console whose "
+        "backup ran flat: the firmware then runs its first-boot setup");
 }
 
 static const TypeInfo psp2_machine_type = {
