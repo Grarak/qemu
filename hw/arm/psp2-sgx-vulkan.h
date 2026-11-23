@@ -32,6 +32,7 @@ typedef struct Psp2SgxTexture {
     bool nearest;                   /* point sampling instead of linear */
     bool repeat_u, repeat_v;        /* repeat addressing instead of clamping to the edge */
     bool mip_linear;                /* blend the nearest two levels instead of taking one */
+    uint8_t dadjust;                /* level of detail bias in eighths from -3.875, 0 at 31 */
     const uint8_t *texels;          /* each level's rows in turn, top level first */
 } Psp2SgxTexture;
 

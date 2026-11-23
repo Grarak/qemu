@@ -49,6 +49,7 @@ typedef struct VulkanTexture {
     uint32_t width, height, levels;
     Psp2SgxTargetFormat format;
     bool nearest, repeat_u, repeat_v, mip_linear;
+    uint8_t dadjust;
 } VulkanTexture;
 
 typedef struct VulkanDraw {
@@ -82,8 +83,11 @@ struct Psp2SgxVulkan {
     VkDescriptorSetLayout set_layout[SGX_FRAGMENT_TEXTURES + 1];
     VkPipelineLayout layout[SGX_FRAGMENT_TEXTURES + 1];
     VkDeviceSize uniform_alignment;     /* of uniform buffer offsets, at least 4 */
-    /* Indexed by nearest, repeat_u, repeat_v, then mip_linear. */
-    VkSampler sampler[2][2][2][2];
+    /*
+     * Indexed by nearest, repeat_u, repeat_v, mip_linear, then DADJUST; created
+     * when a draw first needs one.
+     */
+    VkSampler sampler[2][2][2][2][64];
     VkShaderModule vertex[SGX_VERTEX_SETS + 1]; /* indexed by texture coordinate sets */
     VkRenderPass render_pass[PSP2_SGX_TARGET_FORMATS];        /* indexed by Psp2SgxTargetFormat */
     /* Four samples a pixel resolved into the target, indexed by Psp2SgxTargetFormat. */
@@ -220,6 +224,40 @@ static bool vulkan_allocate(Psp2SgxVulkan *vk, const VkMemoryRequirements *requi
 }
 
 /* An image with its memory and view; release handles on failure too. */
+/*
+ * Modelled SGX texture state: linear or point min/mag, clamp to edge or
+ * repeat, nearest or linear mip filtering, and DADJUST as the level of detail
+ * bias. Image views bound the levels, so the level of detail is left
+ * unclamped.
+ */
+static VkSampler vulkan_sampler(Psp2SgxVulkan *vk, const VulkanTexture *texture, Error **errp)
+{
+    VkSampler *sampler = &vk->sampler[texture->nearest][texture->repeat_u][texture->repeat_v]
+                                     [texture->mip_linear][texture->dadjust & 63];
+    const VkSamplerCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = texture->nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR,
+        .minFilter = texture->nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR,
+        .mipmapMode = texture->mip_linear ? VK_SAMPLER_MIPMAP_MODE_LINEAR :
+                                            VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = texture->repeat_u ? VK_SAMPLER_ADDRESS_MODE_REPEAT :
+                                            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = texture->repeat_v ? VK_SAMPLER_ADDRESS_MODE_REPEAT :
+                                            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = texture->repeat_v ? VK_SAMPLER_ADDRESS_MODE_REPEAT :
+                                            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .mipLodBias = ((int)(texture->dadjust & 63) - 31) / 8.0f,
+        .maxLod = VK_LOD_CLAMP_NONE,
+    };
+
+    if (!*sampler &&
+        !vulkan_ok(vkCreateSampler(vk->device, &info, NULL, sampler), "vkCreateSampler",
+                   errp)) {
+        *sampler = VK_NULL_HANDLE;
+    }
+    return *sampler;
+}
+
 static bool vulkan_image(Psp2SgxVulkan *vk, uint32_t width, uint32_t height, uint32_t levels,
                          VkSampleCountFlagBits samples, VkFormat format,
                          VkImageUsageFlags usage, VkImage *image, VkDeviceMemory *memory,
@@ -423,15 +461,6 @@ static bool vulkan_init(Psp2SgxVulkan *vk, Error **errp)
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .pBindings = bindings,
     };
-    /*
-     * Modelled SGX texture state: linear or point min/mag, clamp to edge or
-     * repeat, and nearest or linear mip filtering. Image views bound the
-     * levels, so the level of detail is left unclamped.
-     */
-    VkSamplerCreateInfo sampler_info = {
-        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .maxLod = VK_LOD_CLAMP_NONE,
-    };
     VkPhysicalDeviceProperties properties;
     g_autofree VkPhysicalDevice *devices = NULL;
     uint32_t count = 0;
@@ -510,23 +539,6 @@ static bool vulkan_init(Psp2SgxVulkan *vk, Error **errp)
         if (!vulkan_ok(vkCreateDescriptorSetLayout(vk->device, &set_info, NULL,
                                                    &vk->set_layout[n]),
                        "vkCreateDescriptorSetLayout", errp)) {
-            return false;
-        }
-    }
-    for (unsigned i = 0; i < 16; i++) {
-        const bool nearest = i & 8, repeat_u = i & 4, repeat_v = i & 2, mip_linear = i & 1;
-
-        sampler_info.magFilter = sampler_info.minFilter =
-            nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
-        sampler_info.mipmapMode = mip_linear ? VK_SAMPLER_MIPMAP_MODE_LINEAR :
-                                               VK_SAMPLER_MIPMAP_MODE_NEAREST;
-        sampler_info.addressModeU =
-            repeat_u ? VK_SAMPLER_ADDRESS_MODE_REPEAT : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        sampler_info.addressModeV = sampler_info.addressModeW =
-            repeat_v ? VK_SAMPLER_ADDRESS_MODE_REPEAT : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        if (!vulkan_ok(vkCreateSampler(vk->device, &sampler_info, NULL,
-                                       &vk->sampler[nearest][repeat_u][repeat_v][mip_linear]),
-                       "vkCreateSampler", errp)) {
             return false;
         }
     }
@@ -613,9 +625,9 @@ static void vulkan_release(Psp2SgxVulkan *vk)
             vkDestroyRenderPass(vk->device, vk->render_pass[i], NULL);
             vkDestroyRenderPass(vk->device, vk->multisample_pass[i], NULL);
         }
-        for (unsigned i = 0; i < 16; i++) {
-            vkDestroySampler(vk->device,
-                             vk->sampler[i >> 3][(i >> 2) & 1][(i >> 1) & 1][i & 1], NULL);
+        for (unsigned i = 0; i < 16 * 64; i++) {
+            vkDestroySampler(vk->device, vk->sampler[i >> 9][(i >> 8) & 1][(i >> 7) & 1]
+                                                    [(i >> 6) & 1][i & 63], NULL);
         }
         vkDestroyFence(vk->device, vk->fence, NULL);
         vkDestroyCommandPool(vk->device, vk->pool, NULL);
@@ -1106,6 +1118,7 @@ bool psp2_sgx_vulkan_draw(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **er
             .repeat_u = texture->repeat_u,
             .repeat_v = texture->repeat_v,
             .mip_linear = texture->mip_linear,
+            .dadjust = texture->dadjust,
         };
     }
     if (vk->geometry->len > VULKAN_GEOMETRY_MAX) {
@@ -1513,6 +1526,7 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
         for (unsigned t = 0; t < draw->textures; t++) {
             const VulkanTexture *texture = &draw->texture[t];
             VkDescriptorImageInfo image_info;
+            VkSampler sampler;
 
             if (!vulkan_image(vk, texture->width, texture->height, texture->levels,
                               VK_SAMPLE_COUNT_1_BIT, vulkan_target_formats[texture->format],
@@ -1521,10 +1535,12 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
                               &views[images_used], errp)) {
                 goto out;
             }
+            sampler = vulkan_sampler(vk, texture, errp);
+            if (!sampler) {
+                goto out;
+            }
             image_info = (VkDescriptorImageInfo){
-                vk->sampler[texture->nearest][texture->repeat_u][texture->repeat_v]
-                           [texture->mip_linear],
-                views[images_used++], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                sampler, views[images_used++], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             };
             write = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,

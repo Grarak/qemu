@@ -54,6 +54,11 @@ typedef enum SgxTextureFormat {
     SGX_TEXTURE_U8U8U8U8_ABGR,
     SGX_TEXTURE_U8U8U8U8_ARGB,
     SGX_TEXTURE_F16F16F16F16_RGBA,
+    /* Twiddled compressed formats (TEXTYPE 2D with TEXFEXT); texels decode to RGBA bytes. */
+    SGX_TEXTURE_PVRT2BPP,
+    SGX_TEXTURE_PVRT4BPP,
+    SGX_TEXTURE_PVRTII2BPP,
+    SGX_TEXTURE_PVRTII4BPP,
 } SgxTextureFormat;
 
 typedef struct SgxTextureLayout {
@@ -65,6 +70,7 @@ typedef struct SgxTextureLayout {
     bool nearest;           /* POINT min and mag filters */
     bool repeat_u, repeat_v; /* REPEAT u or v address mode, otherwise CLAMP */
     bool mip_linear;        /* MIPFILTER: filtering between mip levels */
+    uint8_t dadjust;        /* DADJUST: level of detail bias in eighths from -3.875, 0 at 31 */
 } SgxTextureLayout;
 
 #define SGX_VERTEX_TEXTURES 2

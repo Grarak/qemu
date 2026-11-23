@@ -2537,13 +2537,12 @@ static void test_texture_render_targets(void)
 
     /*
      * Unequal filters, CLAMP u with FLIP v, FLIP on both axes, ANISOPOINT
-     * filters, the reserved MIPMAPCLAMP 13 and 14, a level of detail bias over a
-     * mip chain, and five levels of an 8x2 texture, whose chain ends at 1x1
-     * after four.
+     * filters, the reserved MIPMAPCLAMP 13 and 14, and five levels of an 8x2
+     * texture, whose chain ends at 1x1 after four.
      */
     static const uint32_t rejected[] = {
         0x03e01000, 0x03e01488, 0x03e00048, 0x03e03c00, 0x03fa1400, 0x03fc1400,
-        0x03c21400, 0x03e81400,
+        0x03e81400,
     };
     for (unsigned n = 0; n < ARRAY_SIZE(rejected); n++) {
         const uint32_t changed[4] = { rejected[n], 0x6c007001, 0x1000, 0x80000000 };
@@ -2561,6 +2560,37 @@ static void test_texture_render_targets(void)
     static const uint32_t biased[4] = { 0x03c01400, 0x6c007001, 0x1000, 0x80000000 };
     g_assert_true(sgx_texture_layout(biased, &layout, &error_abort));
     g_assert_cmpuint(layout.levels, ==, 1);
+    g_assert_cmpuint(layout.dadjust, ==, 31);
+    /* Over a mip chain the bias is kept for the sampler: DADJUST 30 is -1/8. */
+    static const uint32_t chain[4] = { 0x03c21400, 0x6c007001, 0x1000, 0x80000000 };
+    g_assert_true(sgx_texture_layout(chain, &layout, &error_abort));
+    g_assert_cmpuint(layout.levels, ==, 2);
+    g_assert_cmpuint(layout.dadjust, ==, 30);
+}
+
+/*
+ * A game's first scene samples a 256x256 PVRT-II 4bpp texture: TEXFEXT,
+ * TEXTYPE 2D, USIZE and VSIZE 8, nine levels under DADJUST 24.
+ */
+static void test_texture_pvrtc(void)
+{
+    static const uint32_t words[4] = { 0x83101600, 0x03080008, 0x632e4060, 0x80000000 };
+    SgxTextureLayout layout;
+    size_t bytes = 0;
+
+    g_assert_true(sgx_texture_layout(words, &layout, &error_abort));
+    g_assert_cmpuint(layout.format, ==, SGX_TEXTURE_PVRTII4BPP);
+    g_assert_cmpuint(layout.width, ==, 256);
+    g_assert_cmpuint(layout.height, ==, 256);
+    g_assert_cmpuint(layout.levels, ==, 9);
+    g_assert_cmpuint(layout.dadjust, ==, 24);
+    g_assert_false(layout.f16);
+    /* Half a byte a texel, each level at least one 4x4 word (GPU User's Guide). */
+    for (unsigned level = 0; level < 9; level++) {
+        bytes += MAX(256u >> level, 4u) * MAX(256u >> level, 4u) / 2;
+    }
+    g_assert_cmpuint(layout.index_bytes, ==, bytes);
+    g_assert_cmpuint(sgx_texture_decoded_bytes(&layout), ==, (256 * 256 * 4 * 4 - 4) / 3);
 }
 
 static void test_texture_mip_chain(void)
@@ -2840,6 +2870,7 @@ int main(int argc, char **argv)
     g_test_add_func("/psp2-sgx/texture/f16-rgba", test_texture_f16_rgba);
     g_test_add_func("/psp2-sgx/texture/render-targets", test_texture_render_targets);
     g_test_add_func("/psp2-sgx/texture/mip-chain", test_texture_mip_chain);
+    g_test_add_func("/psp2-sgx/texture/pvrtc", test_texture_pvrtc);
     g_test_add_func("/psp2-sgx/fragment/f32-copy-end", test_fragment_f32_copy_end);
     g_test_add_func("/psp2-sgx/texture/u8-1rrr", test_texture_u8_1rrr);
     g_test_add_func("/psp2-sgx/texture/u8-000r", test_texture_u8_000r);

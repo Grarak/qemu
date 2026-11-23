@@ -766,6 +766,7 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
             .repeat_u = layout.repeat_u,
             .repeat_v = layout.repeat_v,
             .mip_linear = layout.mip_linear,
+            .dadjust = layout.dadjust,
             .texels = texture,
         };
     }

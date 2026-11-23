@@ -168,8 +168,10 @@ if have_system
   tests += {'test-qdev': [qom, hwcore]}
   if config_all_devices.has_key('CONFIG_PSP2')
     tests += {
-      'test-psp2-sgx-shader': [qom, meson.project_source_root() / 'hw/arm/psp2-sgx-shader.c'],
+      'test-psp2-sgx-shader': [qom, meson.project_source_root() / 'hw/arm/psp2-sgx-shader.c',
+                              meson.project_source_root() / 'hw/arm/psp2-sgx-pvrtc.c'],
       'test-psp2-sgx-region': [],
+      'test-psp2-sgx-pvrtc': [meson.project_source_root() / 'hw/arm/psp2-sgx-pvrtc.c'],
       'test-psp2-syscon-secure': [crypto],
     }
   endif

@@ -11,6 +11,7 @@
 #include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "psp2-sgx-shader.h"
+#include "psp2-sgx-pvrtc.h"
 
 /*
  * MAD forms multiply and then add. Never contract them into a fused
@@ -821,6 +822,27 @@ static uint32_t frag_color(FragmentState *f, uint32_t color, uint8_t undefined)
     return color;
 }
 
+/* A word a U8 pack wrote with all four bytes defined, as raw bits. */
+static bool frag_packed_word(FragmentState *f, unsigned bank, unsigned word, uint32_t *bits)
+{
+    if (word >= SGX_USSE_REGISTERS) {
+        return false;
+    }
+    switch (bank) {
+    case SGX_VEC_PRIMARY:
+        *bits = f->pa[word];
+        return f->packed[word];
+    case SGX_VEC_TEMP:
+        *bits = f->r[word];
+        return f->packed_temp[word];
+    case SGX_VEC_OUTPUT:
+        *bits = f->o[word];
+        return f->packed_output[word] && !f->o_packed_undefined[word];
+    default:
+        return false;
+    }
+}
+
 /*
  * A source lane as a float value, as vec_read() evaluates it, or 0 when the lane
  * has no defined value: an unwritten FPINTERNAL lane or temporary word, or a value
@@ -853,6 +875,13 @@ static bool frag_vec_read(FragmentState *f, const SgxVecOperand *op, unsigned la
             return false;
         }
         *value = spv_float(m, constant);
+    } else if (!op->f16 && frag_packed_word(f, op->bank, op->number + channel, &bits)) {
+        /*
+         * An F32 read of a word a U8 pack wrote takes its bits: a game's
+         * fragment programs end with vmov.f32 of packed colour and normal
+         * words into the outputs of a 64-bit target.
+         */
+        *value = frag_float(f, bits);
     } else if (!frag_load(f, op->bank, op->number + (op->f16 ? channel / 2 : channel),
                           &bits, &undefined, errp)) {
         return false;
@@ -5580,13 +5609,12 @@ static bool texture_sampling(uint32_t word, SgxTextureLayout *layout)
     /*
      * DADJUST (26..21) is the level of detail bias in eighths from -3.875, zero at 31.
      * The bias only chooses between mip levels, so a texture that
-     * supplies one level samples the same texels whatever it asks for; a biased mip
-     * chain is not modelled. The shell's home screen issues single-level textures with
-     * DADJUST 0 next to the base-level palette textures it also draws.
+     * supplies one level samples the same texels whatever it asks for. The shell's
+     * home screen issues single-level textures with DADJUST 0 next to the base-level
+     * palette textures it also draws; A game's mip-mapped PVRT-II textures carry
+     * 24, a bias of -0.875, which the host sampler applies.
      */
-    if (dadjust != 31 && layout->levels > 1) {
-        return false;
-    }
+    layout->dadjust = layout->levels > 1 ? dadjust : 31;
     layout->nearest = mag == 0;
     layout->repeat_u = u == 0;
     layout->repeat_v = v == 0;
@@ -5635,6 +5663,74 @@ static uint64_t texture_level_offset(const SgxTextureLayout *layout, unsigned le
     return offset;
 }
 
+static bool texture_pvrtc(SgxTextureFormat format)
+{
+    return format >= SGX_TEXTURE_PVRT2BPP && format <= SGX_TEXTURE_PVRTII4BPP;
+}
+
+static bool texture_pvrtc_2bpp(SgxTextureFormat format)
+{
+    return format == SGX_TEXTURE_PVRT2BPP || format == SGX_TEXTURE_PVRTII2BPP;
+}
+
+/*
+ * Bytes of a PVRTC mip level: a 64-bit word per 4x4 (4bpp) or 8x4 (2bpp)
+ * block, at least one word (GPU User's Guide, "Cubic Environment Maps"; an 8x8 2bpp
+ * texture is one word wide on the DevKit).
+ */
+static size_t texture_pvrtc_level_bytes(const SgxTextureLayout *layout, unsigned level)
+{
+    const bool two = texture_pvrtc_2bpp(layout->format);
+    const size_t width = MAX(texture_level_size(layout->width, level), two ? 8u : 4u);
+    const size_t height = MAX(texture_level_size(layout->height, level), 4u);
+
+    if (layout->block_linear) {
+        /* A word a texel (sgx_pvrtc_decode_linear); LINEAR has one level. */
+        return (size_t)layout->width * layout->height * 8;
+    }
+    return width * height * (two ? 2 : 4) / 8;
+}
+
+/*
+ * TEXFEXT with TEXTYPE 2D: a power-of-two texture, USIZE (19..16) and VSIZE
+ * (3..0) its log2 sizes, in the twiddled order the extended PVRTC formats
+ * (TEXFORMAT 0 to 3: PVRT 2bpp, PVRT 4bpp, PVRT-II 2bpp, PVRT-II 4bpp)
+ */
+static bool texture_layout_compressed(const uint32_t words[4], SgxTextureLayout *layout,
+                                      Error **errp)
+{
+    static const SgxTextureFormat formats[4] = {
+        SGX_TEXTURE_PVRT2BPP, SGX_TEXTURE_PVRT4BPP,
+        SGX_TEXTURE_PVRTII2BPP, SGX_TEXTURE_PVRTII4BPP,
+    };
+    const unsigned format = (words[1] >> 24) & 31;
+    const unsigned usize = (words[1] >> 16) & 15, vsize = words[1] & 15;
+    size_t bytes = 0;
+
+    if (format >= ARRAY_SIZE(formats) || usize > 12 || vsize > 12 ||
+        (words[1] & 0x00f0fff0) || (words[2] & 3) || words[3] != 0x80000000 ||
+        !texture_sampling(words[0] & 0x7fffffff, layout)) {
+        error_setg(errp, "unsupported texture state %08x/%08x/%08x/%08x",
+                   words[0], words[1], words[2], words[3]);
+        return false;
+    }
+    layout->format = formats[format];
+    layout->width = 1u << usize;
+    layout->height = 1u << vsize;
+    if (layout->levels > 1 + MAX(usize, vsize)) {
+        error_setg(errp, "%u mip levels beyond the %ux%u chain not modelled",
+                   layout->levels, layout->width, layout->height);
+        return false;
+    }
+    for (unsigned level = 0; level < layout->levels; level++) {
+        bytes += texture_pvrtc_level_bytes(layout, level);
+    }
+    layout->f16 = false;
+    layout->index_bytes = bytes;
+    layout->palette_bytes = 0;
+    return true;
+}
+
 bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
                         Error **errp)
 {
@@ -5669,6 +5765,10 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
     layout->levels = 1;
     layout->repeat_u = layout->repeat_v = false;
     layout->mip_linear = false;
+    if ((words[0] & 0x80000000) && !(words[1] & 0xe0000000) &&
+        ((words[1] >> 24) & 31) < 4) {
+        return texture_layout_compressed(words, layout, errp);
+    }
     /*
      * Observed normalized, base-level P4 or P8 with T3_SWIZ ABGR (0) or
      * 1BGR (4), which reads the palette entry's colour under an alpha of one (GPU User's
@@ -5737,6 +5837,18 @@ void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
 {
     const unsigned bytes = texture_texel_bytes(layout->format);
 
+    if (texture_pvrtc(layout->format)) {
+        for (unsigned level = 0; level < layout->levels; level++) {
+            const unsigned width = texture_level_size(layout->width, level);
+            const unsigned height = texture_level_size(layout->height, level);
+
+            sgx_pvrtc_decode(indices, width, height, texture_pvrtc_2bpp(layout->format),
+                             layout->format >= SGX_TEXTURE_PVRTII2BPP, rgba);
+            indices += texture_pvrtc_level_bytes(layout, level);
+            rgba += (size_t)width * height * 4;
+        }
+        return;
+    }
     for (unsigned level = 0; level < layout->levels; level++) {
         const unsigned width = texture_level_size(layout->width, level);
         const unsigned height = texture_level_size(layout->height, level);
@@ -5793,6 +5905,8 @@ void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
                         memcpy(rgba + k * 2, texel + (3 - k) * 2, 2);
                     }
                     break;
+                default:
+                    g_assert_not_reached();     /* compressed: decoded above */
                 }
                 if (layout->format == SGX_TEXTURE_P4_1BGR ||
                     layout->format == SGX_TEXTURE_P8_1BGR) {
