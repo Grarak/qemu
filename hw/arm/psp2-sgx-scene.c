@@ -8,6 +8,7 @@
 #include "qemu/cutils.h"
 #include "system/address-spaces.h"
 #include "psp2-sgx-internal.h"
+#include "psp2-sgx-dpm.h"
 #include "qemu/timer.h"
 #include "psp2-frame-stream.h"
 #include "psp2-sgx-shader.h"
@@ -134,6 +135,7 @@ bool sgx_region_init(Psp2Sgx *s)
     g_autofree uint8_t *headers = NULL;
     /* At most 48 pages of headers, plus one when an array starts mid-page. */
     hwaddr pages[4][49];
+    uint32_t ptes[4][49];
 
     if (!sgx_region_layout(s, &l)) {
         return false;
@@ -158,7 +160,8 @@ bool sgx_region_init(Psp2Sgx *s)
             goto out;
         }
         for (unsigned offset = 0, n = 0; offset < bytes; n++) {
-            if (!sgx_xlate(s, base + offset, &pages[core][n], "region init")) {
+            if (!sgx_xlate_pte(s, base + offset, &pages[core][n], &ptes[core][n],
+                               "region init")) {
                 goto out;
             }
             offset += 4096 - ((base + offset) & 4095);
@@ -189,7 +192,8 @@ bool sgx_region_init(Psp2Sgx *s)
         for (unsigned offset = 0, n = 0; offset < bytes; n++) {
             unsigned length = MIN(4096 - ((base + offset) & 4095), bytes - offset);
 
-            if (!sgx_phys_write(pages[core][n], headers + offset, length, SGX_SLC_VERTEX)) {
+            if (!sgx_phys_write(pages[core][n], headers + offset, length,
+                                sgx_slc_route(s, ptes[core][n], SGX_SLC_VERTEX))) {
                 qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: region init: core %u write "
                               "failed at +0x%x\n", core, offset);
                 goto out;
@@ -1210,22 +1214,6 @@ static bool scene_reject(Psp2Sgx *s, unsigned draw, unsigned vertex, const char 
     /* The TA stops here, so the guest sees its GPU lock up: say why. */
     qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: scene refused: %s, draw %u of %u\n", reason,
                   draw, s->scene[s->ta_scene].draw_count);
-    if (s->state_trace) {
-        const SgxScene *scene = &s->scene[s->ta_scene];
-
-        fprintf(stderr, "SGX scene allocation rejected reason=%s draw=%u", reason, draw);
-        if (draw < scene->draw_count && vertex < scene->vertices[draw]) {
-            float clip[4];
-
-            memcpy(clip, sgx_draw_vertex(scene, draw, vertex), sizeof(clip));
-            fprintf(stderr, " vertex=%u clip=%.9g/%.9g/%.9g/%.9g", vertex, clip[0], clip[1],
-                    clip[2], clip[3]);
-        }
-        for (unsigned n = 0; draw < scene->draw_count && n < SGX_DRAW_STATE; n++) {
-            fprintf(stderr, "%s%08x", n ? "/" : " state=", sgx_draw_state(scene, draw)[n]);
-        }
-        fprintf(stderr, "\n");
-    }
     return false;
 }
 
@@ -1310,6 +1298,8 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
     /* The pages taken, then the new free head and its successor. */
     uint32_t page[SGX_SCENE_PAGES + 2], link[SGX_SCENE_PAGES + 1] = { 0 };
     hwaddr pa[SGX_SCENE_PAGES], link_pa[SGX_SCENE_PAGES + 1];
+    /* The pages' PTEs, for each payload write's SLC route (sgx_slc_route). */
+    uint32_t pte[SGX_SCENE_PAGES];
     const unsigned control = sgx_scene_control(scene);
     bool drawless = !scene->draw_count && !s->ta_clip_count;
     g_autofree uint32_t *record = g_new(uint32_t, scene->draw_count);
@@ -1326,8 +1316,7 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
     if (!sgx_scene_layout(scene, &l)) {
         return scene_reject(s, 0, UINT_MAX, "scene pages");
     }
-    if ((s->regs[0x724 / 4] & 65535) + l.pages > 65535 ||
-        (s->regs[0x724 / 4] >> 16) + l.pages > 65535) {
+    if (!sgx_dpm_can_allocate(s->regs[0x724 / 4], l.pages)) {
         return scene_reject(s, 0, UINT_MAX, "entry state");
     }
     payload = g_malloc0(l.pages * 4096);
@@ -1537,7 +1526,8 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
             !sgx_vread(s, table + page[n] * 4, 4, &link[n], "scene free list") ||
             (link[n] >> 16) != (n ? page[n - 1] : 65535) ||
             !sgx_xlate(s, table + page[n] * 4, &link_pa[n], "scene page link") ||
-            (n < l.pages && !sgx_xlate(s, base + page[n] * 4096, &pa[n], "scene payload"))) {
+            (n < l.pages &&
+             !sgx_xlate_pte(s, base + page[n] * 4096, &pa[n], &pte[n], "scene payload"))) {
             return scene_reject(s, 0, UINT_MAX, n ? "scene next page" : "scene free head");
         }
         page[n + 1] = link[n] & 65535;
@@ -1565,7 +1555,8 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
     }
     stl_le_p(payload + l.terminate, 0xc0000000);
     for (unsigned n = 0; n < l.pages; n++) {
-        if (!sgx_phys_write(pa[n], payload + n * 4096, l.used[n], SGX_SLC_VERTEX)) {
+        if (!sgx_phys_write(pa[n], payload + n * 4096, l.used[n],
+                            sgx_slc_route(s, pte[n], SGX_SLC_VERTEX))) {
             return scene_reject(s, 0, UINT_MAX, "scene payload write");
         }
     }
@@ -1577,11 +1568,11 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
     for (unsigned n = 0; n <= l.pages; n++) {
         stl_le_p(word, n + 1 < l.pages ? link[n] :
                        n < l.pages ? link[n] | 65535 : link[n] | 0xffff0000);
-        if (!sgx_phys_write(link_pa[n], word, 4, SGX_SLC_VERTEX)) {
+        if (!sgx_phys_write(link_pa[n], word, 4, SGX_SLC_VERTEX | SGX_SLC_DPM_TABLE)) {
             /* Restore the links if a physical transaction failed. */
             for (unsigned k = 0; k <= n; k++) {
                 stl_le_p(word, link[k]);
-                sgx_phys_write(link_pa[k], word, 4, SGX_SLC_VERTEX);
+                sgx_phys_write(link_pa[k], word, 4, SGX_SLC_VERTEX | SGX_SLC_DPM_TABLE);
             }
             return false;
         }
@@ -1592,7 +1583,7 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
         s->regs[0x70c / 4] = s->regs[0x700 / 4];
     }
     /* GLOBAL_PAGE_STATUS (0x072c) counts global pages; this model's scenes take none. */
-    s->regs[0x724 / 4] += l.pages * 0x10001;
+    sgx_dpm_count_local(s->regs, l.pages, true, sgx_dpm_lists_shared(s, 0));
     scene->owned = 1;
     scene->page_count = l.pages;
     memcpy(scene->pages, page, l.pages * sizeof(page[0]));
@@ -1950,15 +1941,13 @@ bool sgx_scene_reclaim(Psp2Sgx *s, SgxScene *scene, const char **failure)
      */
     *failure = "3D pool";
     if (table > UINT32_MAX - 0x40000 || tail == 65535 || !count ||
-        (s->regs[0x724 / 4] & 65535) < count || (s->regs[0x724 / 4] >> 16) < count) {
+        !sgx_dpm_can_reclaim(s->regs[0x724 / 4], count,
+                            sgx_dpm_lists_shared(s, 0))) {
         return false;
     }
     *failure = "3D page links";
     if (!sgx_vread(s, table + tail * 4, 4, &link, "3D free tail") || (link & 65535) != 65535 ||
         !sgx_xlate(s, table + tail * 4, &pa, "3D free tail")) {
-        if (s->state_trace) {
-            fprintf(stderr, "SGX 3D reclaim links tail=%04x link=%08x\n", tail, link);
-        }
         return false;
     }
     for (unsigned n = 0; n < count; n++) {
@@ -1969,18 +1958,15 @@ bool sgx_scene_reclaim(Psp2Sgx *s, SgxScene *scene, const char **failure)
             !sgx_vread(s, table + pages[n] * 4, 4, &owned, "3D owned page") ||
             owned != chain ||
             !sgx_xlate(s, table + pages[n] * 4, &pa, "3D released page")) {
-            if (s->state_trace) {
-                fprintf(stderr, "SGX 3D reclaim links tail=%04x link=%08x page=%04x "
-                        "owned=%08x chain=%08x\n", tail, link, pages[n], owned, chain);
-            }
             return false;
         }
     }
     /* Every link translated above, so no write faults. */
     *failure = "3D page write";
     if (!sgx_vwrite(s, table + pages[0] * 4, 4, tail << 16 | (count > 1 ? pages[1] : 65535),
-                    SGX_SLC_PIXEL, "3D released page") ||
-        !sgx_vwrite(s, table + tail * 4, 4, (link & 0xffff0000) | pages[0], SGX_SLC_PIXEL,
+                    SGX_SLC_PIXEL | SGX_SLC_DPM_TABLE, "3D released page") ||
+        !sgx_vwrite(s, table + tail * 4, 4, (link & 0xffff0000) | pages[0],
+                    SGX_SLC_PIXEL | SGX_SLC_DPM_TABLE,
                     "3D free tail")) {
         return false;
     }
@@ -1994,10 +1980,7 @@ bool sgx_scene_reclaim(Psp2Sgx *s, SgxScene *scene, const char **failure)
     } else {
         s->dpm_loads_blocked = true;
     }
-    s->regs[0x724 / 4] -= count * 0x10001;
-    s->regs[0x728 / 4] = 0xfffe;
-    TRACE(s, "SGX 3D released pages=%u free_tail=%04x%s\n", count, pages[count - 1],
-          partial ? " (partial render)" : "");
+    sgx_dpm_count_local(s->regs, count, false, sgx_dpm_lists_shared(s, 0));
     scene->owned = 0;
     return true;
 }
@@ -2383,7 +2366,7 @@ void sgx_isp_tick(Psp2Sgx *s)
         failure = "region layout";
         goto done;
     }
-    retained = sgx_scene_rendered(s, &l, regions, ta.directory);
+    retained = sgx_scene_rendered(s, &l, regions, s->ta_directory);
     if (!retained) {
         failure = "retained scene";
         goto done;

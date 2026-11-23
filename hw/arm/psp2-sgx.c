@@ -39,6 +39,7 @@
 #include "hw/core/cpu.h"
 #include "exec/cpu-interrupt.h"
 #include "psp2.h"
+#include "psp2-sgx-dpm.h"
 #include "system/iothread.h"
 
 #include "psp2-sgx-internal.h"
@@ -1124,19 +1125,8 @@ static void sgx_dpm_load_free(Psp2Sgx *s, uint32_t bank, bool ta)
         s->regs[(bank + status1) / 4] = s->regs[(bank + config) / 4];
         s->regs[(bank + status2) / 4] = s->regs[(bank + previous) / 4] >> 16;
     }
-    /*
-     * A TA list load restarts the context's page count, PAGE_STATUS's high half, from
-     * START_OF_CONTEXT_PAGES_ALLOCATED; the low half, the pages allocated now, stays
-     * Sony's grow stores PAGE_STATUS whole into 0x0638, so the high half is taken from the
-     * high half; the DevKit's runs had both halves equal and do not separate them.
-     */
-    if (ta) {
-        s->regs[0x724 / 4] = (s->regs[0x638 / 4] & 0xffff0000) | (s->regs[0x724 / 4] & 0xffff);
-    }
+    sgx_dpm_load_counts(s->regs, bank, ta);
     s->regs[(bank + SGX_EVENT_STATUS2) / 4] |= ta ? 1 : 2;
-    TRACE(s, "SGX DPM %s free list loaded head=%04x tail=%04x previous=%04x\n",
-          ta ? "TA" : "3D", s->regs[(bank + status1) / 4] & 0xffff,
-          s->regs[(bank + status1) / 4] >> 16, s->regs[(bank + status2) / 4]);
 }
 
 /*

@@ -2055,8 +2055,6 @@ void sgx_step_insn(Psp2Sgx *s, SgxThread *t, uint64_t insn)
     uint32_t here = t->pc;
     unsigned op1;
 
-    sgx_usse_trace(t, insn);
-
     t->pc = here + 1;
     if (t->invalid && sgx_skipinv(insn)) {
         if (sgx_skipped_end(insn)) {

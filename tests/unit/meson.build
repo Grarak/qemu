@@ -175,6 +175,7 @@ if have_system
                            meson.project_source_root() / 'hw/arm/psp2-sgx-shader.c',
                            meson.project_source_root() / 'hw/arm/psp2-sgx-pvrtc.c'],
       'test-psp2-sgx-region': [],
+      'test-psp2-sgx-dpm': [],
       'test-psp2-sgx-slc': [],
       'test-psp2-sgx-vulkan': [qom, psp2_vulkan,
                               meson.project_source_root() / 'hw/arm/psp2-sgx-vulkan.c',

@@ -20,7 +20,9 @@
  *  - A line remembers the data masters that stored to it, and a request by data master selects
  *    the lines one of them stored to. A USSE store takes its task's data master; the TA's writes
  *    (region headers, parameter pages) count as vertex, the render's (pixel back end,
- *    depth/stencil, 3D page releases) as pixel.
+ *    depth/stencil) as pixel. Each write takes its page's route (sgx_slc_route): past the
+ *    SLC for a CACHECONSISTENT page under BYP_CC. The DPM's page-table links always go past
+ *    it (SGX_SLC_DPM_TABLE).
  *  - A USSE store arrives 0.25-6 us after it issues, spread by address and order, and loads see
  *    stores still on their way. IDF lands the thread's stores at once.
  *  - Requests complete in order: a flush 0.5 us plus 4 ns per line it selects after the previous

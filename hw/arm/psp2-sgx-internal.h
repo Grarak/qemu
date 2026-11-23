@@ -133,6 +133,16 @@ enum {
 #define SGX_SLC_ALL             7
 /* With a data master: the write bypasses the SLC (MASTER_SLC_CTRL_BYPASS, psp2-sgx.c). */
 #define SGX_SLC_BYPASS          0x80
+/*
+ * The DPM's own writes to its page table, the links a TA's allocation and a 3D's release
+ * change (psp2-sgx-scene.c): straight to memory, whatever the page's PTE, where no SLC
+ * invalidate can drop them. Sony's driver maps its parameter buffer VALID alone (the shell's
+ * table 0x2c1a2000, PTE flags 0x001), deallocates in its 3Ds, and invalidates the whole SLC
+ * while a 3D runs, and its free list holds on the
+ * hardware. Through the SLC, the model lost a release's link to such an invalidate: the old
+ * tail kept its end marker, and a lap later the TA found the list ending before its tail.
+ */
+#define SGX_SLC_DPM_TABLE       (SGX_SLC_BYPASS)
 #define SGX_SLC_REQUESTS        64          /* requests outstanding at once; host storage only */
 
 #define SGX_MAX_THREADS         16
@@ -492,14 +502,7 @@ typedef struct Psp2Sgx {
      * a render's tile workers share their own (SgxExec.textures). Not guest state.
      */
     GHashTable *tex_table;
-    int trace;
-    int64_t trace_after_ns;
-    bool state_trace;
-    bool regtrace;                  /* PSP2_SGX_REGTRACE */
-    bool event_log;             /* PSP2_SGX_EVENTLOG: one line per microkernel event, guest time */
-    Psp2SgxVulkan *renderer;    /* host rendering, NULL when disabled; not guest state */
-    int64_t next_trace_ns;      /* diagnostic only, not guest state */
-    GHashTable *traced_interfaces;  /* raster interfaces already traced; diagnostic only */
+    Psp2SgxVulkan *renderer;    /* host rendering; not guest state */
     /*
      * Decoded textures by state and source bytes (sgx_texture_load); not guest state.
      * texture_lock guards the cache, which the render's tile workers share with the TA.
@@ -626,15 +629,6 @@ static inline void sgx_ta_context_swap(Psp2Sgx *s, SgxTaContext *c)
     memcpy(s->ta_sa, c->sa, sizeof(s->ta_sa));
     *c = t;
 }
-
-/* Level 1: events, register and memory writes, stopped threads. Level 2: every instruction too. */
-/* PSP2_SGX_TRACE_AFTER=<seconds>: the trace starts at that guest time. */
-#define TRACE_ON(s) ((s)->trace && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= (s)->trace_after_ns)
-#define TRACE(s, ...) do { if (TRACE_ON(s)) { fprintf(stderr, __VA_ARGS__); } } while (0)
-#define TRACE2(s, ...) do { if (TRACE_ON(s) && (s)->trace >= 2) { fprintf(stderr, __VA_ARGS__); } } while (0)
-/* Debugging only, with PSP2_SGX_EVENTLOG set: the events between a kick and a render, timed. */
-void sgx_event_log(Psp2Sgx *s, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
-#define EVENTLOG(s, ...) do { if ((s)->event_log) { sgx_event_log((s), __VA_ARGS__); } } while (0)
 
 void sgx_schedule(Psp2Sgx *s);
 void sgx_event_render_end(Psp2Sgx *s);
