@@ -50,6 +50,8 @@
 #include "qemu/log.h"
 #include "qemu/guest-random.h"
 #include "qemu/module.h"
+#include "qemu/thread.h"
+#include "system/memory.h"
 #include "sdmmc-internal.h"
 #include "trace.h"
 #include "crypto/hmac.h"
@@ -3291,6 +3293,821 @@ static void emmc_class_init(ObjectClass *klass, const void *data)
     sc->set_csd = emmc_set_csd;
 }
 
+/*
+ * Marvell 88W8787 ("Robin") SDIO function used by the PSP2.
+ *
+ * Robin exposes two functions on one card: WLAN (02df:9119) and Bluetooth
+ * (02df:911a).  The SDIO transport and firmware-download boundary are
+ * emulated here.  Download records are handed to a dedicated Robin worker;
+ * instruction execution and command/event queues are layered on that
+ * boundary as the internal protocol is recovered.  Register locations match
+ * the public Linux mwifiex sd87xx table and the accesses in the 3.65 Sony
+ * driver.
+ */
+#define ROBIN_NUM_FUNCS          2
+#define ROBIN_WLAN_FUNC          1
+#define ROBIN_BT_FUNC            2
+#define ROBIN_CIS_SIZE           0x1300
+#define ROBIN_FUNC_REGS          0x100
+#define ROBIN_IO_PORT            0x10000
+/* Sony's 3.65 image is 0x628f0 bytes, linux-firmware's sd8787_uapsta.bin 0x71ea0 */
+#define ROBIN_FW_MAX             0x80000
+#define ROBIN_FW_CHUNK           0x800
+#define ROBIN_WORK_DEPTH         64
+#define ROBIN_WORK_CHUNK         0x800
+
+/* A host transfer is copied into one of these queues before it is serviced.
+ * The queues are deliberately per SDIO function: WLAN and Bluetooth can be
+ * active at the same time, while the shared chip lock still gives the two
+ * workers a deterministic view of the Robin state. */
+typedef struct RobinWorkItem {
+    uint32_t address;
+    uint16_t length;
+    bool increment;
+    uint8_t data[ROBIN_WORK_CHUNK];
+} RobinWorkItem;
+
+typedef struct RobinFunctionWorker {
+    QemuCond cond;
+    QemuThread thread;
+    bool started;
+    unsigned head;
+    unsigned tail;
+    unsigned count;
+    uint64_t submitted;
+    uint64_t completed;
+} RobinFunctionWorker;
+
+typedef struct RobinWorkerArg {
+    struct Psp2RobinState *state;
+    unsigned func;
+} RobinWorkerArg;
+
+typedef struct Psp2RobinState {
+    SDState parent_obj;
+
+    uint16_t rca;
+    uint8_t cccr_cis[ROBIN_CIS_SIZE];
+    uint8_t regs[ROBIN_NUM_FUNCS + 1][ROBIN_FUNC_REGS];
+    uint16_t block_size[ROBIN_NUM_FUNCS + 1];
+    uint8_t io_enable;
+    uint8_t int_enable;
+    bool io_initialized;
+    uint32_t fw_bytes;
+    uint32_t fw_want;           /* stream offset the last request ends at */
+    bool fw_ready;
+
+    uint8_t xfer_func;
+    uint32_t xfer_addr;
+    uint32_t xfer_remaining;
+    bool xfer_increment;
+    bool xfer_write;
+
+    /* The download protocol is serviced by the emulated Robin device
+     * thread.  The SD controller thread only owns the transport boundary;
+     * it never infers firmware readiness from host scheduling. */
+    QemuMutex chip_lock;
+    QemuCond chip_cond;
+    QemuThread chip_thread;
+    bool chip_thread_started;
+    bool chip_thread_quit;
+    bool firmware_pending;
+    bool firmware_valid;
+    uint8_t firmware_stream[ROBIN_FW_MAX];
+
+    RobinFunctionWorker function_worker[ROBIN_NUM_FUNCS + 1];
+    RobinWorkItem function_queue[ROBIN_NUM_FUNCS + 1][ROBIN_WORK_DEPTH];
+    uint64_t mailbox_bytes[ROBIN_NUM_FUNCS + 1];
+
+} Psp2RobinState;
+
+OBJECT_DECLARE_SIMPLE_TYPE(Psp2RobinState, PSP2_ROBIN)
+
+static void robin_write_reg(Psp2RobinState *s, unsigned func,
+                            uint32_t addr, uint8_t value);
+
+static void robin_put_response(uint8_t *resp, size_t respsz, uint32_t value)
+{
+    if (respsz >= sizeof(value)) {
+        stl_be_p(resp, value);
+    }
+}
+
+static void robin_make_cis(Psp2RobinState *s, unsigned func,
+                           uint32_t addr, uint16_t device)
+{
+    uint8_t *p = &s->cccr_cis[addr];
+
+    /* CISTPL_MANFID: Marvell and the function-specific SD8787 ID. */
+    *p++ = 0x20;
+    *p++ = 4;
+    *p++ = 0xdf;
+    *p++ = 0x02;
+    *p++ = device;
+    *p++ = device >> 8;
+    /* CISTPL_FUNCID: SDIO function. */
+    *p++ = 0x21;
+    *p++ = 2;
+    *p++ = 0x0c;
+    *p++ = 0;
+    /* CISTPL_FUNCE, SDIO 1.1+ function extension. */
+    *p++ = 0x22;
+    *p++ = 42;
+    memset(p, 0, 42);
+    p[0] = 1;
+    p[12] = 0x00;
+    p[13] = 0x01; /* maximum block size: 256 bytes */
+    p[28] = 100;  /* one second enable timeout, in 10 ms units */
+    p += 42;
+    *p = 0xff;
+
+    s->cccr_cis[func * 0x100 + 0x09] = addr;
+    s->cccr_cis[func * 0x100 + 0x0a] = addr >> 8;
+    s->cccr_cis[func * 0x100 + 0x0b] = addr >> 16;
+}
+
+static void robin_set_fw_ready(Psp2RobinState *s)
+{
+    unsigned func;
+
+    qatomic_set(&s->fw_ready, true);
+    for (func = ROBIN_WLAN_FUNC; func <= ROBIN_BT_FUNC; func++) {
+        s->regs[func][0x60] = 0xdc;
+        s->regs[func][0x61] = 0xfe;
+    }
+}
+
+/*
+ * The bytes the boot ROM asks for next, in the download registers 0x40/0x41:
+ * a record's 16-byte header, then its data, and nothing once the command-4
+ * start record is in (or the stream is malformed, which validation reports).
+ * The host rounds each piece up to whole blocks; the padding is dropped.
+ */
+static unsigned robin_fw_request(Psp2RobinState *s)
+{
+    uint32_t pos = 0;
+
+    while (pos + 16 <= s->fw_bytes) {
+        uint32_t command = ldl_le_p(&s->firmware_stream[pos]);
+        uint32_t length = ldl_le_p(&s->firmware_stream[pos + 8]);
+
+        if (command == 4 || length > ROBIN_FW_CHUNK ||
+            pos + 16 + length > ROBIN_FW_MAX) {
+            return 0;
+        }
+        if (pos + 16 + length > s->fw_bytes) {
+            return pos + 16 + length - s->fw_bytes;
+        }
+        pos += 16 + length;
+    }
+    return pos + 16 <= ROBIN_FW_MAX ? pos + 16 - s->fw_bytes : 0;
+}
+
+/* Robin's image is a sequence of Marvell download records.  The first three
+ * words are command, destination and data length; the fourth is the record
+ * checksum.  Every data record in the 3.65 image is followed by a command-4
+ * start record.  Keep this parser independent of the worker so it can later
+ * feed the ARM firmware memory map. */
+static bool robin_validate_firmware(Psp2RobinState *s)
+{
+    uint32_t pos = 0;
+    unsigned records = 0;
+
+    while (pos + 16 <= s->fw_bytes) {
+        uint32_t command = ldl_le_p(&s->firmware_stream[pos]);
+        uint32_t address = ldl_le_p(&s->firmware_stream[pos + 4]);
+        uint32_t length = ldl_le_p(&s->firmware_stream[pos + 8]);
+
+        if (command == 4) {
+            if (length != 0 || pos + 16 != s->fw_bytes) {
+                return false;
+            }
+            return records != 0;
+        }
+        if (command != 1 || length < 4 || length > 0x400 ||
+            pos + 16 + length > s->fw_bytes) {
+            return false;
+        }
+        if (records == 0 && address != 0) {
+            return false;
+        }
+        records++;
+        pos += 16 + length;
+    }
+    return false;
+}
+
+static void robin_service_work_locked(Psp2RobinState *s, unsigned func,
+                                      const RobinWorkItem *item)
+{
+    unsigned i;
+
+    if (item->address == ROBIN_IO_PORT) {
+        /* The firmware owns the mailbox framing.  Keep this operation on the
+         * function worker and account for it without fabricating a response
+         * or an interrupt before the mailbox protocol is recovered. */
+        s->mailbox_bytes[func] += item->length;
+        return;
+    }
+
+    for (i = 0; i < item->length; i++) {
+        uint32_t address = item->address + (item->increment ? i : 0);
+
+        if (address < ROBIN_FUNC_REGS) {
+            robin_write_reg(s, func, address, item->data[i]);
+        }
+    }
+}
+
+static void *robin_function_thread(void *opaque)
+{
+    RobinWorkerArg *worker_arg = opaque;
+    Psp2RobinState *s = worker_arg->state;
+    RobinFunctionWorker *worker = &s->function_worker[worker_arg->func];
+    unsigned func = worker_arg->func;
+
+    g_free(worker_arg);
+    qemu_mutex_lock(&s->chip_lock);
+    for (;;) {
+        RobinWorkItem item;
+
+        while (!worker->count && !s->chip_thread_quit) {
+            qemu_cond_wait(&worker->cond, &s->chip_lock);
+        }
+        if (s->chip_thread_quit) {
+            qemu_mutex_unlock(&s->chip_lock);
+            return NULL;
+        }
+        item = worker->count ? s->function_queue[func][worker->head] :
+                               (RobinWorkItem) { 0 };
+        if (worker->count) {
+            worker->head = (worker->head + 1) % ROBIN_WORK_DEPTH;
+            worker->count--;
+        }
+        robin_service_work_locked(s, func, &item);
+        worker->completed++;
+        qemu_mutex_unlock(&s->chip_lock);
+        qemu_mutex_lock(&s->chip_lock);
+    }
+}
+
+static bool robin_queue_work_locked(Psp2RobinState *s, unsigned func,
+                                    uint32_t address, bool increment,
+                                    const uint8_t *data, size_t length)
+{
+    RobinFunctionWorker *worker = &s->function_worker[func];
+    RobinWorkItem *item;
+
+    if (!worker->started || length > ROBIN_WORK_CHUNK ||
+        worker->count >= ROBIN_WORK_DEPTH) {
+        return false;
+    }
+    item = &s->function_queue[func][worker->tail];
+    item->address = address;
+    item->length = length;
+    item->increment = increment;
+    memcpy(item->data, data, length);
+    worker->tail = (worker->tail + 1) % ROBIN_WORK_DEPTH;
+    worker->count++;
+    worker->submitted++;
+    qemu_cond_signal(&worker->cond);
+    return true;
+}
+
+static void *robin_chip_thread(void *opaque)
+{
+    Psp2RobinState *s = opaque;
+
+    qemu_mutex_lock(&s->chip_lock);
+    for (;;) {
+        while (!s->firmware_pending && !s->chip_thread_quit) {
+            qemu_cond_wait(&s->chip_cond, &s->chip_lock);
+        }
+        if (s->chip_thread_quit) {
+            qemu_mutex_unlock(&s->chip_lock);
+            return NULL;
+        }
+        s->firmware_pending = false;
+        s->firmware_valid = robin_validate_firmware(s);
+        if (s->firmware_valid) {
+            robin_set_fw_ready(s);
+        } else {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "psp2.robin: rejected malformed firmware stream (%u bytes)\n",
+                          s->fw_bytes);
+        }
+    }
+}
+
+static uint8_t robin_read_reg(Psp2RobinState *s, unsigned func,
+                              uint32_t addr)
+{
+    if (func == 0) {
+        if (addr < ROBIN_CIS_SIZE) {
+            switch (addr) {
+            case 0x02: /* IOEx */
+                return s->io_enable;
+            case 0x03: /* IORx */
+                return s->io_enable;
+            case 0x04: /* IENx */
+                return s->int_enable;
+            default:
+                return s->cccr_cis[addr];
+            }
+        }
+        return 0xff;
+    }
+    if (func > ROBIN_NUM_FUNCS) {
+        return 0xff;
+    }
+    if (addr < ROBIN_FUNC_REGS) {
+        if (func == ROBIN_WLAN_FUNC && (addr == 0x40 || addr == 0x41) &&
+            !qatomic_read(&s->fw_ready)) {
+            unsigned request = robin_fw_request(s);
+
+            s->fw_want = s->fw_bytes + request;
+            return addr == 0x40 ? request : request >> 8;
+        }
+        return s->regs[func][addr];
+    }
+    return 0;
+}
+
+static void robin_write_reg(Psp2RobinState *s, unsigned func,
+                            uint32_t addr, uint8_t value)
+{
+    if (func == 0) {
+        switch (addr) {
+        case 0x02: /* IOEx */
+            s->io_enable = value & 0x06;
+            break;
+        case 0x04: /* IENx */
+            s->int_enable = value & 0x07;
+            break;
+        case 0x06: /* abort/reset */
+            if (value & 0x08) {
+                s->fw_bytes = 0;
+    s->fw_want = 0;
+                qatomic_set(&s->fw_ready, false);
+                s->firmware_pending = false;
+                s->firmware_valid = false;
+            }
+            break;
+        case 0x10 ... 0x11: /* function zero block size */
+            s->cccr_cis[addr] = value;
+            s->block_size[0] = s->cccr_cis[0x10] |
+                               s->cccr_cis[0x11] << 8;
+            break;
+        default:
+            /* Bus width, speed, and power controls retain their value. */
+            if (addr == 0x07 || addr == 0x12 || addr == 0x13) {
+                s->cccr_cis[addr] = value;
+            }
+            break;
+        }
+        if (addr >= 0x100 && addr < 0x300) {
+            unsigned f = addr >> 8;
+            unsigned off = addr & 0xff;
+
+            if (off == 0x10 || off == 0x11) {
+                s->cccr_cis[addr] = value;
+                s->block_size[f] = s->cccr_cis[f * 0x100 + 0x10] |
+                                   s->cccr_cis[f * 0x100 + 0x11] << 8;
+            }
+        }
+        return;
+    }
+    if (func <= ROBIN_NUM_FUNCS && addr < ROBIN_FUNC_REGS) {
+        s->regs[func][addr] = value;
+    }
+}
+
+static size_t robin_do_command(SDState *sd, SDRequest *req,
+                               uint8_t *resp, size_t respsz)
+{
+    Psp2RobinState *s = PSP2_ROBIN(sd);
+    uint32_t arg = req->arg;
+    unsigned func;
+    uint32_t addr;
+    uint32_t count;
+    uint32_t value = 0;
+
+    switch (req->cmd) {
+    case 0: /* GO_IDLE_STATE */
+        s->io_initialized = false;
+        s->xfer_remaining = 0;
+        return 0;
+    case 5: /* IO_SEND_OP_COND, R4: ready, two functions, 3.2-3.4V */
+        s->io_initialized = true;
+        robin_put_response(resp, respsz, 0xa0ff8000);
+        return 4;
+    case 3: /* SEND_RELATIVE_ADDR, R6 */
+        if (!s->io_initialized) {
+            return 0;
+        }
+        robin_put_response(resp, respsz, (uint32_t)s->rca << 16);
+        return 4;
+    case 7: /* SELECT_CARD */
+        robin_put_response(resp, respsz, 0);
+        return 4;
+    case 52: /* IO_RW_DIRECT, R5 */
+        func = (arg >> 28) & 7;
+        addr = (arg >> 9) & 0x1ffff;
+        if (func > ROBIN_NUM_FUNCS) {
+            value = 1 << 9;
+        } else if (arg >> 31) {
+            robin_write_reg(s, func, addr, arg);
+            value = (arg & (1 << 27)) ? robin_read_reg(s, func, addr) :
+                                        (arg & 0xff);
+        } else {
+            value = robin_read_reg(s, func, addr);
+        }
+        robin_put_response(resp, respsz, value);
+        return 4;
+    case 53: /* IO_RW_EXTENDED, R5 */
+        func = (arg >> 28) & 7;
+        addr = (arg >> 9) & 0x1ffff;
+        count = arg & 0x1ff;
+        if (func > ROBIN_NUM_FUNCS) {
+            robin_put_response(resp, respsz, 1 << 9);
+            return 4;
+        }
+        if (arg & (1 << 27)) {
+            count = (count ? count : 512) *
+                    (s->block_size[func] ? s->block_size[func] : 512);
+        } else {
+            count = count ? count : 512;
+        }
+        s->xfer_func = func;
+        s->xfer_addr = addr;
+        s->xfer_remaining = count;
+        s->xfer_increment = arg & (1 << 26);
+        s->xfer_write = arg >> 31;
+        robin_put_response(resp, respsz, 0);
+        return 4;
+    default:
+        return 0;
+    }
+}
+
+static size_t robin_write_data(SDState *sd, const void *buf, size_t len)
+{
+    Psp2RobinState *s = PSP2_ROBIN(sd);
+    const uint8_t *data = buf;
+    size_t consume = MIN(len, s->xfer_remaining);
+    size_t offset;
+
+    if (!consume) {
+        return len;
+    }
+    qemu_mutex_lock(&s->chip_lock);
+    if (s->xfer_func == ROBIN_WLAN_FUNC &&
+        s->xfer_addr == ROBIN_IO_PORT && !qatomic_read(&s->fw_ready)) {
+        /* What the last request asked for; the rest is block padding. */
+        unsigned wanted = MIN((unsigned)consume,
+                              s->fw_want > s->fw_bytes ? s->fw_want - s->fw_bytes : 0);
+
+        memcpy(&s->firmware_stream[s->fw_bytes], data, wanted);
+        s->fw_bytes += wanted;
+        if (wanted && !robin_fw_request(s)) {
+            s->firmware_pending = true;
+            qemu_cond_signal(&s->chip_cond);
+        }
+    } else if (s->xfer_func >= ROBIN_WLAN_FUNC &&
+               s->xfer_func <= ROBIN_BT_FUNC) {
+        /* Queue post-download traffic for the logical WLAN/BT workers.  A
+         * full queue falls back to the same operation synchronously, which
+         * preserves correctness under a host-side burst. */
+        for (offset = 0; offset < consume;) {
+            size_t chunk = MIN(consume - offset, (size_t)ROBIN_WORK_CHUNK);
+            uint32_t address = s->xfer_addr;
+            RobinWorkItem item = {
+                .address = address,
+                .length = chunk,
+                .increment = s->xfer_increment,
+            };
+
+            memcpy(item.data, data + offset, chunk);
+            if (s->xfer_increment) {
+                s->xfer_addr += chunk;
+            }
+            if (!robin_queue_work_locked(s, s->xfer_func, address,
+                                         s->xfer_increment, item.data,
+                                         chunk)) {
+                robin_service_work_locked(s, s->xfer_func, &item);
+            }
+            offset += chunk;
+        }
+    } else if (s->xfer_func == 0 && s->xfer_addr < ROBIN_FUNC_REGS) {
+        for (offset = 0; offset < consume; offset++) {
+            robin_write_reg(s, 0, s->xfer_addr, data[offset]);
+            if (s->xfer_increment) {
+                s->xfer_addr++;
+            }
+        }
+    }
+    s->xfer_remaining -= consume;
+    qemu_mutex_unlock(&s->chip_lock);
+    return consume;
+}
+
+static size_t robin_read_data(SDState *sd, void *buf, size_t len)
+{
+    Psp2RobinState *s = PSP2_ROBIN(sd);
+    uint8_t *data = buf;
+    size_t consume = MIN(len, s->xfer_remaining);
+    size_t i;
+
+    if (!consume) {
+        memset(buf, 0xff, len);
+        return len;
+    }
+    qemu_mutex_lock(&s->chip_lock);
+    for (i = 0; i < consume; i++) {
+        data[i] = robin_read_reg(s, s->xfer_func, s->xfer_addr);
+        if (s->xfer_increment) {
+            s->xfer_addr++;
+        }
+    }
+    s->xfer_remaining -= consume;
+    qemu_mutex_unlock(&s->chip_lock);
+    return consume;
+}
+
+static bool robin_receive_ready(SDState *sd)
+{
+    Psp2RobinState *s = PSP2_ROBIN(sd);
+
+    return s->xfer_write && s->xfer_remaining;
+}
+
+static bool robin_data_ready(SDState *sd)
+{
+    Psp2RobinState *s = PSP2_ROBIN(sd);
+
+    return !s->xfer_write && s->xfer_remaining;
+}
+
+static bool robin_inserted(SDState *sd)
+{
+    return true;
+}
+
+static bool robin_readonly(SDState *sd)
+{
+    return false;
+}
+
+static void robin_reset(DeviceState *dev)
+{
+    Psp2RobinState *s = PSP2_ROBIN(dev);
+    unsigned func;
+
+    qemu_mutex_lock(&s->chip_lock);
+    memset(s->cccr_cis, 0, sizeof(s->cccr_cis));
+    memset(s->regs, 0, sizeof(s->regs));
+    memset(s->block_size, 0, sizeof(s->block_size));
+    s->rca = 1;
+    s->io_enable = 0;
+    s->int_enable = 0;
+    s->io_initialized = false;
+    s->fw_bytes = 0;
+    s->fw_want = 0;
+    s->fw_ready = false;
+    s->firmware_pending = false;
+    s->firmware_valid = false;
+    memset(s->firmware_stream, 0, sizeof(s->firmware_stream));
+    s->wlan_hs_event_pending = false;
+    s->xfer_remaining = 0;
+    memset(s->mailbox_bytes, 0, sizeof(s->mailbox_bytes));
+    for (func = ROBIN_WLAN_FUNC; func <= ROBIN_BT_FUNC; func++) {
+        s->function_worker[func].head = 0;
+        s->function_worker[func].tail = 0;
+        s->function_worker[func].count = 0;
+        s->function_worker[func].submitted = 0;
+        s->function_worker[func].completed = 0;
+    }
+
+    s->cccr_cis[0x00] = 0x32; /* CCCR 1.20, SDIO 2.00 */
+    s->cccr_cis[0x01] = 0x02; /* SD physical spec 2.00 */
+    s->cccr_cis[0x08] = 0x02; /* multi-block transfers */
+    s->cccr_cis[0x09] = 0x00;
+    s->cccr_cis[0x0a] = 0x10;
+    s->cccr_cis[0x13] = 0x01; /* high-speed capable */
+    {
+        uint8_t *p = &s->cccr_cis[0x1000];
+
+        *p++ = 0x20; /* CISTPL_MANFID */
+        *p++ = 4;
+        *p++ = 0xdf;
+        *p++ = 0x02;
+        *p++ = 0x19;
+        *p++ = 0x91;
+        *p++ = 0x22; /* CISTPL_FUNCE common */
+        *p++ = 4;
+        *p++ = 0;
+        *p++ = 0x00;
+        *p++ = 0x02; /* function-zero block size: 512 */
+        *p++ = 0x32; /* 25 Mbit/s */
+        *p = 0xff;
+    }
+    for (func = ROBIN_WLAN_FUNC; func <= ROBIN_BT_FUNC; func++) {
+        s->cccr_cis[func * 0x100] = 0x0f; /* vendor-specific interface */
+        s->block_size[func] = 0x100;
+        s->cccr_cis[func * 0x100 + 0x10] = 0x00;
+        s->cccr_cis[func * 0x100 + 0x11] = 0x01;
+        s->regs[func][0x5c] = 0x40; /* supported Robin A-series revision */
+        s->regs[func][0x6a] = 1;
+        s->regs[func][0x78] = ROBIN_IO_PORT & 0xff;
+        s->regs[func][0x79] = (ROBIN_IO_PORT >> 8) & 0xff;
+        s->regs[func][0x7a] = (ROBIN_IO_PORT >> 16) & 0xff;
+    }
+    s->regs[ROBIN_WLAN_FUNC][0x30] = 0x09; /* I/O and download ready */
+    robin_make_cis(s, ROBIN_WLAN_FUNC, 0x1100, 0x9119);
+    robin_make_cis(s, ROBIN_BT_FUNC, 0x1200, 0x911a);
+    qemu_mutex_unlock(&s->chip_lock);
+}
+
+static void robin_realize(DeviceState *dev, Error **errp)
+{
+    Psp2RobinState *s = PSP2_ROBIN(dev);
+    unsigned func;
+
+    s->lle_enabled = getenv("PSP2_ROBIN_LLE") &&
+                     strcmp(getenv("PSP2_ROBIN_LLE"), "0") != 0;
+    /* Mask-ROM service bodies are not present in the downloadable image.
+     * Keep their return-trampoline experiment opt-in until each service's
+     * register and status contract is recovered. */
+    s->rom_hle = s->lle_enabled && getenv("PSP2_ROBIN_ROM_HLE") &&
+                 strcmp(getenv("PSP2_ROBIN_ROM_HLE"), "0") != 0;
+    if (s->lle_enabled) {
+        Error *local_err = NULL;
+
+        memory_region_init(&s->core_space, OBJECT(s), "psp2.robin.space",
+                           UINT64_MAX);
+        memory_region_init_ram(&s->core_code, OBJECT(s), "psp2.robin.code",
+                               0x60000, &local_err);
+        memory_region_init_ram(&s->core_aux, OBJECT(s), "psp2.robin.aux",
+                               0x2000, &local_err);
+        memory_region_init_ram(&s->core_c0, OBJECT(s), "psp2.robin.c0",
+                               0x20000, &local_err);
+        memory_region_init_io(&s->core_mmio, OBJECT(s), &robin_core_mmio_ops,
+                              s, "psp2.robin.mmio", 0x01000000);
+        memory_region_init_io(&s->core_mmio2, OBJECT(s), &robin_core_mmio2_ops,
+                              s, "psp2.robin.mmio2", 0x00200000);
+        memory_region_init_io(&s->core_mmio3, OBJECT(s), &robin_core_mmio3_ops,
+                              s, "psp2.robin.mmio3", 0x00100000);
+        if (local_err) {
+            error_propagate(errp, local_err);
+            return;
+        }
+        memory_region_add_subregion(&s->core_space, 0, &s->core_code);
+        memory_region_add_subregion(&s->core_space, 0x04000000, &s->core_aux);
+        memory_region_add_subregion(&s->core_space, 0xc0000000, &s->core_c0);
+        memory_region_add_subregion(&s->core_space, 0x80000000,
+                                    &s->core_mmio);
+        memory_region_add_subregion(&s->core_space, 0x90000000,
+                                    &s->core_mmio2);
+        memory_region_add_subregion(&s->core_space, 0x03f00000,
+                                    &s->core_mmio3);
+
+        s->core = ARM_CPU(object_new(ARM_CPU_TYPE_NAME("arm926")));
+        CPU(s->core)->memory = &s->core_space;
+        object_property_set_bool(OBJECT(s->core), "start-powered-off", true,
+                                 &error_abort);
+        qdev_realize(DEVICE(s->core), NULL, &local_err);
+        if (local_err) {
+            error_propagate(errp, local_err);
+            return;
+        }
+    }
+
+    qemu_mutex_init(&s->chip_lock);
+    qemu_cond_init(&s->chip_cond);
+    s->chip_thread_quit = false;
+
+    for (func = ROBIN_WLAN_FUNC; func <= ROBIN_BT_FUNC; func++) {
+        RobinWorkerArg *worker_arg = g_new0(RobinWorkerArg, 1);
+
+        worker_arg->state = s;
+        worker_arg->func = func;
+        qemu_cond_init(&s->function_worker[func].cond);
+        s->function_worker[func].started = true;
+        qemu_thread_create(&s->function_worker[func].thread,
+                           func == ROBIN_WLAN_FUNC ?
+                           "psp2/robin-wlan" : "psp2/robin-bt",
+                           robin_function_thread, worker_arg,
+                           QEMU_THREAD_JOINABLE);
+    }
+    s->chip_thread_started = true;
+    qemu_thread_create(&s->chip_thread, "psp2/robin", robin_chip_thread,
+                       s, QEMU_THREAD_JOINABLE);
+}
+
+static void robin_unrealize(DeviceState *dev)
+{
+    Psp2RobinState *s = PSP2_ROBIN(dev);
+    unsigned func;
+
+    if (!s->chip_thread_started) {
+        return;
+    }
+    qemu_mutex_lock(&s->chip_lock);
+    s->chip_thread_quit = true;
+    qemu_cond_signal(&s->chip_cond);
+    for (func = ROBIN_WLAN_FUNC; func <= ROBIN_BT_FUNC; func++) {
+        qemu_cond_signal(&s->function_worker[func].cond);
+    }
+    qemu_mutex_unlock(&s->chip_lock);
+    for (func = ROBIN_WLAN_FUNC; func <= ROBIN_BT_FUNC; func++) {
+        qemu_thread_join(&s->function_worker[func].thread);
+        qemu_cond_destroy(&s->function_worker[func].cond);
+        s->function_worker[func].started = false;
+    }
+    qemu_thread_join(&s->chip_thread);
+    qemu_cond_destroy(&s->chip_cond);
+    qemu_mutex_destroy(&s->chip_lock);
+    s->chip_thread_started = false;
+}
+
+static int robin_post_load(void *opaque, int version_id)
+{
+    Psp2RobinState *s = opaque;
+
+    (void)version_id;
+
+    if (s->firmware_pending && s->chip_thread_started) {
+        qemu_mutex_lock(&s->chip_lock);
+        qemu_cond_signal(&s->chip_cond);
+        qemu_mutex_unlock(&s->chip_lock);
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_robin = {
+    .name = "psp2-robin",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = robin_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16(rca, Psp2RobinState),
+        VMSTATE_UINT8_ARRAY(cccr_cis, Psp2RobinState, ROBIN_CIS_SIZE),
+        VMSTATE_UINT8_2DARRAY(regs, Psp2RobinState,
+                             ROBIN_NUM_FUNCS + 1, ROBIN_FUNC_REGS),
+        VMSTATE_UINT16_ARRAY(block_size, Psp2RobinState,
+                             ROBIN_NUM_FUNCS + 1),
+        VMSTATE_UINT8(io_enable, Psp2RobinState),
+        VMSTATE_UINT8(int_enable, Psp2RobinState),
+        VMSTATE_BOOL(io_initialized, Psp2RobinState),
+        VMSTATE_UINT32(fw_bytes, Psp2RobinState),
+        VMSTATE_UINT32(fw_want, Psp2RobinState),
+        VMSTATE_BOOL(fw_ready, Psp2RobinState),
+        VMSTATE_BOOL(firmware_pending, Psp2RobinState),
+        VMSTATE_BOOL(firmware_valid, Psp2RobinState),
+        VMSTATE_UINT8_ARRAY(firmware_stream, Psp2RobinState,
+                            ROBIN_FW_MAX),
+        VMSTATE_UINT8(xfer_func, Psp2RobinState),
+        VMSTATE_UINT32(xfer_addr, Psp2RobinState),
+        VMSTATE_UINT32(xfer_remaining, Psp2RobinState),
+        VMSTATE_BOOL(xfer_increment, Psp2RobinState),
+        VMSTATE_BOOL(xfer_write, Psp2RobinState),
+        VMSTATE_TIMER_PTR(bt_inquiry_timer, Psp2RobinState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+/* Idle lines are pulled high; low DAT0 is busy to Linux's sdhci_card_busy. */
+static uint8_t robin_get_dat_lines(SDState *sd)
+{
+    return 0xf;
+}
+
+static bool robin_get_cmd_line(SDState *sd)
+{
+    return true;
+}
+
+static void robin_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    SDCardClass *sc = SDMMC_COMMON_CLASS(klass);
+
+    dc->desc = "PSP2 Marvell 88W8787 WLAN/Bluetooth SDIO card";
+    dc->vmsd = &vmstate_robin;
+    dc->realize = robin_realize;
+    dc->unrealize = robin_unrealize;
+    device_class_set_legacy_reset(dc, robin_reset);
+    sc->do_command = robin_do_command;
+    sc->write_data = robin_write_data;
+    sc->read_data = robin_read_data;
+    sc->receive_ready = robin_receive_ready;
+    sc->data_ready = robin_data_ready;
+    sc->get_inserted = robin_inserted;
+    sc->get_readonly = robin_readonly;
+    sc->get_dat_lines = robin_get_dat_lines;
+    sc->get_cmd_line = robin_get_cmd_line;
+}
+
 static const TypeInfo sd_types[] = {
     {
         .name           = TYPE_SDMMC_COMMON,
@@ -3316,6 +4133,12 @@ static const TypeInfo sd_types[] = {
         .name           = TYPE_EMMC,
         .parent         = TYPE_SDMMC_COMMON,
         .class_init     = emmc_class_init,
+    },
+    {
+        .name           = TYPE_PSP2_ROBIN,
+        .parent         = TYPE_SDMMC_COMMON,
+        .instance_size  = sizeof(Psp2RobinState),
+        .class_init     = robin_class_init,
     },
 };
 

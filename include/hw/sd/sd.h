@@ -90,6 +90,9 @@ DECLARE_INSTANCE_CHECKER(SDState, SD_CARD_SPI, TYPE_SD_CARD_SPI)
 #define TYPE_EMMC "emmc"
 DECLARE_INSTANCE_CHECKER(SDState, EMMC, TYPE_EMMC)
 
+/* Marvell 88W8787 WLAN/Bluetooth SDIO card used by the PSP2. */
+#define TYPE_PSP2_ROBIN "psp2-robin"
+
 struct SDCardClass {
     /*< private >*/
     DeviceClass parent_class;

@@ -189,7 +189,8 @@ static void psp2_cpu_reset(void *opaque)
     cpu_set_pc(CPU(cpu), PSP2_NSBL_BASE);
 }
 
-static void psp2_add_sdhci(hwaddr base, qemu_irq irq, DriveInfo *dinfo, bool emmc)
+static void psp2_add_sdhci(hwaddr base, qemu_irq irq, DriveInfo *dinfo,
+                           bool emmc, bool robin)
 {
     DeviceState *dev = qdev_new(TYPE_SYSBUS_SDHCI);
 
@@ -204,9 +205,13 @@ static void psp2_add_sdhci(hwaddr base, qemu_irq irq, DriveInfo *dinfo, bool emm
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, irq);
 
-    if (dinfo) {
-        DeviceState *card = qdev_new(emmc ? TYPE_EMMC : TYPE_SD_CARD);
-        qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo), &error_fatal);
+    if (dinfo || robin) {
+        DeviceState *card = qdev_new(robin ? TYPE_PSP2_ROBIN :
+                                    (emmc ? TYPE_EMMC : TYPE_SD_CARD));
+        if (dinfo) {
+            qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo),
+                                    &error_fatal);
+        }
         qdev_realize_and_unref(card, qdev_get_child_bus(dev, "sd-bus"), &error_fatal);
     }
 }
@@ -386,10 +391,14 @@ static void psp2_init(MachineState *machine)
      * SDIF hosts: SDIF0 carries the eMMC (-drive if=sd,index=0), SDIF1 the game card slot,
      * SDIF2 the WLAN/Bluetooth SDIO function, SDIF3 is enumerated by the driver but unused.
      */
-    psp2_add_sdhci(0xE0B00000, PSP2_IRQ(pic, PSP2_IRQ_SDIF0), drive_get(IF_SD, 0, 0), true);
-    psp2_add_sdhci(0xE0C00000, PSP2_IRQ(pic, PSP2_IRQ_SDIF1), drive_get(IF_SD, 0, 1), false);
-    psp2_add_sdhci(0xE0C10000, PSP2_IRQ(pic, PSP2_IRQ_SDIF2), NULL, false);
-    psp2_add_sdhci(0xE0C20000, PSP2_IRQ(pic, PSP2_IRQ_SDIF3), NULL, false);
+    psp2_add_sdhci(0xE0B00000, PSP2_IRQ(pic, PSP2_IRQ_SDIF0),
+                   drive_get(IF_SD, 0, 0), true, false);
+    psp2_add_sdhci(0xE0C00000, PSP2_IRQ(pic, PSP2_IRQ_SDIF1),
+                   drive_get(IF_SD, 0, 1), false, false);
+    psp2_add_sdhci(0xE0C10000, PSP2_IRQ(pic, PSP2_IRQ_SDIF2),
+                   NULL, false, true);
+    psp2_add_sdhci(0xE0C20000, PSP2_IRQ(pic, PSP2_IRQ_SDIF3),
+                   NULL, false, false);
 
     /* Boot state */
     psp2_build_kbl_param(kbl_param);
