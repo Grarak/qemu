@@ -18,6 +18,7 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
+#include "qemu/timer.h"
 #include "cpu.h"
 #include "exec/target_page.h"
 #include "helper.h"
@@ -1731,14 +1732,32 @@ void HELPER(tidcp_el0)(CPUARMState *env, uint32_t syndrome)
     }
 }
 
+/* An I/O coprocessor register; reads marked lockless run without the BQL. */
+static uint64_t cp_reg_io(CPUARMState *env, const ARMCPRegInfo *ri,
+                          bool write, uint64_t value)
+{
+    bool lock = write || !(ri->type & ARM_CP_IO_READ_LOCKLESS);
+
+    if (lock) {
+        bql_lock();
+    }
+    if (write) {
+        ri->writefn(env, ri, value);
+    } else {
+        value = ri->readfn(env, ri);
+    }
+    if (lock) {
+        bql_unlock();
+    }
+    return value;
+}
+
 void HELPER(set_cp_reg)(CPUARMState *env, const void *rip, uint32_t value)
 {
     const ARMCPRegInfo *ri = rip;
 
     if (ri->type & ARM_CP_IO) {
-        bql_lock();
-        ri->writefn(env, ri, value);
-        bql_unlock();
+        cp_reg_io(env, ri, true, value);
     } else {
         ri->writefn(env, ri, value);
     }
@@ -1750,9 +1769,7 @@ uint32_t HELPER(get_cp_reg)(CPUARMState *env, const void *rip)
     uint32_t res;
 
     if (ri->type & ARM_CP_IO) {
-        bql_lock();
-        res = ri->readfn(env, ri);
-        bql_unlock();
+        res = cp_reg_io(env, ri, false, 0);
     } else {
         res = ri->readfn(env, ri);
     }
@@ -1765,9 +1782,7 @@ void HELPER(set_cp_reg64)(CPUARMState *env, const void *rip, uint64_t value)
     const ARMCPRegInfo *ri = rip;
 
     if (ri->type & ARM_CP_IO) {
-        bql_lock();
-        ri->writefn(env, ri, value);
-        bql_unlock();
+        cp_reg_io(env, ri, true, value);
     } else {
         ri->writefn(env, ri, value);
     }
@@ -1779,9 +1794,7 @@ uint64_t HELPER(get_cp_reg64)(CPUARMState *env, const void *rip)
     uint64_t res;
 
     if (ri->type & ARM_CP_IO) {
-        bql_lock();
-        res = ri->readfn(env, ri);
-        bql_unlock();
+        res = cp_reg_io(env, ri, false, 0);
     } else {
         res = ri->readfn(env, ri);
     }

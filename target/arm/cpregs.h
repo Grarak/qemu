@@ -154,6 +154,7 @@ enum {
      * ARM pseudocode function CheckFPMREnabled().
      */
     ARM_CP_FPMR                  = 1 << 23,
+    ARM_CP_IO_READ_LOCKLESS      = 1 << 24,
 };
 
 /*

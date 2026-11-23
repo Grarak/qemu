@@ -948,6 +948,7 @@ struct ArchCPU {
 
     CPUARMState env;
 
+
     /* Coprocessor information */
     GHashTable *cp_regs;
     /* For marshalling (mostly coprocessor) register state between the

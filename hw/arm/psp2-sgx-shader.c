@@ -595,6 +595,18 @@ typedef struct FragmentState {
     uint32_t frag_coord;        /* the FragCoord input, loaded on first use */
 } FragmentState;
 
+static void frag_bool(FragmentState *f)
+{
+    SpvModule *m = &f->m;
+
+    if (!f->type_bool) {
+        f->type_bool = spv_id(m);
+        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_BOOL, f->type_bool);
+        f->true_id = spv_id(m);
+        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_CONSTANT_TRUE, f->type_bool, f->true_id);
+    }
+}
+
 static uint32_t frag_word(FragmentState *f, const uint32_t *bank, unsigned index)
 {
     return bank[index] ? bank[index] : spv_undef_uint(&f->m);
@@ -1020,6 +1032,9 @@ static bool frag_vec_write(FragmentState *f, const SgxVecInsn *vec, const uint32
     if (dest->s16) {
         error_setg(errp, "S16 pack not modelled on the host");
         return false;
+    }
+    if (dest->f16 && dest->half_saturate) {
+        frag_bool(f);
     }
 
     for (unsigned lane = 0; lane < 4; lane++) {
@@ -4586,27 +4601,12 @@ static bool vertex_f16_test(Error **errp)
     return false;
 }
 
-static void frag_bool(FragmentState *f)
-{
-    SpvModule *m = &f->m;
-
-    if (!f->type_bool) {
-        f->type_bool = spv_id(m);
-        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_BOOL, f->type_bool);
-        f->true_id = spv_id(m);
-        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_CONSTANT_TRUE, f->type_bool, f->true_id);
-    }
-}
-
 /*
  * A scalar source of an integer TEST as its bits (seven-bit word numbers,
  * S1BEXT/S2BEXT select the extended banks). The one
  * special register modelled is global 16, BFCONTROL, whose bit 0 is set for a
  * back-facing primitive. The
- * hardware calls the clockwise winding front, which the
- * host pipeline's counter-clockwise frontFace makes gl_FrontFacing in the y-down
- * framebuffer: the same winding psp2-sgx-raster.c's raster_cull() calls
- * clockwise.
+ * host pipeline's frontFace agrees with the software ISP's front/back selection.
  */
 static bool frag_test_source(FragmentState *f, unsigned bank, bool extended,
                              unsigned number, uint32_t *bits, Error **errp)
@@ -5753,7 +5753,7 @@ bool sgx_vertex_run(const SgxVertexProgram *program, const uint32_t *secondary,
         }
         memcpy(position, output, sizeof(position));
         out[n] = (SgxVertexOutput){
-            .position = { position[0], -position[1], position[2], position[3] },
+            .position = { position[0], position[1], position[2], position[3] },
         };
         memcpy(out[n].varying, output + 4, sizeof(out[n].varying));
     }
@@ -6532,15 +6532,11 @@ bool sgx_vertex_compile(const SgxVertexProgram *program, SgxVertexCompute *compu
         }
     }
 
-    /* The position with Y negated for Vulkan, then the words the draw keeps. */
     base = SPV_OP(m, SPV_OP_IMUL, m->type_uint, vc.index, vc_uint(&vc, output_floats));
     for (unsigned k = 0; k < output_floats; k++) {
         uint32_t value = SPV_OP(m, SPV_OP_BITCAST, m->type_float,
                                 vc_load_word(&vc, SGX_VEC_OUTPUT, k));
 
-        if (k == 1) {
-            value = SPV_OP(m, SPV_OP_FNEGATE, m->type_float, value);
-        }
         SPV_EMIT(m, SPV_CODE, SPV_OP_STORE,
                  vc_buffer_pointer(&vc, VC_OUT,
                                    SPV_OP(m, SPV_OP_IADD, m->type_uint, base,

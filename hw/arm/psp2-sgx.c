@@ -1788,6 +1788,17 @@ bool sgx_isp_render(Psp2Sgx *s, uint8_t *pixels, SgxTaContext *ta,
         const bool worked = did == SGX_PROGRESS_WORKED;
         const gint64 now_us = g_get_monotonic_time();
 
+        if (PSP2_ENV_SET("PSP2_SGX_WATCHDOG_TRACE") &&
+            now_us - service_started >= 20000) {
+            fprintf(stderr, "SGX WATCHDOG_SERVICE ns=%" PRId64
+                    " elapsed_us=%" PRId64 " progress=%u done=%u "
+                    "ta=%u isp=%u checksum=%08x/%08x\n",
+                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                    now_us - service_started, did, qatomic_read(&job.done),
+                    s->ta_status, s->isp_status, s->regs[0x910 / 4],
+                    s->regs[0x8910 / 4]);
+        }
+
         if (qatomic_read(&job.done)) {
             break;
         }

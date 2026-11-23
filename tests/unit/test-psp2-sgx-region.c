@@ -150,11 +150,229 @@ static void test_region_rejects(void)
     g_assert_true(sgx_region_decode(x, y, 0x30, 1, 2, 31, 23, &l));
 }
 
+static void test_region_stream_core(void)
+{
+    uint32_t headers[SGX_REGION_CORES] = { 0x400, 0x400, 0x400, 0x400 };
+
+    for (unsigned owner = 0; owner < SGX_REGION_CORES; owner++) {
+        g_assert_cmpuint(sgx_region_stream_core(headers, owner), ==, SGX_REGION_CORES);
+    }
+    headers[2] = 0x04000000;
+    for (unsigned owner = 0; owner < SGX_REGION_CORES; owner++) {
+        g_assert_cmpuint(sgx_region_stream_core(headers, owner), ==, 2);
+    }
+    headers[1] = 0;
+    g_assert_cmpuint(sgx_region_stream_core(headers, 2), ==, 2);
+    g_assert_cmpuint(sgx_region_stream_core(headers, 0), ==, 1);
+    headers[1] = SGX_REGION_INVALID;
+    g_assert_cmpuint(sgx_region_stream_core(headers, 1), ==, 2);
+    headers[2] = SGX_REGION_INVALID;
+    g_assert_cmpuint(sgx_region_stream_core(headers, 2), ==, SGX_REGION_CORES);
+}
+
+static void test_region_clip(void)
+{
+    uint8_t active[4] = { 1, 0, 0, 1 };
+    const SgxRegionMask mask = { 2, 2, 32, active };
+    const uint32_t scissor[4] = { 16, 8, 40, 48 };
+    uint32_t clipped[4];
+
+    g_assert_true(sgx_region_clip(&mask, 0, scissor, clipped));
+    g_assert_cmpmem(clipped, sizeof(clipped), ((uint32_t[]){ 16, 8, 16, 24 }), sizeof(clipped));
+    g_assert_false(sgx_region_clip(&mask, 1, scissor, clipped));
+    g_assert_false(sgx_region_clip(&mask, 2, scissor, clipped));
+    g_assert_true(sgx_region_clip(&mask, 3, scissor, clipped));
+    g_assert_cmpmem(clipped, sizeof(clipped), ((uint32_t[]){ 32, 32, 24, 24 }), sizeof(clipped));
+    g_assert_false(sgx_region_clip(&mask, 0, (uint32_t[]){ 32, 0, 32, 32 }, clipped));
+    g_assert_false(sgx_region_clip(&mask, 0, (uint32_t[]){ 0, 32, 32, 32 }, clipped));
+    active[0] = 0;
+    active[3] = 0;
+    g_assert_false(sgx_region_clip(&mask, 0, scissor, clipped));
+    g_assert_false(sgx_region_clip(&mask, 3, scissor, clipped));
+}
+
+static void test_region_reserve_dense(void)
+{
+    uint8_t active[510];
+    const SgxRegionMask mask = { 30, 17, 32, active };
+
+    memset(active, 1, sizeof(active));
+    g_assert_cmpuint(sgx_region_reserve_start(&mask, 0), ==, 510);
+    g_assert_cmpuint(sgx_region_reserve_start(&mask, 1), ==, 509);
+    g_assert_cmpuint(sgx_region_reserve_start(&mask, 256), ==, 254);
+    g_assert_cmpuint(sgx_region_reserve_start(&mask, 510), ==, 0);
+    g_assert_cmpuint(sgx_region_reserve_start(&mask, 511), ==, 0);
+}
+
+static void test_region_reserve_sparse(void)
+{
+    uint8_t active[2040] = { 0 };
+    const SgxRegionMask mask = { 60, 34, 16, active };
+
+    for (unsigned row = 1; row < 29; row++) {
+        for (unsigned column = 6; column < 54; column++) {
+            active[row * mask.width + column] = 1;
+        }
+    }
+    unsigned start = sgx_region_reserve_start(&mask, 256);
+    unsigned tasks = 0;
+
+    g_assert_cmpuint(start, ==, 23 * 60 + 38);
+    for (unsigned index = start; index < ARRAY_SIZE(active); index++) {
+        tasks += active[index];
+    }
+    g_assert_cmpuint(tasks, ==, 256);
+    g_assert_cmpuint(sgx_region_reserve_start(&mask, 1), ==, 28 * 60 + 53);
+    g_assert_cmpuint(sgx_region_reserve_start(&mask, 1344), ==, 66);
+    g_assert_cmpuint(sgx_region_reserve_start(&mask, 1345), ==, 0);
+}
+
+static void test_region_reserve_empty(void)
+{
+    uint8_t active[4] = { 0 };
+    const SgxRegionMask mask = { 2, 2, 32, active };
+
+    g_assert_cmpuint(sgx_region_reserve_start(&mask, 256), ==, 0);
+    active[1] = 1;
+    g_assert_cmpuint(sgx_region_reserve_start(&mask, 1), ==, 1);
+    g_assert_cmpuint(sgx_region_reserve_start(&mask, 2), ==, 0);
+}
+
+static void test_region_next_active(void)
+{
+    uint8_t active[6] = { 0, 1, 0, 0, 1, 0 };
+    const SgxRegionMask mask = { 3, 2, 32, active };
+
+    g_assert_cmpuint(sgx_region_next_active(&mask, 0), ==, 1);
+    g_assert_cmpuint(sgx_region_next_active(&mask, 1), ==, 1);
+    g_assert_cmpuint(sgx_region_next_active(&mask, 2), ==, 4);
+    g_assert_cmpuint(sgx_region_next_active(&mask, 4), ==, 4);
+    g_assert_cmpuint(sgx_region_next_active(&mask, 5), ==, 6);
+    g_assert_cmpuint(sgx_region_next_active(&mask, 6), ==, 6);
+    memset(active, 0, sizeof(active));
+    g_assert_cmpuint(sgx_region_next_active(&mask, 0), ==, 6);
+}
+
+static void test_region_span_coverage(void)
+{
+    uint8_t active[12];
+    const SgxRegionMask mask = { 4, 3, 4, active };
+    const uint32_t scissors[][4] = {
+        { 0, 0, 16, 12 }, { 1, 3, 13, 7 }, { 4, 4, 8, 4 },
+        { 0, 0, 0, 0 }, { 20, 30, 5, 6 }, { 0, 0, 40, 40 },
+    };
+
+    for (unsigned bits = 0; bits < 1u << ARRAY_SIZE(active); bits++) {
+        for (unsigned tile = 0; tile < ARRAY_SIZE(active); tile++) {
+            active[tile] = (bits >> tile) & 1;
+        }
+        for (unsigned variant = 0; variant < ARRAY_SIZE(scissors); variant++) {
+            uint8_t expected[16 * 12] = { 0 }, actual[16 * 12] = { 0 };
+            const uint32_t *scissor = scissors[variant];
+            uint32_t clipped[4];
+            uint32_t rectangle[4];
+            unsigned tile = 0;
+
+            for (unsigned first = 0; first < ARRAY_SIZE(active); first++) {
+                if (sgx_region_clip(&mask, first, scissor, clipped)) {
+                    for (unsigned row = clipped[1];
+                         row < clipped[1] + clipped[3]; row++) {
+                        for (unsigned column = clipped[0];
+                             column < clipped[0] + clipped[2]; column++) {
+                            expected[row * 16 + column]++;
+                        }
+                    }
+                }
+            }
+            while (sgx_region_next_span(&mask, &tile, scissor, clipped)) {
+                g_assert_cmpuint(tile, <=, ARRAY_SIZE(active));
+                for (unsigned row = clipped[1];
+                     row < clipped[1] + clipped[3]; row++) {
+                    for (unsigned column = clipped[0];
+                         column < clipped[0] + clipped[2]; column++) {
+                        actual[row * 16 + column]++;
+                    }
+                }
+            }
+            g_assert_cmpmem(actual, sizeof(actual), expected, sizeof(expected));
+            g_assert_cmpuint(tile, ==, ARRAY_SIZE(active));
+            if (sgx_region_rectangle(&mask, rectangle)) {
+                memset(actual, 0, sizeof(actual));
+                if (sgx_region_clip_rectangle(rectangle, scissor, clipped)) {
+                    for (unsigned row = clipped[1];
+                         row < clipped[1] + clipped[3]; row++) {
+                        for (unsigned column = clipped[0];
+                             column < clipped[0] + clipped[2]; column++) {
+                            actual[row * 16 + column]++;
+                        }
+                    }
+                }
+                g_assert_cmpmem(actual, sizeof(actual),
+                                expected, sizeof(expected));
+            }
+        }
+    }
+}
+
+static void test_region_span_dense(void)
+{
+    uint8_t active[510];
+    const SgxRegionMask mask = { 30, 17, 32, active };
+    const uint32_t scissor[4] = { 9, 7, 941, 531 };
+    uint32_t clipped[4];
+    unsigned tile = 0, spans = 0;
+
+    memset(active, 1, sizeof(active));
+    while (sgx_region_next_span(&mask, &tile, scissor, clipped)) {
+        g_assert_cmpuint(clipped[0], ==, 9);
+        g_assert_cmpuint(clipped[2], ==, 941);
+        g_assert_cmpuint(clipped[1], ==, spans ? spans * 32 : 7);
+        g_assert_cmpuint(clipped[3], ==, spans == 16 ? 26 : spans ? 32 : 25);
+        spans++;
+    }
+    g_assert_cmpuint(spans, ==, 17);
+}
+
+static void test_region_rectangle(void)
+{
+    uint8_t active[2040] = { 0 };
+    const SgxRegionMask mask = { 60, 34, 16, active };
+    uint32_t rectangle[4];
+    const uint32_t expected[4] = { 96, 16, 768, 448 };
+
+    g_assert_false(sgx_region_rectangle(&mask, rectangle));
+    for (unsigned row = 1; row < 29; row++) {
+        for (unsigned column = 6; column < 54; column++) {
+            active[row * mask.width + column] = 1;
+        }
+    }
+    g_assert_true(sgx_region_rectangle(&mask, rectangle));
+    g_assert_cmpmem(rectangle, sizeof(rectangle), expected, sizeof(expected));
+    active[mask.width * 10 + 20] = 0;
+    g_assert_false(sgx_region_rectangle(&mask, rectangle));
+    active[mask.width * 10 + 20] = 1;
+    active[0] = 1;
+    g_assert_false(sgx_region_rectangle(&mask, rectangle));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/psp2-sgx/region/captured", test_region_captured);
     g_test_add_func("/psp2-sgx/region/multisampled", test_region_multisampled);
     g_test_add_func("/psp2-sgx/region/rejects", test_region_rejects);
+    g_test_add_func("/psp2-sgx/region/stream-core", test_region_stream_core);
+    g_test_add_func("/psp2-sgx/region/clip", test_region_clip);
+    g_test_add_func("/psp2-sgx/region/reserve-dense",
+                    test_region_reserve_dense);
+    g_test_add_func("/psp2-sgx/region/reserve-sparse",
+                    test_region_reserve_sparse);
+    g_test_add_func("/psp2-sgx/region/reserve-empty",
+                    test_region_reserve_empty);
+    g_test_add_func("/psp2-sgx/region/next-active", test_region_next_active);
+    g_test_add_func("/psp2-sgx/region/span-coverage",
+                    test_region_span_coverage);
+    g_test_add_func("/psp2-sgx/region/span-dense", test_region_span_dense);
+    g_test_add_func("/psp2-sgx/region/rectangle", test_region_rectangle);
     return g_test_run();
 }

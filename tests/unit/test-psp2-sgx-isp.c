@@ -1421,6 +1421,90 @@ static void test_iterator_special(void)
     }
 }
 
+static void test_pbe_clip_row(void)
+{
+    static const uint32_t rectangles[][2] = {
+        { 0, 0x0003f03f },
+        { 0x5502b06e, 0x001bf351 },
+        { 0x00008010, 0x0001701f },
+        { 0x0001701f, 0x00008010 },
+        { 0x00ffffff, 0x00ffffff },
+    };
+
+    for (unsigned rectangle = 0; rectangle < ARRAY_SIZE(rectangles);
+         rectangle++) {
+        uint32_t minimum = rectangles[rectangle][0];
+        uint32_t maximum = rectangles[rectangle][1];
+        unsigned left = minimum & 0xfff, top = (minimum >> 12) & 0xfff;
+        unsigned right = maximum & 0xfff, bottom = (maximum >> 12) & 0xfff;
+        const unsigned rows[] = { 0, top ? top - 1 : 0, top, top + 1,
+                                  bottom, bottom + 1 };
+
+        for (unsigned row_index = 0; row_index < ARRAY_SIZE(rows);
+             row_index++) {
+            unsigned row = rows[row_index];
+
+            for (unsigned start = 0; start <= 4096; start += 8) {
+                for (unsigned width = 0; width <= 32; width++) {
+                    unsigned expected_first = 0, expected_count = 0;
+                    unsigned first, count;
+
+                    for (unsigned column = start; column < start + width;
+                         column++) {
+                        if (column >= left && column <= right &&
+                            row >= top && row <= bottom) {
+                            if (!expected_count) {
+                                expected_first = column;
+                            }
+                            expected_count++;
+                        }
+                    }
+                    bool emitted = sgx_pbe_clip_row(minimum, maximum, start,
+                                                    row, width, &first, &count);
+
+                    g_assert_cmpint(emitted, ==, expected_count != 0);
+                    g_assert_cmpuint(first, ==, expected_first);
+                    g_assert_cmpuint(count, ==, expected_count);
+                }
+            }
+        }
+    }
+}
+
+static void test_pbe_readback(void)
+{
+    uint8_t expected[64 * 8], actual[64 * 8];
+    const unsigned rows[] = { 0, 7, 8, 15, 23, 24 };
+
+    memset(expected, 0x5a, sizeof(expected));
+    for (unsigned bpp = 1; bpp <= 8; bpp *= 2) {
+        for (unsigned row_index = 0; row_index < ARRAY_SIZE(rows);
+             row_index++) {
+            unsigned row = rows[row_index];
+
+            for (unsigned start = 0; start <= 32; start += 8) {
+                for (unsigned width = 0; width <= 32; width += 8) {
+                    for (unsigned byte = 0; byte < 64 * bpp; byte++) {
+                        unsigned column = byte / bpp;
+                        bool written = row >= 8 && row <= 23 &&
+                                       column >= 16 && column <= 47 &&
+                                       column >= start &&
+                                       column < start + width;
+
+                        memcpy(actual, expected, sizeof(actual));
+                        actual[byte] ^= 0xff;
+                        g_assert_cmpint(sgx_pbe_row_matches(expected, actual,
+                                         0x55008010, 0x0001702f, start, row,
+                                         width, bpp), ==, !written);
+                    }
+                }
+            }
+        }
+    }
+    g_assert_true(sgx_pbe_row_matches(expected, expected, 0, 0x0000003f,
+                                      0, 0, 64, 8));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1443,6 +1527,8 @@ int main(int argc, char **argv)
     g_test_add_func("/psp2-sgx-isp/stencil", test_stencil);
     g_test_add_func("/psp2-sgx-isp/pbe/pack", test_pbe_pack);
     g_test_add_func("/psp2-sgx-isp/pbe/partitions", test_partitions);
+    g_test_add_func("/psp2-sgx-isp/pbe/clip-row", test_pbe_clip_row);
+    g_test_add_func("/psp2-sgx-isp/pbe/readback", test_pbe_readback);
     g_test_add_func("/psp2-sgx-isp/texture/addressing", test_texture_addressing);
     g_test_add_func("/psp2-sgx-isp/texture/filtering", test_texture_filtering);
     g_test_add_func("/psp2-sgx-isp/texture/devkit-samples", test_texture_devkit_samples);

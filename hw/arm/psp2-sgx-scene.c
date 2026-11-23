@@ -923,81 +923,6 @@ static bool sgx_usse_vertices(Psp2Sgx *s, uint32_t task, SgxVertexOutput *out, E
     return true;
 }
 
-/*
- * Debugging only, with PSP2_SGX_VERTEX_CHECK=DIR under the software ISP: each draw's
- * outputs from the USSE interpreter against the vertex decoder's (sgx_vertex_run, the
- * host renderer's stage), the first difference of each program on stderr and its code
- * window in DIR/vertex-ENTRY.bin for tools/ussedis.py. Programs that sample a texture
- * are left out.
- */
-static void sgx_vertex_check(Psp2Sgx *s, uint32_t task, uint32_t entry,
-                             const SgxVertexOutput *usse)
-{
-    static const char *dir;
-    static GHashTable *reported;
-    const SgxVertexMemory memory = { .read = sgx_host_vertex_load, .opaque = s };
-    const unsigned count = s->ta_vertex_count;
-    uint64_t code[SGX_USSE_WINDOW];
-    g_autofree SgxVertexOutput *decoder = NULL;
-    SgxCachedVertex *cached;
-    Error *err = NULL;
-
-    if (!reported) {
-        dir = g_getenv("PSP2_SGX_VERTEX_CHECK");
-        reported = g_hash_table_new(NULL, NULL);
-    }
-    if (!dir || g_hash_table_contains(reported, GUINT_TO_POINTER(entry))) {
-        return;
-    }
-    cached = sgx_vertex_cached(s, entry, (task >> 4) & 0xfffff, code, &err);
-    if (!cached || cached->program.texture_state[0] >= 0) {
-        error_free(err);
-        return;
-    }
-    decoder = g_new0(SgxVertexOutput, count);
-    if (!sgx_vertex_run(&cached->program, s->ta_sa, s->ta_vertex_pa, NULL, &memory, count,
-                        decoder, &err)) {
-        fprintf(stderr, "psp2.sgx: vertex check %08x: the decoder refused it: %s\n", entry,
-                error_get_pretty(err));
-        error_free(err);
-        g_hash_table_add(reported, GUINT_TO_POINTER(entry));
-        return;
-    }
-    for (unsigned n = 0; n < count; n++) {
-        for (unsigned k = 0; k < SGX_VERTEX_VARYINGS; k++) {
-            const float a = usse[n].varying[k], b = decoder[n].varying[k];
-            g_autofree char *path = NULL;
-
-            if (a == b || (isnan(a) && isnan(b))) {
-                continue;
-            }
-            fprintf(stderr, "psp2.sgx: vertex check %08x task %08x: vertex %u of %u, o%u "
-                    "usse %.9g decoder %.9g\n", entry, task, n, count, k + 4, a, b);
-            for (unsigned m = 0; m < MIN(count, 3u); m++) {
-                fprintf(stderr, "psp2.sgx: vertex check %08x vertex %u usse", entry, m);
-                for (unsigned w = 0; w < 12; w++) {
-                    fprintf(stderr, " %g", usse[m].varying[w]);
-                }
-                fprintf(stderr, " decoder");
-                for (unsigned w = 0; w < 12; w++) {
-                    fprintf(stderr, " %g", decoder[m].varying[w]);
-                }
-                fprintf(stderr, " pa");
-                for (unsigned w = 0; w < 8; w++) {
-                    fprintf(stderr, " %08x", s->ta_vertex_pa[m * SGX_NREG + w]);
-                }
-                fputc('\n', stderr);
-            }
-            path = g_strdup_printf("%s/vertex-%08x.bin", dir, entry);
-            if (!g_file_set_contents(path, (const char *)code, sizeof(code), NULL)) {
-                fprintf(stderr, "psp2.sgx: vertex check: cannot write %s\n", path);
-            }
-            g_hash_table_add(reported, GUINT_TO_POINTER(entry));
-            return;
-        }
-    }
-}
-
 /* Host vertex execution is synchronous: host load delays execution, not guest
  * GPU time. It never writes guest memory or events.
  */
@@ -1852,11 +1777,32 @@ typedef struct SgxTilePass {
     SgxScene *retained;
     uint32_t packet[6];
     unsigned sideband;
+    const SgxRegionMask *mask;
+    unsigned first_tile;
+    unsigned reserve_start;
     unsigned tx, ty;            /* the next tile whose tasks have to run */
     bool done;
     gint64 released_us;         /* when the last held-back tile was let go */
     const char *failure;
 } SgxTilePass;
+
+static bool sgx_tile_stream(Psp2Sgx *s, const SgxRegionLayout *layout,
+                            const uint32_t regions[SGX_NCORES], unsigned tx, unsigned ty,
+                            unsigned *core, uint32_t *header)
+{
+    uint32_t headers[SGX_REGION_CORES];
+    unsigned index = sgx_region_index(layout, tx, ty);
+    unsigned owner = (tx & 1) | ((ty & 1) << 1);
+
+    for (unsigned bank = 0; bank < SGX_REGION_CORES; bank++) {
+        if (!sgx_vread(s, regions[bank] + index * 12, 4, &headers[bank], "ISP region")) {
+            return false;
+        }
+    }
+    *core = sgx_region_stream_core(headers, owner);
+    *header = headers[*core < SGX_REGION_CORES ? *core : owner];
+    return true;
+}
 
 static bool sgx_tile_pass_tile(SgxTilePass *p)
 {
@@ -1864,12 +1810,19 @@ static bool sgx_tile_pass_tile(SgxTilePass *p)
     const unsigned tx = p->tx, ty = p->ty;
     unsigned core = (tx & 1) | ((ty & 1) << 1);
     unsigned index = sgx_region_index(p->l, tx, ty);
-    uint32_t region = p->regions[core] + index * 12;
+    unsigned tile_index = ty * p->mask->width + tx;
+    uint32_t region;
     uint32_t header = 0, pointer = 0;
     const uint32_t expected = p->retained->pages[0] * 4096 +
                               sgx_scene_control(p->retained);
-    bool header_read = sgx_vread(s, region, 4, &header, "ISP region");
-    bool pointer_read = header_read &&
+    bool header_read, pointer_read;
+
+    if (!p->mask->active[tile_index]) {
+        goto next_tile;
+    }
+    header_read = sgx_tile_stream(s, p->l, p->regions, tx, ty, &core, &header);
+    region = p->regions[core < SGX_NCORES ? core : 0] + index * 12;
+    pointer_read = header_read && core < SGX_NCORES &&
                         sgx_vread(s, region + 4, 4, &pointer, "ISP control");
 
     if (!header_read || !pointer_read || (header & 0x600) || pointer != expected) {
@@ -1877,7 +1830,8 @@ static bool sgx_tile_pass_tile(SgxTilePass *p)
         return false;
     }
     for (unsigned partition = 0; partition < 4; partition++) {
-        if ((tx || ty || partition) && !sgx_pixel_event(s, tx, ty, false)) {
+        if ((tile_index != p->first_tile || partition) &&
+            !sgx_pixel_event(s, tx, ty, false)) {
             p->failure = "tile pixel event";
             return false;
         }
@@ -1888,6 +1842,7 @@ static bool sgx_tile_pass_tile(SgxTilePass *p)
         }
         s->exec.pbe_pending = 0;
     }
+next_tile:
     if (++p->tx > p->l->xmax) {
         p->tx = 0;
         if (++p->ty > p->l->ymax) {
@@ -1902,10 +1857,11 @@ static bool sgx_tile_pass_tile(SgxTilePass *p)
  *
  * The hardware finishes tiles across the whole render, so the microkernel's 3D progress
  * signature moves until the render ends. How far the host raster has got is not visible, so
- * the last SGX_TILE_RESERVE tiles are held back and let go one every SGX_TILE_RESERVE_US
- * while it is still in flight; sgx_isp_tick runs what is left when it returns. Running every
- * tile at once left the signature still for the rest of a long render - a cold pipeline
- * compile takes 300 ms - and gpu_es4's SGXCheckLockup dumped the GPU before it ended.
+ * the last SGX_TILE_RESERVE active tiles are held back and let go one every
+ * SGX_TILE_RESERVE_US while it is still in flight; sgx_isp_tick runs the rest
+ * when it returns. Running every tile at once left the signature still for the
+ * rest of a long render - a cold pipeline compile takes 300 ms - and gpu_es4's
+ * SGXCheckLockup dumped the GPU before it ended.
  */
 #define SGX_TILE_RESERVE        256
 #define SGX_TILE_RESERVE_US     10000
@@ -1914,12 +1870,19 @@ static SgxRenderProgressResult sgx_tile_pass_progress(void *opaque)
 {
     SgxTilePass *p = opaque;
     const unsigned total = (p->l->xmax + 1) * (p->l->ymax + 1);
-    const unsigned left = total - (p->ty * (p->l->xmax + 1) + p->tx);
+    unsigned index;
 
     if (p->done || p->failure) {
         return SGX_PROGRESS_IDLE;
     }
-    if (left <= SGX_TILE_RESERVE) {
+    index = sgx_region_next_active(p->mask, p->ty * p->mask->width + p->tx);
+    if (index == total) {
+        p->done = true;
+        return SGX_PROGRESS_IDLE;
+    }
+    p->tx = index % p->mask->width;
+    p->ty = index / p->mask->width;
+    if (index >= p->reserve_start) {
         const gint64 now = g_get_monotonic_time();
 
         if (now - p->released_us < SGX_TILE_RESERVE_US) {
@@ -2205,12 +2168,30 @@ static void sgx_frame_swizzle(uint8_t *data, unsigned pixels, uint32_t format)
 
 /* Physical I/O on a framebuffer that may start mid-page: pages[] maps each page
  * from the one holding the first pixel, which lies origin bytes into it. */
-static bool sgx_frame_io(const hwaddr *pages, unsigned origin, unsigned offset,
+typedef struct SgxFrameBuffer {
+    Psp2Sgx *s;
+    uint32_t base;
+    unsigned origin;
+    hwaddr *pages;
+    bool *mapped;
+} SgxFrameBuffer;
+
+static bool sgx_frame_io(SgxFrameBuffer *frame, unsigned offset,
                          uint8_t *data, unsigned length, bool write)
 {
     while (length) {
-        unsigned pos = origin + offset, count = MIN(length, 4096 - (pos & 4095));
-        hwaddr pa = pages[pos / 4096] + (pos & 4095);
+        unsigned pos = frame->origin + offset, count = MIN(length, 4096 - (pos & 4095));
+        unsigned page = pos / 4096;
+        hwaddr pa;
+
+        if (!frame->mapped[page]) {
+            if (!sgx_xlate(frame->s, frame->base + page * 4096, &frame->pages[page],
+                           "ISP framebuffer")) {
+                return false;
+            }
+            frame->mapped[page] = true;
+        }
+        pa = frame->pages[page] + (pos & 4095);
         if (!(write ? sgx_phys_write(pa, data, count, SGX_SLC_PIXEL) :
               sgx_phys_read(pa, data, count))) {
             return false;
@@ -2230,7 +2211,7 @@ static bool sgx_frame_io(const hwaddr *pages, unsigned origin, unsigned offset,
  * tiled_texture_to_linear_texture reads back), so a span is contiguous only
  * within one tile.
  */
-static bool sgx_frame_span(const hwaddr *pages, unsigned origin, uint8_t *data,
+static bool sgx_frame_span(SgxFrameBuffer *frame, uint8_t *data,
                            unsigned width, unsigned bpp, bool tiled, unsigned y0,
                            unsigned y1, unsigned x0, unsigned x1, bool write)
 {
@@ -2240,7 +2221,7 @@ static bool sgx_frame_span(const hwaddr *pages, unsigned origin, uint8_t *data,
             const unsigned at = tiled ? ((y / 32) * (width / 32) + x / 32) * 1024 +
                                         (y % 32) * 32 + x % 32 : y * width + x;
 
-            if (!sgx_frame_io(pages, origin, at * bpp, data + (y * width + x) * bpp,
+            if (!sgx_frame_io(frame, at * bpp, data + (y * width + x) * bpp,
                               (end - x) * bpp, write)) {
                 return false;
             }
@@ -2261,7 +2242,8 @@ static uint32_t sgx_zls_address(Psp2Sgx *s, unsigned reg)
  * row is ZLSEXTENT tiles of I24ZI8S words, of which the frame's width are used.
  */
 static bool sgx_zls_rows(Psp2Sgx *s, uint32_t zls, uint32_t base, uint32_t *zs,
-                         unsigned width, unsigned height, bool write)
+                         unsigned width, unsigned height, bool write,
+                         const SgxRegionMask *mask)
 {
     const uint32_t stride = (((zls >> 3) & 0xff) + 1) * 32 * 4;
 
@@ -2269,10 +2251,17 @@ static bool sgx_zls_rows(Psp2Sgx *s, uint32_t zls, uint32_t base, uint32_t *zs,
         uint8_t *row = (uint8_t *)(zs + (size_t)y * width);
 
         for (unsigned done = 0; done < width * 4;) {
+            unsigned column = done / 4 / mask->tile;
+            unsigned end = MIN(width * 4, (column + 1) * mask->tile * 4);
             const uint32_t va = base + y * stride + done;
-            const unsigned count = MIN(width * 4 - done, 4096 - (va & 4095));
+            const unsigned count = MIN(end - done, 4096 - (va & 4095));
             hwaddr pa;
 
+            if (column >= mask->width || y / mask->tile >= mask->height ||
+                !mask->active[y / mask->tile * mask->width + column]) {
+                done = end;
+                continue;
+            }
             if (!sgx_xlate(s, va, &pa, write ? "ISP depth store" : "ISP depth load")) {
                 return false;
             }
@@ -2355,6 +2344,13 @@ void sgx_isp_tick(Psp2Sgx *s)
     g_autofree uint8_t *converted = NULL;  /* the renderer's pixels, when they differ */
     uint8_t *host;
     g_autofree hwaddr *frame_pages = NULL;
+    g_autofree bool *frame_mapped = NULL;
+    g_autofree uint8_t *active_tiles = NULL;
+    g_autofree uint32_t *tile_headers = NULL;
+    SgxRegionMask mask = { 0 };
+    SgxFrameBuffer frame = { .s = s };
+    unsigned active_count = 0, first_tile = 0;
+    bool full_readback = false;
     g_autofree uint32_t *zstore = NULL;
     g_autofree uint32_t *zload = NULL;
     Error *err = NULL;
@@ -2382,7 +2378,49 @@ void sgx_isp_tick(Psp2Sgx *s)
                               SGX_BIF_DIR_LIST_BASE0) / 4],
     };
     sgx_ta_context_swap(s, &ta);
-    if (!sgx_pixel_event(s, 0, 0, false)) {
+    if (!sgx_isp_regions(s, &l, regions, &first_macrotile, &macrotiles) ||
+        macrotiles != l.count * l.count) {
+        failure = "region layout";
+        goto done;
+    }
+    retained = sgx_scene_rendered(s, &l, regions, ta.directory);
+    if (!retained) {
+        failure = "retained scene";
+        goto done;
+    }
+    mask.width = l.xmax + 1;
+    mask.height = l.ymax + 1;
+    active_tiles = g_new0(uint8_t, mask.width * mask.height);
+    tile_headers = g_new0(uint32_t, mask.width * mask.height);
+    mask.active = active_tiles;
+    for (unsigned ty = 0; ty < mask.height; ty++) {
+        for (unsigned tx = 0; tx < mask.width; tx++) {
+            unsigned core, index = ty * mask.width + tx;
+            uint32_t control;
+
+            if (!sgx_tile_stream(s, &l, regions, tx, ty, &core, &tile_headers[index])) {
+                failure = "region mapping";
+                goto done;
+            }
+            if (core == SGX_NCORES) {
+                continue;
+            }
+            if (!sgx_vread(s, regions[core] + sgx_region_index(&l, tx, ty) * 12 + 4,
+                           4, &control, "ISP control") ||
+                control != retained->pages[0] * 4096 + sgx_scene_control(retained)) {
+                failure = "region/control record";
+                goto done;
+            }
+            if (!active_count++) {
+                first_tile = index;
+            }
+            active_tiles[index] = 1;
+        }
+    }
+    if (!active_count) {
+        goto end_render;
+    }
+    if (!sgx_pixel_event(s, first_tile % mask.width, first_tile / mask.width, false)) {
         failure = "first pixel event";
         goto done;
     }
@@ -2400,17 +2438,6 @@ void sgx_isp_tick(Psp2Sgx *s)
     width = ((packet[2] & 0x3fff) + 1) * 2;
     bpp = format == SGX_PBE_F16F16F16F16_RGBA || format == SGX_PBE_F16F16F16F16_ABGR ||
           format == SGX_PBE_F32F32_GR ? 8 : format == SGX_PBE_U8_R ? 1 : 4;
-    /* This renderer takes a whole array, so no MACROTILE_SYNC target. */
-    if (!sgx_isp_regions(s, &l, regions, &first_macrotile, &macrotiles) ||
-        macrotiles != l.count * l.count) {
-        failure = "region layout";
-        goto done;
-    }
-    failure = "retained scene";
-    retained = sgx_scene_rendered(s, &l, regions, ta.directory);
-    if (!retained) {
-        goto done;
-    }
     if (l.samples_x > 1 || l.samples_y > 1) {
         /*
          * A 4x MSAA tile is 16x16 pixels (libgxm-Overview, "Tile"). gpu_es4's
@@ -2434,6 +2461,7 @@ void sgx_isp_tick(Psp2Sgx *s)
         samples = 4;
         sideband = 5;       /* TILERELATIVE and SCALE_AA */
     }
+    mask.tile = tile;
     /* GAMMACORRECT on the one format that converts half floats to bytes. */
     if (format == SGX_PBE_U8U8U8U8_ABGR_F16 &&
         (s->exec.pbe_sideband & 0x3000) == SGX_PBESB_GAMMA) {
@@ -2452,27 +2480,31 @@ void sgx_isp_tick(Psp2Sgx *s)
         ((packet[0] >> 26) & 3) > 1 || (tiled && width % 32) ||
         ((packet[0] >> 8) & 0x1ff) != 32 * 32 / partitions || (packet[0] & 0xff) ||
         (packet[1] & 3) || (packet[2] & ~0x3fffu) || packet[3] ||
-        (packet[4] & 0xffffff) || (packet[5] & 0xff000000) || width > 2048 ||
+        (packet[5] & 0xff000000) || width > 2048 ||
         (uint64_t)framebuffer + extent > (1ULL << 32) ||
         s->exec.pbe_sideband != sideband || s->exec.pbe_flags != 1) {
         failure = "PBE surface packet";
         goto done;
     }
     page_count = (origin + extent + 4095) / 4096;
-    readback = g_malloc(bytes);
-    pixels = g_malloc(bytes);
-    frame_pages = g_new(hwaddr, page_count);
-    for (unsigned n = 0; n < page_count; n++) {
-        if (!sgx_xlate(s, (framebuffer & ~4095u) + n * 4096, &frame_pages[n],
-                       "ISP framebuffer")) {
+    readback = g_malloc0(bytes);
+    pixels = g_malloc0(bytes);
+    frame_pages = g_new0(hwaddr, page_count);
+    frame_mapped = g_new0(bool, page_count);
+    frame.base = framebuffer & ~4095u;
+    frame.origin = origin;
+    frame.pages = frame_pages;
+    frame.mapped = frame_mapped;
+    for (unsigned index = 0; index < mask.width * mask.height; index++) {
+        uint32_t clipped[4];
+        const uint32_t bounds[4] = { 0, 0, width, height };
+
+        if (sgx_region_clip(&mask, index, bounds, clipped) &&
+            !sgx_frame_span(&frame, pixels, width, bpp, tiled, clipped[1],
+                            clipped[1] + clipped[3], clipped[0], clipped[0] + clipped[2], false)) {
             failure = "framebuffer mapping";
             goto done;
         }
-    }
-    if (!sgx_frame_span(frame_pages, origin, pixels, width, bpp, tiled, 0, height, 0, width,
-                        false)) {
-        failure = "framebuffer mapping";
-        goto done;
     }
     sgx_frame_swizzle(pixels, width * height, format);
     /*
@@ -2488,15 +2520,11 @@ void sgx_isp_tick(Psp2Sgx *s)
     memcpy(&background, &s->regs[0x04b8 / 4], sizeof(background));
     for (unsigned ty = 0; ty <= l.ymax; ty++) {
         for (unsigned tx = 0; tx <= l.xmax; tx++) {
-            unsigned core = (tx & 1) | ((ty & 1) << 1);
-            uint32_t header;
+            unsigned index = ty * mask.width + tx;
+            uint32_t header = tile_headers[index];
 
-            if (!sgx_vread(s, regions[core] + sgx_region_index(&l, tx, ty) * 12, 4, &header,
-                           "ISP region")) {
-                failure = "region/control record";
-                failure_tx = tx;
-                failure_ty = ty;
-                goto done;
+            if (!active_tiles[index]) {
+                continue;
             }
             zloads += (zls & 0xe000) && ((zls & 2) || (header & 0x20000000));
         }
@@ -2509,8 +2537,9 @@ void sgx_isp_tick(Psp2Sgx *s)
      */
     if (zloads && (zls & 0x00e0d002) == 0x00204002 && samples == 1 &&
         (((zls >> 3) & 0xff) + 1) * 32 >= width) {
-        zload = g_new(uint32_t, (size_t)width * height);
-        if (!sgx_zls_rows(s, zls, sgx_zls_address(s, 0x0484), zload, width, height, false)) {
+        zload = g_new0(uint32_t, (size_t)width * height);
+        if (!sgx_zls_rows(s, zls, sgx_zls_address(s, 0x0484), zload, width, height, false,
+                          &mask)) {
             failure = "depth load mapping";
             goto done;
         }
@@ -2582,7 +2611,8 @@ void sgx_isp_tick(Psp2Sgx *s)
     /* No guest pixels are published unless every retained draw succeeds. */
     if (!psp2_sgx_vulkan_begin(s->renderer, host, width, height,
                                sgx_frame_target(format, bpp, converted),
-                               background, samples, &err)) {
+                               background, samples,
+                               active_count == mask.width * mask.height ? NULL : &mask, &err)) {
         failure = "host raster frame";
         goto done;
     }
@@ -2595,7 +2625,7 @@ void sgx_isp_tick(Psp2Sgx *s)
      */
     if ((zls & 0x07050004) == 0x01040004 && samples == 1 &&
         (((zls >> 3) & 0xff) + 1) * 32 >= width) {
-        zstore = g_new(uint32_t, (size_t)width * height);
+        zstore = g_new0(uint32_t, (size_t)width * height);
         psp2_sgx_vulkan_depth_readback(s->renderer, zstore);
     }
     if (zload) {
@@ -2614,6 +2644,8 @@ void sgx_isp_tick(Psp2Sgx *s)
     }
     SgxTilePass pass = {
         .s = s, .l = &l, .regions = regions, .retained = retained, .sideband = sideband,
+        .mask = &mask, .first_tile = first_tile,
+        .reserve_start = sgx_region_reserve_start(&mask, SGX_TILE_RESERVE),
     };
 
     memcpy(pass.packet, packet, sizeof(pass.packet));
@@ -2641,7 +2673,7 @@ void sgx_isp_tick(Psp2Sgx *s)
     }
     /* ZSTORE_BASE is a GPU virtual address. */
     if (zstore && !sgx_zls_rows(s, zls, sgx_zls_address(s, 0x0488), zstore, width, height,
-                                true)) {
+                                true, &mask)) {
         failure = "depth store mapping";
         goto done;
     }
@@ -2649,14 +2681,20 @@ void sgx_isp_tick(Psp2Sgx *s)
     /* The tasks above validated each tile; committing its rows is all that needs pixels. */
     for (unsigned ty = 0; ty <= l.ymax; ty++) {
         for (unsigned tx = 0; tx <= l.xmax; tx++) {
+            if (!active_tiles[ty * mask.width + tx]) {
+                continue;
+            }
             for (unsigned partition = 0; partition < 4; partition++) {
                 for (unsigned y = ty * tile + partition * (tile / partitions);
                      y < MIN(height, ty * tile + (partition + 1) * (tile / partitions)); y++) {
-                    unsigned left = tx * tile, end = MIN(right, left + tile);
+                    unsigned start = tx * tile, end = MIN(right, start + tile);
+                    unsigned left, count;
 
-                    if (left < end &&
-                        !sgx_frame_span(frame_pages, origin, pixels, width, bpp, tiled,
-                                        y, y + 1, left, end, true)) {
+                    if (start < end &&
+                        sgx_pbe_clip_row(packet[4], packet[5], start, y,
+                                         end - start, &left, &count) &&
+                        !sgx_frame_span(&frame, pixels, width, bpp, tiled,
+                                        y, y + 1, left, left + count, true)) {
                         failure = "framebuffer write";
                         goto done;
                     }
@@ -2664,85 +2702,44 @@ void sgx_isp_tick(Psp2Sgx *s)
             }
         }
     }
+end_render:
     if (!sgx_pixel_event(s, l.xmax, l.ymax, true) || s->exec.pbe_words[0] ||
         s->exec.pbe_flags != 1) {
         failure = "end-of-render event";
         goto done;
     }
     s->exec.pbe_pending = 0;
-    if (!sgx_frame_span(frame_pages, origin, readback, width, bpp, tiled, 0, height, 0, width,
-                        false) ||
-        memcmp(readback, pixels, bytes)) {
-        failure = "framebuffer readback";
-        goto done;
+    if (!active_count) {
+        s->isp_status = 3;
+        goto complete;
+    }
+    for (unsigned index = 0; index < mask.width * mask.height; index++) {
+        uint32_t clipped[4];
+        const uint32_t bounds[4] = { 0, 0, width, height };
+
+        if (!sgx_region_clip(&mask, index, bounds, clipped)) {
+            continue;
+        }
+        if (!sgx_frame_span(&frame, readback, width, bpp, tiled, clipped[1],
+                            clipped[1] + clipped[3], clipped[0],
+                            clipped[0] + clipped[2], false)) {
+            failure = "framebuffer readback mapping";
+            goto done;
+        }
+        for (unsigned row = clipped[1]; row < clipped[1] + clipped[3]; row++) {
+            unsigned offset = row * width * bpp;
+
+            if (!sgx_pbe_row_matches(pixels + offset, readback + offset,
+                                     packet[4], packet[5], clipped[0], row,
+                                     clipped[2], bpp)) {
+                failure = "framebuffer readback mismatch";
+                goto done;
+            }
+        }
     }
     s->isp_status = 3;
-    /*
-     * Debugging only, with PSP2_SGX_TARGETDUMP set to a directory: each render target's
-     * pixels as a PPM beside its alpha as a PGM, named by the target's address. Every
-     * render overwrites its target's files periodically, so what is left behind is a late
-     * frame rather than the first, empty one.
-     */
-    if (PSP2_ENV_SET("PSP2_SGX_TARGETDUMP")) {
-        static struct { uint32_t address; unsigned renders; } targets[32];
-        static unsigned used;
-        unsigned t = 0;
-        g_autofree char *stem = sgx_target_dump_stem(framebuffer, width, height);
-
-        while (t < used && targets[t].address != framebuffer) {
-            t++;
-        }
-        if (t == used && used < ARRAY_SIZE(targets)) {
-            targets[used++].address = framebuffer;
-        }
-        if (t < ARRAY_SIZE(targets) && stem &&
-            (!(targets[t].renders++ % 64) || PSP2_ENV_SET("PSP2_SGX_TARGETDUMP_FIRST"))) {
-            g_autofree char *name = g_strdup_printf("%s.ppm", stem);
-            g_autofree char *alpha_name = g_strdup_printf("%s-a.pgm", stem);
-            g_autofree uint8_t *rgba = NULL;
-            const uint8_t *src = pixels;
-            GString *ppm = g_string_new(NULL);
-            GString *pgm = g_string_new(NULL);
-            unsigned amin = 255, amax = 0;
-            /* Colour under a dead alpha and a target nothing drew into look alike. */
-            unsigned cmin = 255, cmax = 0, covered = 0;
-
-            /* A float target is clamped to RGBA8 the way the frame recording does it. */
-            if (bpp != 4 || format == SGX_PBE_F32_R) {
-                rgba = g_malloc((size_t)width * height * 4);
-                sgx_frame_preview(pixels, rgba, width * height, format);
-                src = rgba;
-            }
-            g_string_append_printf(ppm, "P6\n%u %u\n255\n", width, height);
-            g_string_append_printf(pgm, "P5\n%u %u\n255\n", width, height);
-            for (unsigned p = 0; p < width * height; p++) {
-                const uint8_t a = src[p * 4 + 3];
-
-                g_string_append_len(ppm, (const char *)src + p * 4, 3);
-                g_string_append_len(pgm, (const char *)&a, 1);
-                amin = MIN(amin, a);
-                amax = MAX(amax, a);
-                for (unsigned c = 0; c < 3; c++) {
-                    cmin = MIN(cmin, src[p * 4 + c]);
-                    cmax = MAX(cmax, src[p * 4 + c]);
-                }
-                covered += src[p * 4] || src[p * 4 + 1] || src[p * 4 + 2];
-            }
-            g_file_set_contents(name, ppm->str, ppm->len, NULL);
-            g_file_set_contents(alpha_name, pgm->str, pgm->len, NULL);
-            fprintf(stderr, "psp2.sgx targetdump: %08x %ux%u format=%08x bpp=%u alpha %u..%u "
-                    "rgb %u..%u coloured=%u/%u draws=%u render=%u\n", framebuffer, width, height,
-                    format, bpp, amin, amax, cmin, cmax, covered, width * height,
-                    retained ? retained->draw_count : 0, targets[t].renders);
-            fflush(stderr);
-            g_string_free(ppm, TRUE);
-            g_string_free(pgm, TRUE);
-        }
-    }
-    TRACE(s, "SGX experimental ISP wrote framebuffer=%08x format=%08x %ux%u tiles=%u; "
-          "reclamation pending\n", framebuffer, format, width, height,
-          (l.xmax + 1) * (l.ymax + 1));
-    if (psp2_frame_stream_enabled()) {
+    full_readback = active_count == mask.width * mask.height && right == width;
+    if (full_readback && psp2_frame_stream_enabled()) {
         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         uint64_t physical = frame_pages[0] + origin;
         g_autofree char *meta = g_strdup_printf("{\"gpu_address\":%u,\"physical\":%" PRIu64
@@ -2755,13 +2752,8 @@ void sgx_isp_tick(Psp2Sgx *s)
         }
         psp2_frame_stream_write(PSP2_FRAME_SGX, now, preview ? preview : readback, width, height,
                                 framebuffer, true, meta);
-        fprintf(stderr, "SGX FRAME guest_ns=%" PRId64 " gpu=%08x physical=%08" PRIx64 "\n",
-                now, framebuffer, physical);
     }
-    const char *dump = getenv("PSP2_SGX_FRAME_DUMP");
-    if (dump && !g_file_set_contents(dump, (const char *)readback, bytes, NULL)) {
-        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: could not write diagnostic frame dump\n");
-    }
+complete:
     failure = s->pds_count == SGX_MAX_PDS ? "PDS queue full" :
               (s->regs[0x4a58 / 4] & 0x40001) != 0x40001 ? "event enable" : NULL;
     if (!failure && sgx_scene_reclaim(s, retained, &failure)) {

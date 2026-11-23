@@ -96,3 +96,12 @@ z2_aer915_event(int8_t event, int8_t len) "i2c event =0x%x len=%d bytes"
 
 # bcm2838.c
 bcm2838_gic_set_irq(int irq, int level) "gic irq:%d lvl:%d"
+
+# psp2-*.c
+psp2_srcmix_command(unsigned unit, uint32_t command, uint64_t bytes, uint64_t commit, bool valid, const char *sha256, int64_t ns) "unit=%u command=0x%06x bytes=%" PRIu64 " commit=0x%" PRIx64 " valid=%u sha256=%s ns=%" PRId64
+psp2_dmac_audio_transfer(const char *controller, unsigned channel, const char *event, uint32_t source, uint32_t destination, uint32_t length, uint32_t moved, uint32_t rate, int64_t ns) "controller=%s channel=%u event=%s src=0x%08x dst=0x%08x length=%u moved=%u rate=%u ns=%" PRId64
+psp2_srcmix_domain(unsigned unit, bool clock, bool reset, int64_t ns) "unit=%u clock=%d reset=%d ns=%" PRId64
+psp2_srcmix_volume(unsigned unit, uint32_t left, uint32_t right) "unit=%u left=0x%x right=0x%x"
+psp2_oled_power(unsigned command, bool sleep, bool on, int64_t ready_ns, int64_t ns) "command=0x%02x sleep=%u on=%u ready_ns=%" PRId64 " ns=%" PRId64
+psp2_syscon_power_request(unsigned mode, unsigned wake_mask, int64_t ns) "mode=0x%02x wake_mask=0x%06x ns=%" PRId64
+psp2_dsi_control(unsigned unit, uint32_t value, bool streaming, int64_t ns) "unit=%u value=0x%08x streaming=%u ns=%" PRId64

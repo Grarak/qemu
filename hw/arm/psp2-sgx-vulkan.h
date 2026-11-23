@@ -13,6 +13,7 @@
 #define PSP2_SGX_VULKAN_H
 
 #include "psp2-sgx-shader.h"
+#include "psp2-sgx-region.h"
 
 typedef struct Psp2SgxVulkan Psp2SgxVulkan;
 
@@ -128,7 +129,7 @@ bool psp2_sgx_vulkan_vertex_ready(Psp2SgxVulkan *vk);
 
 bool psp2_sgx_vulkan_begin(Psp2SgxVulkan *vk, const uint8_t *pixels, unsigned width,
                            unsigned height, Psp2SgxTargetFormat format, float depth,
-                           unsigned samples, Error **errp);
+                           unsigned samples, const SgxRegionMask *mask, Error **errp);
 bool psp2_sgx_vulkan_draw(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **errp);
 /*
  * Whether an image of the texture's hash and shape is resident, so a draw of the

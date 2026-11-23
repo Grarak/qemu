@@ -343,7 +343,7 @@ static void isp_add_prim(Isp *isp, uint32_t draw, const uint32_t v[3], bool rect
      * positive area is clockwise: MTECTRL CULLMODE 1 (gxm's SCE_GXM_CULL_CW) culls it, 2 a
      * counterclockwise one. The shell's 64x64 composites submit a strip whose first
      * triangle is (0,0) (0,64) (64,0), area -4096, under CULLMODE 1, and must be drawn.
-     * (which gives the positions with Y negated). The back
+     * The back
      * words are taken for the culled sense of CULL_CW, clockwise.
      * Open: which winding selects the ISP's back-face words.
      */
@@ -2220,7 +2220,6 @@ static bool isp_pbe(Isp *isp, unsigned partition)
     const unsigned layout = (w[0] >> 26) & 3;
     const uint32_t address = w[1] & ~3u;
     const unsigned stride = ((w[2] & 0x3fff) + 1) * 2;
-    const unsigned clip_x = w[5] & 0xfff, clip_y = (w[5] >> 12) & 0xfff;
     const bool scale = e->pbe_sideband & PBESB_SCALE_AA;
     const bool single = isp->sx == 1 && isp->sy == 1;
     const unsigned bx = scale ? (single ? 2 : isp->sx) : 1;
@@ -2247,19 +2246,20 @@ static bool isp_pbe(Isp *isp, unsigned partition)
     }
     for (unsigned row = row0; row < row0 + 8 / by; row++) {
         const unsigned y = isp->ty * (ISP_TILE / by) + row;
-        const unsigned x0 = isp->tx * out_w + col0;
-        unsigned bytes = 0, bpp = 0, count;
+        const unsigned partition_x = isp->tx * out_w + col0;
+        unsigned bytes = 0, bpp = 0, count, x0;
 
-        if (y > clip_y || x0 > clip_x) {
+        if (!sgx_pbe_clip_row(w[4], w[5], partition_x, y, 16 / bx,
+                              &x0, &count)) {
             continue;
         }
-        count = MIN(16 / bx, clip_x + 1 - x0);
         for (unsigned c = 0; c < count; c++) {
             unsigned samples[4], n = 0;
 
             for (unsigned sy = 0; sy < by; sy++) {
                 for (unsigned sx = 0; sx < bx; sx++) {
-                    samples[n++] = (row * by + sy) * ISP_TILE + (col0 + c) * bx + sx;
+                    samples[n++] = (row * by + sy) * ISP_TILE +
+                                   (col0 + x0 - partition_x + c) * bx + sx;
                 }
             }
             bpp = sgx_pbe_pack(format, e->pbe_sideband, x0 + c, y, isp->o, samples, n,

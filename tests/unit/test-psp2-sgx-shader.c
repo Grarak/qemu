@@ -199,7 +199,7 @@ static void test_vertex_position_texcoord(void)
                                      &error_abort));
     /* o = x * sa0..3 + y * sa4..7 + sa12..15, with y negated for the host. */
     g_assert_cmpfloat(out.position[0], ==, 153.0f);
-    g_assert_cmpfloat(out.position[1], ==, -306.0f);
+    g_assert_cmpfloat(out.position[1], ==, 306.0f);
     g_assert_cmpfloat(out.position[2], ==, 459.0f);
     g_assert_cmpfloat(out.position[3], ==, 612.0f);
     g_assert_cmpfloat(out.varying[0], ==, 0.25f);
@@ -246,7 +246,7 @@ static void test_vertex_paf_uv_transform(void)
     g_assert_true(sgx_vertex_execute(code, 0, secondary, primary, 1, &out,
                                      &error_abort));
     g_assert_cmpfloat(out.position[0], ==, 153.0f);
-    g_assert_cmpfloat(out.position[1], ==, -306.0f);
+    g_assert_cmpfloat(out.position[1], ==, 306.0f);
     g_assert_cmpfloat(out.position[2], ==, 459.0f);
     g_assert_cmpfloat(out.position[3], ==, 612.0f);
     /* uv = zw * sa18..19 + sa16..17 */
@@ -364,7 +364,7 @@ static void test_vertex_paf_wave(void)
         g_assert_true(sgx_vertex_run(&program, secondary, primary, &texture, NULL, 1, &out,
                                      &error_abort));
         g_assert_cmpfloat(out.position[0], ==, cases[n].red);
-        g_assert_cmpfloat(out.position[1], ==, -cases[n].green);
+        g_assert_cmpfloat(out.position[1], ==, cases[n].green);
         g_assert_cmpfloat(out.position[2], ==, 0.5f);
         g_assert_cmpfloat(out.position[3], ==, 1.0f);
         g_assert_cmpfloat(out.varying[0], ==, cases[n].pa[0]);
@@ -724,7 +724,7 @@ static void test_vertex_word_copy(void)
     g_assert_true(sgx_vertex_run(&program, secondary, primary, NULL, NULL, 1, &out,
                                  &error_abort));
     g_assert_cmpfloat(out.position[0], ==, -2.5f);
-    g_assert_cmpfloat(out.position[1], ==, -0.75f);
+    g_assert_cmpfloat(out.position[1], ==, 0.75f);
     g_assert_cmpfloat(out.position[2], ==, 0.0f);
     g_assert_cmpfloat(out.position[3], ==, 1.0f);
     sgx_vertex_free(&program);
@@ -745,7 +745,7 @@ static void test_vertex_word_copy(void)
     g_assert_true(sgx_vertex_run(&program, secondary, primary, NULL, NULL, 1, &out,
                                  &error_abort));
     g_assert_cmpfloat(out.position[0], ==, 1.5f);
-    g_assert_cmpfloat(out.position[1], ==, -0.75f);
+    g_assert_cmpfloat(out.position[1], ==, 0.75f);
     sgx_vertex_free(&program);
 
     code[0] = 0x50c1000920003f00;       /* or.u32 o0.x, i2.x, 0x0 */
@@ -983,10 +983,10 @@ static void test_vertex_branches(void)
     sgx_vertex_free(&program);
     /* Each vertex branches on its own p0; the zero test passes -0. */
     g_assert_cmpfloat(out[0].position[0], ==, 1.0f);
-    g_assert_cmpfloat(out[0].position[1], ==, -1.0f);
+    g_assert_cmpfloat(out[0].position[1], ==, 1.0f);
     for (size_t n = 1; n < ARRAY_SIZE(y); n++) {
         g_assert_cmpfloat(out[n].position[0], ==, 2.0f);
-        g_assert_cmpfloat(out[n].position[1], ==, -4.0f);
+        g_assert_cmpfloat(out[n].position[1], ==, 4.0f);
     }
 
     window(code, vertex_prefix, ARRAY_SIZE(vertex_prefix), body, ARRAY_SIZE(body), NULL, 0);
@@ -1187,7 +1187,7 @@ static void test_vertex_instanced_f16(void)
     g_assert_true(sgx_vertex_run(&program, secondary, primary, NULL, NULL, 1, &out,
                                  &error_abort));
     g_assert_cmpfloat(out.position[0], ==, 0.5f);
-    g_assert_cmpfloat(out.position[1], ==, 0.25f);
+    g_assert_cmpfloat(out.position[1], ==, -0.25f);
     /* r0.xyzw * rsq(4): F16 0.5 in each lane of o6 and o7. */
     memcpy(&bits, &out.varying[2], sizeof(bits));
     g_assert_cmphex(bits, ==, 0x38003800);
@@ -3157,6 +3157,31 @@ static void test_fragment_f32_copy_end(void)
     error_free(err);
 }
 
+static void test_fragment_f16_saturate(void)
+{
+    SgxFragmentInterface interface = f32_colour;
+    SgxFragmentProgram program;
+    uint32_t bool_type = 0;
+
+    interface.output_f16 = true;
+    FRAGMENT(&interface, &program, NULL, UINT64_C(0x40040d7da0198002));
+    g_assert_cmpuint(spirv_count(program.spirv, 20), ==, 1);
+    g_assert_cmpuint(spirv_count(program.spirv, 184), ==, 4);
+    for (guint index = 5; index < program.spirv->len;
+         index += g_array_index(program.spirv, uint32_t, index) >> 16) {
+        uint32_t opcode = g_array_index(program.spirv, uint32_t, index) & 0xffff;
+
+        if (opcode == 20) {
+            bool_type = g_array_index(program.spirv, uint32_t, index + 1);
+            g_assert_cmpuint(bool_type, >, 0);
+        } else if (opcode == 184) {
+            g_assert_cmpuint(g_array_index(program.spirv, uint32_t, index + 1), ==,
+                             bool_type);
+        }
+    }
+    g_array_unref(program.spirv);
+}
+
 static void test_fragment_reads_dest(void)
 {
     /*
@@ -3851,6 +3876,7 @@ int main(int argc, char **argv)
     g_test_add_func("/psp2-sgx/texture/f10", test_texture_f10);
     g_test_add_func("/psp2-sgx/fragment/cube", test_fragment_cube);
     g_test_add_func("/psp2-sgx/fragment/f32-copy-end", test_fragment_f32_copy_end);
+    g_test_add_func("/psp2-sgx/fragment/f16-saturate", test_fragment_f16_saturate);
     g_test_add_func("/psp2-sgx/texture/u8-1rrr", test_texture_u8_1rrr);
     g_test_add_func("/psp2-sgx/texture/u8-000r", test_texture_u8_000r);
     g_test_add_func("/psp2-sgx/vec/f16-mask", test_vec_f16_mask);

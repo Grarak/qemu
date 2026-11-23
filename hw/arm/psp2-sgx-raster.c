@@ -9,6 +9,7 @@
 #include "qemu/log.h"
 #include "qemu/lockable.h"
 #include "psp2-sgx-internal.h"
+#include "psp2-sgx-raster.h"
 #include "psp2-sgx-shader.h"
 
 #define RASTER_REJECT(s, draw, reason) do {                                 \
@@ -341,46 +342,6 @@ static bool raster_failed(unsigned draw, Error *err)
                   error_get_pretty(err));
     error_free(err);
     return false;
-}
-
-/*
- * MTECTRL CULLMODE (bits 1..0) drops clockwise (1) or counterclockwise
- * (2) triangles by their winding after the viewport transform. gxm's
- * SCE_GXM_CULL_CW culls "clockwise window coordinates". The hardware decides the
- * winding in a y-up frame and a driver compensates per surface, rather than the
- * rule itself changing.
- * The shoelace below is evaluated with x right and y down, the opposite sense, so a
- * triangle the hardware calls clockwise has a negative area here. The shell's 64x64
- * offscreen composites submit a 4-vertex strip covering the whole target, device
- * space (0,64) (0,0) (64,64) with area +4096, under CULLMODE CW, and need it drawn:
- * culling it left every bubble and wallpaper surface black, which is what the grey
- * home screen was. The precision the hardware decides the sign in is not known;
- * zero-area triangles are kept and cover no pixels.
- */
-static unsigned raster_cull(const float *positions, const float viewport[6], uint32_t *index,
-                            unsigned indices, unsigned mode)
-{
-    unsigned kept = 0;
-
-    for (unsigned t = 0; t < indices; t += 3) {
-        double x[3], y[3], area = 0;
-
-        for (unsigned k = 0; k < 3; k++) {
-            const float *p = positions + index[t + k] * 4;
-
-            x[k] = viewport[0] + viewport[1] * ((double)p[0] / p[3]);
-            y[k] = viewport[2] + viewport[3] * ((double)p[1] / p[3]);
-        }
-        for (unsigned k = 0; k < 3; k++) {
-            area += x[k] * y[(k + 1) % 3] - x[(k + 1) % 3] * y[k];
-        }
-        if ((mode == 1 && area < 0) || (mode == 2 && area > 0)) {
-            continue;
-        }
-        memmove(index + kept, index + t, 3 * sizeof(*index));
-        kept += 3;
-    }
-    return kept;
 }
 
 /*
@@ -798,11 +759,6 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
         }
         fragment[n] = (uint64_t)hi << 32 | lo;
     }
-    /*
-     * Offset and scale for x, y and z. The shell's y scale is negative (y up); Mesa's
-     * gallium driver renders to textures with a positive one (y down), which the host
-     * takes as a negative viewport height (Vulkan 1.1). A mirrored x is not supported.
-     */
     memcpy(viewport, state + 12, sizeof(viewport));
     if (!viewport[1] || !viewport[3] || !viewport[5]) {
         RASTER_REJECT(s, draw, "zero viewport scale");
@@ -925,7 +881,7 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
     }
     /* The positions' x, y and w are still the program's clip coordinates. */
     if (primitive != 1 && primitive != 2) {
-        indices = raster_cull(positions, viewport, index, indices, state[21] & 3);
+        indices = sgx_raster_cull(positions, viewport, index, indices, state[21] & 3);
     }
     if (!indices) {
         return true;
@@ -941,22 +897,9 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
      * scissor and interpolation is unchanged. Host y runs from y0 over a height with
      * the sign of the guest's y scale, as the guest viewport's own does.
      */
-    double host_x = (double)viewport[0] - viewport[1], host_width = (double)viewport[1] * 2;
-    double host_y = (double)viewport[2] - viewport[3], host_height = (double)viewport[3] * 2;
+    float host_viewport[4];
 
-        host_x = scissor[0];
-        host_width = scissor[2];
-        host_y = viewport[3] > 0 ? scissor[1] : (double)scissor[1] + scissor[3];
-        host_height = viewport[3] > 0 ? (double)scissor[3] : -(double)scissor[3];
-        for (unsigned n = 0; n < vertices; n++) {
-            float *p = positions + n * 4;
-            const double w = p[3];
-
-            p[0] = (2 * ((double)viewport[0] - host_x) / host_width - 1) * w +
-                   2 * (double)viewport[1] / host_width * p[0];
-            p[1] = (2 * ((double)viewport[2] - host_y) / host_height - 1) * w +
-                   2 * (double)viewport[3] / host_height * p[1];
-        }
+    sgx_raster_viewport(viewport, scissor, beyond, positions, vertices, host_viewport);
     if (!sgx_fragment_compile(fragment, (task[0] >> 4) & 0xfffff, &interface, &program, &err)) {
         /* A PHAS successor is an absolute instruction index, so say where this window starts. */
         qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: raster draw %u fragment task %08x base %u "
@@ -985,7 +928,8 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
         .stencil_ref = state[1] & 0xff,
         /* Evaluated in double precision and rounded to float once. */
         .viewport = {
-            host_x, host_y + host_height, host_width, -host_height, depth_min, depth_max,
+            host_viewport[0], host_viewport[1], host_viewport[2], host_viewport[3],
+            depth_min, depth_max,
         },
         .scissor = { scissor[0], scissor[1], scissor[2], scissor[3] },
         .vertices = vertices,
@@ -1077,6 +1021,39 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
             host.scissor[3] = rect[n][3] - rect[n][1];
             ok = psp2_sgx_vulkan_draw(s->renderer, &host, &err);
             if (!ok) {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "psp2.sgx: raster draw %u rejected host input: "
+                              "entry=%08x task=%08x outselects=%08x "
+                              "texsize=%08x texfloat=%08x used=%08x "
+                              "vertices=%u primitive=%u\n",
+                              draw, entry, task[0], state[19], state[22],
+                              state[23], used, vertices, primitive);
+                raster_log_interface(draw, &pixel);
+                for (unsigned set = 0; set < sets; set++) {
+                    if (used & (1u << set)) {
+                        qemu_log_mask(LOG_GUEST_ERROR,
+                                      "psp2.sgx: raster draw %u set %u "
+                                      "output=%d lanes=%u\n",
+                                      draw, set,
+                                      layout_word(&vertex_layout, set),
+                                      layout_lanes(&vertex_layout, set));
+                    }
+                }
+                for (unsigned word = 0; word < SGX_NREG; word += 8) {
+                    const uint32_t *sa = s->ta_sa + word;
+
+                    qemu_log_mask(LOG_GUEST_ERROR,
+                                  "psp2.sgx: draw %u sa%03u "
+                                  "%08x %08x %08x %08x "
+                                  "%08x %08x %08x %08x\n",
+                                  draw, word, sa[0], sa[1], sa[2], sa[3],
+                                  sa[4], sa[5], sa[6], sa[7]);
+                }
+                for (unsigned word = 0; word < program.instructions; word++) {
+                    qemu_log_mask(LOG_GUEST_ERROR,
+                                  "psp2.sgx: fragment +%03x %016" PRIx64 "\n",
+                                  word * 8, fragment[word]);
+                }
                 return raster_failed(draw, err);
             }
         }

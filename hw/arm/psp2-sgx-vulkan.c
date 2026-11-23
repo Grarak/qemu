@@ -63,6 +63,11 @@ typedef struct VulkanTexture {
 
 typedef struct VulkanDraw {
     VkPipeline pipeline;
+    GBytes *fragment;
+    SgxBlend blend;
+    unsigned depth_compare;
+    bool depth_write;
+    uint32_t stencil;
     bool reads_dest;                    /* binds the target as set 1 */
     unsigned sets;                      /* texture coordinate sets at binding 1 */
     unsigned textures;
@@ -177,6 +182,8 @@ struct Psp2SgxVulkan {
     Psp2SgxTargetFormat frame_format;
     float frame_depth;
     unsigned frame_samples;
+    SgxRegionMask mask;
+    GByteArray *active_tiles;
     uint32_t *depth_out;                /* this frame's I24ZI8S depth store, if any */
     const uint32_t *depth_in;           /* and the I24ZI8S depth it starts from */
     GByteArray *target, *geometry;
@@ -988,9 +995,11 @@ static bool vulkan_target(Psp2SgxVulkan *vk, uint32_t width, uint32_t height,
     return true;
 }
 
-static VkPipeline vulkan_pipeline(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **errp)
+static VkPipeline vulkan_pipeline(Psp2SgxVulkan *vk, const VulkanDraw *draw, Error **errp)
 {
-    const unsigned sets = draw->varyings ? draw->varying_sets : 0;
+    const unsigned sets = draw->sets;
+    size_t fragment_size;
+    const uint32_t *fragment = g_bytes_get_data(draw->fragment, &fragment_size);
     /* Positions at binding 0; each set's four lanes at binding 1, set n at location n + 1. */
     const VkVertexInputBindingDescription bindings[] = {
         { 0, 16, VK_VERTEX_INPUT_RATE_VERTEX }, { 1, 16 * sets, VK_VERTEX_INPUT_RATE_VERTEX },
@@ -1022,6 +1031,7 @@ static VkPipeline vulkan_pipeline(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Er
     VkPipelineRasterizationStateCreateInfo raster = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
         .polygonMode = VK_POLYGON_MODE_FILL,
+        .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
         .lineWidth = 1.0f,
     };
     VkPipelineMultisampleStateCreateInfo multisample = {
@@ -1098,7 +1108,7 @@ static VkPipeline vulkan_pipeline(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Er
         .renderPass = vk->frame_samples == 4 ? vk->multisample_pass[vk->frame_format] :
                                                vk->render_pass[vk->frame_format],
     };
-    size_t size = (draw->fragment_words + 3) * sizeof(uint32_t);
+    size_t size = fragment_size + 3 * sizeof(uint32_t);
     uint32_t *words = g_malloc(size);
     g_autoptr(GBytes) key = NULL;
     VulkanPipeline *entry;
@@ -1117,14 +1127,15 @@ static VkPipeline vulkan_pipeline(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Er
                draw->blend.alpha_op << 23;
     words[2] = ((draw->stencil >> 16) & 0xfff) | vk->frame_format << 12 |
                draw->textures << 20;
-    memcpy(words + 3, draw->fragment, draw->fragment_words * sizeof(uint32_t));
+    memcpy(words + 3, fragment, fragment_size);
     key = g_bytes_new_take(words, size);
     entry = g_hash_table_lookup(vk->pipelines, key);
     if (entry) {
         return entry->pipeline;
     }
     entry = g_new0(VulkanPipeline, 1);
-    if (!vulkan_module(vk, draw->fragment, draw->fragment_words, &entry->fragment, errp)) {
+    if (!vulkan_module(vk, fragment, fragment_size / sizeof(uint32_t),
+                       &entry->fragment, errp)) {
         g_free(entry);
         return VK_NULL_HANDLE;
     }
@@ -1140,6 +1151,13 @@ static VkPipeline vulkan_pipeline(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Er
     return entry->pipeline;
 }
 
+static void vulkan_draw_clear(gpointer opaque)
+{
+    VulkanDraw *draw = opaque;
+
+    g_bytes_unref(draw->fragment);
+}
+
 Psp2SgxVulkan *psp2_sgx_vulkan_new(void)
 {
     Psp2SgxVulkan *vk = g_new0(Psp2SgxVulkan, 1);
@@ -1149,8 +1167,10 @@ Psp2SgxVulkan *psp2_sgx_vulkan_new(void)
     vk->images = g_hash_table_new_full(vulkan_image_key_hash, vulkan_image_key_equal,
                                        NULL, g_free);
     vk->target = g_byte_array_new();
+    vk->active_tiles = g_byte_array_new();
     vk->geometry = g_byte_array_new();
     vk->draws = g_array_new(FALSE, FALSE, sizeof(VulkanDraw));
+    g_array_set_clear_func(vk->draws, vulkan_draw_clear);
     vk->textures = g_array_new(FALSE, FALSE, sizeof(VulkanFrameTexture));
     qemu_mutex_init(&vk->compute_lock);
     qemu_mutex_init(&vk->image_lock);
@@ -1163,6 +1183,7 @@ void psp2_sgx_vulkan_free(Psp2SgxVulkan *vk)
     g_hash_table_unref(vk->pipelines);
     g_hash_table_unref(vk->images);
     g_byte_array_unref(vk->target);
+    g_byte_array_unref(vk->active_tiles);
     g_byte_array_unref(vk->geometry);
     g_array_unref(vk->draws);
     g_array_unref(vk->textures);
@@ -1223,12 +1244,17 @@ static void vulkan_image_evict(Psp2SgxVulkan *vk)
 
 bool psp2_sgx_vulkan_begin(Psp2SgxVulkan *vk, const uint8_t *pixels, unsigned width,
                            unsigned height, Psp2SgxTargetFormat format, float depth,
-                           unsigned samples, Error **errp)
+                           unsigned samples, const SgxRegionMask *mask, Error **errp)
 {
     vk->open = false;
     if (!width || !height || width > 2048 || height > 2048 ||
         format >= ARRAY_SIZE(vulkan_target_formats) || (samples != 1 && samples != 4)) {
         error_setg(errp, "invalid render target");
+        return false;
+    }
+    if (mask && (!mask->active || !mask->tile || mask->tile > 32 ||
+                 !mask->width || !mask->height || mask->width > 64 || mask->height > 64)) {
+        error_setg(errp, "invalid region mask");
         return false;
     }
     /* A Vulkan depth clear value lies in [0, 1]. */
@@ -1252,6 +1278,13 @@ bool psp2_sgx_vulkan_begin(Psp2SgxVulkan *vk, const uint8_t *pixels, unsigned wi
     vk->frame_format = format;
     vk->frame_depth = depth;
     vk->frame_samples = samples;
+    vk->mask = (SgxRegionMask){ 0 };
+    g_byte_array_set_size(vk->active_tiles, 0);
+    if (mask) {
+        g_byte_array_append(vk->active_tiles, mask->active, mask->width * mask->height);
+        vk->mask = *mask;
+        vk->mask.active = vk->active_tiles->data;
+    }
     vk->depth_out = NULL;
     vk->depth_in = NULL;
     vk->open = true;
@@ -1302,6 +1335,10 @@ static VkDeviceSize vulkan_geometry(Psp2SgxVulkan *vk, const void *data, size_t 
 bool psp2_sgx_vulkan_draw(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **errp)
 {
     VulkanDraw queued = {
+        .blend = draw->blend,
+        .depth_compare = draw->depth_compare,
+        .depth_write = draw->depth_write,
+        .stencil = draw->stencil,
         .reads_dest = draw->reads_dest,
         .textures = draw->textures,
         .sets = draw->varyings ? draw->varying_sets : 0,
@@ -1382,10 +1419,6 @@ bool psp2_sgx_vulkan_draw(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **er
             return false;
         }
     }
-    queued.pipeline = vulkan_pipeline(vk, draw, errp);
-    if (!queued.pipeline) {
-        return false;
-    }
     g_byte_array_set_size(vk->geometry, ROUND_UP(vk->geometry->len, vk->uniform_alignment));
     queued.secondary = vulkan_geometry(vk, draw->secondary, sizeof(draw->secondary));
     queued.positions = vulkan_geometry(vk, draw->positions, draw->vertices * 16);
@@ -1457,6 +1490,7 @@ bool psp2_sgx_vulkan_draw(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **er
         error_setg(errp, "geometry exceeds the frame budget");
         return false;
     }
+    queued.fragment = g_bytes_new(draw->fragment, draw->fragment_words * sizeof(uint32_t));
     g_array_append_val(vk->draws, queued);
     return true;
 }
@@ -1842,9 +1876,25 @@ bool psp2_sgx_vulkan_vertex_batch(Psp2SgxVulkan *vk, const Psp2SgxVertexJob *job
                       psp2_sgx_vulkan_vertex_finish(vk, errp));
 }
 
+static bool vulkan_pixel_active(Psp2SgxVulkan *vk, size_t pixel)
+{
+    unsigned column, row;
+
+    if (!vk->mask.active) {
+        return true;
+    }
+    column = pixel % vk->frame_width / vk->mask.tile;
+    row = pixel / vk->frame_width / vk->mask.tile;
+    return column < vk->mask.width && row < vk->mask.height &&
+           vk->mask.active[row * vk->mask.width + column];
+}
+
 static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
 {
     const uint32_t width = vk->frame_width, height = vk->frame_height;
+    uint32_t rectangle[4];
+    const bool rectangular = vk->mask.active &&
+                              sgx_region_rectangle(&vk->mask, rectangle);
     const VkDeviceSize size = (VkDeviceSize)width * height *
                               vulkan_target_bytes[vk->frame_format];
     /* The geometry follows the target and its readback, at a uniform buffer offset. */
@@ -1915,8 +1965,12 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
     memcpy(vk->mapped, vk->target->data, size);
     memcpy(vk->mapped + base, vk->geometry->data, vk->geometry->len);
     for (guint i = 0; i < count; i++) {
-        const VulkanDraw *draw = &g_array_index(vk->draws, VulkanDraw, i);
+        VulkanDraw *draw = &g_array_index(vk->draws, VulkanDraw, i);
 
+        draw->pipeline = vulkan_pipeline(vk, draw, errp);
+        if (!draw->pipeline) {
+            goto out;
+        }
         set_layouts[i] = vk->set_layout[draw->textures];
         pool_sizes[1].descriptorCount += draw->textures;
         reads_dest |= draw->reads_dest;
@@ -2122,7 +2176,6 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
 
         vkCmdBindPipeline(vk->command, VK_PIPELINE_BIND_POINT_GRAPHICS, draw->pipeline);
         vkCmdSetViewport(vk->command, 0, 1, &draw->viewport);
-        vkCmdSetScissor(vk->command, 0, 1, &draw->scissor);
         vkCmdSetStencilCompareMask(vk->command, VK_STENCIL_FACE_FRONT_AND_BACK,
                                    draw->stencil_compare_mask);
         vkCmdSetStencilWriteMask(vk->command, VK_STENCIL_FACE_FRONT_AND_BACK,
@@ -2143,7 +2196,39 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
         }
         vkCmdBindIndexBuffer(vk->command, vk->staging, base + draw->index,
                              VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(vk->command, draw->indices, 1, 0, 0, 0);
+        if (vk->mask.active) {
+            const uint32_t scissor[4] = {
+                draw->scissor.offset.x, draw->scissor.offset.y,
+                draw->scissor.extent.width, draw->scissor.extent.height,
+            };
+
+            unsigned tile = 0;
+            uint32_t clipped[4];
+
+            if (rectangular) {
+                if (sgx_region_clip_rectangle(rectangle, scissor, clipped)) {
+                    const VkRect2D region = {
+                        { clipped[0], clipped[1] },
+                        { clipped[2], clipped[3] },
+                    };
+
+                    vkCmdSetScissor(vk->command, 0, 1, &region);
+                    vkCmdDrawIndexed(vk->command, draw->indices, 1, 0, 0, 0);
+                }
+                continue;
+            }
+            while (sgx_region_next_span(&vk->mask, &tile, scissor, clipped)) {
+                const VkRect2D region = {
+                    { clipped[0], clipped[1] }, { clipped[2], clipped[3] },
+                };
+
+                vkCmdSetScissor(vk->command, 0, 1, &region);
+                vkCmdDrawIndexed(vk->command, draw->indices, 1, 0, 0, 0);
+            }
+        } else {
+            vkCmdSetScissor(vk->command, 0, 1, &draw->scissor);
+            vkCmdDrawIndexed(vk->command, draw->indices, 1, 0, 0, 0);
+        }
     }
     vkCmdEndRenderPass(vk->command);
     copy.bufferOffset = size;
@@ -2183,7 +2268,26 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
         !vulkan_wait(vk->device, vk->fence, "render", errp)) {
         goto out;
     }
-    memcpy(pixels, vk->mapped + size, size);
+    if (vk->mask.active) {
+        const uint32_t scissor[4] = { 0, 0, width, height };
+        const unsigned bytes = vulkan_target_bytes[vk->frame_format];
+
+        memcpy(pixels, vk->target->data, size);
+        unsigned tile = 0;
+        uint32_t clipped[4];
+
+        while (sgx_region_next_span(&vk->mask, &tile, scissor, clipped)) {
+            for (unsigned row = clipped[1];
+                 row < clipped[1] + clipped[3]; row++) {
+                size_t offset = ((size_t)row * width + clipped[0]) * bytes;
+
+                memcpy(pixels + offset, vk->mapped + size + offset,
+                       clipped[2] * bytes);
+            }
+        }
+    } else {
+        memcpy(pixels, vk->mapped + size, size);
+    }
     if (store_depth) {
         const float *depth = (const float *)(vk->mapped + depth_base);
         const uint8_t *stencil = vk->mapped + depth_base + pixels_count * 4;
@@ -2192,7 +2296,10 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
         for (VkDeviceSize n = 0; n < pixels_count; n++) {
             const float z = MIN(MAX(depth[n], 0.0f), 1.0f);
 
-            vk->depth_out[n] = (uint32_t)lrintf(z * 16777215.0f) | (uint32_t)stencil[n] << 24;
+            if (vulkan_pixel_active(vk, n)) {
+                vk->depth_out[n] = (uint32_t)lrintf(z * 16777215.0f) |
+                                   (uint32_t)stencil[n] << 24;
+            }
         }
     }
     ok = true;
@@ -2256,7 +2363,9 @@ bool psp2_sgx_vulkan_end(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
             const uint32_t z = lrintf(MIN(MAX(vk->frame_depth, 0.0f), 1.0f) * 16777215.0f);
 
             for (size_t n = 0; n < (size_t)vk->frame_width * vk->frame_height; n++) {
-                vk->depth_out[n] = vk->depth_in && vk->frame_samples == 1 ? vk->depth_in[n] : z;
+                if (vulkan_pixel_active(vk, n)) {
+                    vk->depth_out[n] = vk->depth_in && vk->frame_samples == 1 ? vk->depth_in[n] : z;
+                }
             }
         }
         vk->depth_out = NULL;

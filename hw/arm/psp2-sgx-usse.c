@@ -1628,7 +1628,6 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
             sgx_slc_update(s);
         }
         v = sgx_globcom_read(s, index * 4, qatomic_read(&s->regs[index]));
-        TRACE2(s, "SGX      REG RD 0x%05x -> 0x%x (usse)\n", index * 4, v);
         if (!sgx_put(s, t, F(hi, 7, 7) ? B_PA : B_R, F(lo, 27, 21), v)) {
             return sgx_stop(s, t, "ldr destination", i);
         }

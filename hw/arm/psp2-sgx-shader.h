@@ -20,7 +20,7 @@
 #define SGX_VERTEX_SETS     10
 
 typedef struct SgxVertexOutput {
-    float position[4];      /* clip space, Y negated for Vulkan's downward axis */
+    float position[4];      /* raw guest clip space */
     float varying[SGX_VERTEX_VARYINGS];     /* o4 onwards */
 } SgxVertexOutput;
 

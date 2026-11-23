@@ -12,6 +12,41 @@
 #include <fenv.h>
 #include <math.h>
 
+static inline bool sgx_pbe_clip_row(uint32_t minimum, uint32_t maximum,
+                                   unsigned start, unsigned row, unsigned width,
+                                   unsigned *first, unsigned *count)
+{
+    const unsigned left = MAX(start, minimum & 0xfff);
+    const uint64_t end = MIN((uint64_t)start + width,
+                             (uint64_t)(maximum & 0xfff) + 1);
+
+    *first = 0;
+    *count = 0;
+    if (row < ((minimum >> 12) & 0xfff) ||
+        row > ((maximum >> 12) & 0xfff) || left >= end) {
+        return false;
+    }
+    *first = left;
+    *count = end - left;
+    return true;
+}
+
+static inline bool sgx_pbe_row_matches(const uint8_t *expected,
+                                      const uint8_t *actual,
+                                      uint32_t minimum, uint32_t maximum,
+                                      unsigned start, unsigned row,
+                                      unsigned width, unsigned bpp)
+{
+    unsigned first, count;
+
+    if (!sgx_pbe_clip_row(minimum, maximum, start, row, width,
+                          &first, &count)) {
+        return true;
+    }
+    return memcmp(expected + (size_t)first * bpp,
+                  actual + (size_t)first * bpp, (size_t)count * bpp) == 0;
+}
+
 typedef struct SgxIspPlane {
     double tx, ty, dx, dy, corner;
 } SgxIspPlane;
