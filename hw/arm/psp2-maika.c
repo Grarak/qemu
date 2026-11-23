@@ -289,6 +289,7 @@ static bool psp2_maika_bigmac_transfer(Psp2Maika *s, unsigned channel)
     uint32_t cmd = s->bigmac[base + MAIKA_BM_CMD / 4];
     uint32_t op = cmd & 0x7f;
     uint32_t output = dst;
+    uint32_t total = left;
     uint8_t buf[4096];
 
     /* The secure scheduler uses one small shared context for both SELF
@@ -563,6 +564,7 @@ static bool psp2_maika_bigmac_transfer(Psp2Maika *s, unsigned channel)
             }
         }
         psp2_hle_update_service(output);
+        psp2_hle_npdrm(output);
     }
     return true;
 }

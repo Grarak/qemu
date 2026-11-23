@@ -30,6 +30,7 @@
 #include "qemu/timer.h"
 #include "qemu/guest-random.h"
 #include "system/memory.h"
+#include "exec/tb-flush.h"
 #include "hw/core/cpu.h"
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
@@ -527,9 +528,246 @@ bool psp2_hle_update_service(hwaddr ctx)
     return true;
 }
 
+/*
+ * authmgr_sm command 0x70001 (ksceSblAuthMgrDecBindData) derives the PFS klicensee
+ * from rif+0xa0 using a per-console NPDRM key that is not part of a firmware dump
+ * Full-secure CMEP overwrites
+ * the crafted request before this reply hook runs, so a plaintext npdrm-klicensee is
+ * preferred. The older npdrm-root path remains for flows where rif+0xa0 survives.
+ *
+ * Wire format:
+ * the request buffer has size at +0x00, command at +0x04 (service nr << 16 | 1),
+ * status at +0x08, and the payload at +0x40: the output-buffer PA pair produced by
+ * ksceKernelVARangeToPARange (buffer, length), then the aux pair.  The genuine
+ * MeP service DMAs the derived key into that output buffer; by the time its reply
+ * COPY reaches psp2_maika_bm the buffer holds a wrong-key result, so rewrite it
+ * and report success.
+ */
+bool psp2_hle_npdrm(hwaddr ctx)
+{
+    uint32_t size = secmon_ld32(ctx);
+    uint32_t command = secmon_ld32(ctx + 4);
+    uint32_t data_pa, data_len;
+    uint8_t in[16], out[16];
+    AES_KEY aes;
+
+    if (command != 0x70001) {
+        return false;
+    }
+    if (!psp2_npdrm_klicensee_set && !psp2_npdrm_root_set) {
+        qemu_log_mask(LOG_UNIMP,
+                      "psp2.secmon: DecBindData reply without npdrm-klicensee or npdrm-root; "
+                      "genuine (wrong-key) result stands\n");
+        return true;
+    }
+
+    data_pa = secmon_ld32(ctx + 0x40);
+    data_len = secmon_ld32(ctx + 0x44);
+    if (data_len < sizeof(in) || !data_pa) {
+        qemu_log_mask(LOG_UNIMP,
+                      "psp2.secmon: DecBindData reply size=%08x out=%08x+%08x; not patched\n",
+                      size, data_pa, data_len);
+        return true;
+    }
+
+    address_space_read(&address_space_memory, data_pa,
+                       MEMTXATTRS_UNSPECIFIED, in, sizeof(in));
+    if (psp2_npdrm_klicensee_set) {
+        memcpy(out, psp2_npdrm_klicensee, sizeof(out));
+    } else {
+        AES_set_decrypt_key(psp2_npdrm_root, 128, &aes);
+        AES_decrypt(in, out, &aes);
+    }
+    address_space_write(&address_space_memory, data_pa,
+                        MEMTXATTRS_UNSPECIFIED, out, sizeof(out));
+    secmon_st32(ctx + 8, 0);
+
+    if (getenv("PSP2_NPDRM_TRACE")) {
+        fprintf(stderr, "psp2.secmon: DecBindData out=%08x in=%02x%02x%02x%02x"
+                "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x ->"
+                " %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                data_pa,
+                in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7],
+                in[8], in[9], in[10], in[11], in[12], in[13], in[14], in[15],
+                out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
+                out[8], out[9], out[10], out[11], out[12], out[13], out[14], out[15]);
+    }
+    qemu_log_mask(LOG_UNIMP, "psp2.secmon: DecBindData -> emulator klicensee\n");
+    return true;
+}
+
+/*
+ * Appmgr launch probes for PSP2_APP_TRACE=1, mirroring the npdrm banner trick:
+ * "[SceAppMgr ... ]:text=0x........" means the module text is resident.  Offsets
+ * are firmware addresses minus 0x81000000; probe id 1 is the
+ * deci4p launch entry and arms the deep set on its first hit.
+ */
+void psp2_appmgr_probe_install(uint32_t text_va)
+{
+    static const struct {
+        uint32_t off;
+        uint8_t id;
+        uint8_t deep;
+    } probes[] = {
+        { 0xda80, 1, 0 },   /* SceAppMgrForDriver_1B6C2FED: deci4p launch entry */
+        { 0xc4f0, 22, 0 },  /* ksceAppMgrLaunchAppByPath: deci4p path launch entry */
+        { 0xce5c, 4, 1 },   /* 0x8100ce5c: shell launch-by-name */
+        { 0xd070, 5, 1 },   /* 0x8100d070: shell launch-by-name (2) */
+        { 0xb734, 2, 1 },   /* 0x8100b734: app slot alloc */
+        { 0x140d8, 3, 1 },  /* 0x810140d8: launch request enqueue (cmd 6) */
+        { 0xbf38, 6, 1 },   /* 0x8100bf38: launch core */
+        { 0x2504, 7, 1 },   /* 0x81002504: process launcher */
+        { 0x20e4, 8, 1 },   /* 0x810020e4: process launch helper */
+        { 0x224f4, 9, 1 },  /* 0x810224f4: path resolve + mount */
+        { 0x15028, 10, 1 }, /* 0x81015028: param.sfo reader */
+        { 0x19a14, 11, 1 }, /* 0x81019a14: rif resolver */
+        { 0x19e60, 12, 1 }, /* 0x81019e60: app mount worker */
+        { 0x17c40, 13, 1 }, /* 0x81017c40 */
+        { 0x16314, 14, 1 }, /* 0x81016314 */
+        { 0x1642c, 23, 1 }, /* 0x8101642c: read and verify one rif */
+        { 0x15890, 15, 1 }, /* 0x81015890 */
+        { 0x14fbc, 16, 1 }, /* 0x81014fbc */
+        { 0x1be1c, 17, 1 }, /* 0x8101be1c */
+        { 0x32b8, 18, 1 },  /* SceAppMgrForDriver_1574E1A4: kscePfsMount API */
+        { 0x3344, 19, 1 },  /* 0x81003344: slot mode getter */
+        { 0x33d0, 20, 1 },  /* 0x810033d0: free-slot getter */
+        { 0x14f4, 21, 1 },  /* 0x810014f4: slot state request */
+        { 0x22844, 24, 1 }, /* after 0x81015a10: normalized path result */
+        { 0x228ba, 25, 1 }, /* after 0x81019d5c: PFS/clearsign test result */
+        { 0x228e4, 26, 1 }, /* after 0x81019a14: rif resolver result */
+        { 0xdb4e, 27, 1 },  /* after 0x8100b734: title slot allocation result */
+        { 0xdb52, 28, 1 },  /* title callback completed: r6 is launch result */
+        { 0xdaba, 29, 1 },  /* SceAppMgrForDriver_1B6C2FED return value */
+        { 0xce9a, 30, 1 },  /* 0x8100ce5c shell launch return value */
+        { 0xd0ae, 31, 1 },  /* 0x8100d070 shell launch return value */
+        { 0x19818, 32, 1 }, /* 0x81019818: resolve one license directory */
+        { 0x1984e, 33, 1 }, /* license directory stat result */
+        { 0x1988a, 34, 1 }, /* fixed RIF-name result */
+        { 0x19900, 35, 1 }, /* account RIF-name result */
+        { 0x199c0, 36, 1 }, /* 0x81019818 return value */
+        { 0x164fa, 37, 1 }, /* after ksceNpDrmGetRifInfo */
+        { 0x165a6, 38, 1 }, /* after ksceNpDrmGetRifVitaKey */
+        { 0x1662e, 39, 1 }, /* 0x8101642c return value */
+        { 0x1ab6e, 40, 1 }, /* after kscePfsMount in 0x81019e60 */
+    };
+    static bool done;
+    CPUState *cpu = current_cpu;
+
+    if (done || !PSP2_ENV_SET("PSP2_APP_TRACE")) {
+        return;
+    }
+    if (!cpu) {
+        qemu_log_mask(LOG_UNIMP, "psp2.secmon: appmgr probe install: no CPU\n");
+        return;
+    }
+    done = true;
+
+    for (unsigned i = 0; i < ARRAY_SIZE(probes); i++) {
+        uint32_t va = text_va + probes[i].off;
+        uint16_t orig;
+
+        if (cpu_memory_rw_debug(cpu, va, &orig, sizeof(orig), false) != 0) {
+            qemu_log_mask(LOG_UNIMP,
+                          "psp2.secmon: appmgr probe %u: read @%08x failed\n",
+                          probes[i].id, va);
+            continue;
+        }
+        if (!psp2_probe_add(va, probes[i].id, orig)) {
+            continue;
+        }
+        if (!probes[i].deep) {
+            psp2_probe_arm_va(cpu, va);
+        }
+    }
+    queue_tb_flush(cpu);
+    qemu_log_mask(LOG_UNIMP,
+                  "psp2.secmon: appmgr probes installed (text=%08" PRIx32 ")\n",
+                  text_va);
+}
+
+/*
+ * Replace SceNpDrm's four rif RSA moduli with our own root's.  Called from the
+ * UART banner watch (psp2-io.c) once the kernel has loaded the module: the text
+ * is resident and no rif has been verified yet, so the genuine signature check
+ * from here on accepts licences signed by tools/mkrif.py's private key.  Writes
+ * go through cpu_memory_rw_debug on the printing CPU, whose kernel translation
+ * covers the module text VA regardless of which CPU happens to print.
+ */
+void psp2_pfsmgr_probe_install(uint32_t text_va)
+{
+    static const struct {
+        uint32_t off;
+        uint8_t id;
+    } probes[] = {
+        { 0xd0, 53 }, /* kscePfsMount2 entry: r2 points to the key */
+        { 0x164, 41 }, /* after 0x81000b84 mount-state setup */
+        { 0x21a, 42 }, /* after vfsMountForPFS */
+        { 0x542, 43 }, /* after kscePfsMount2 */
+        { 0x55c, 44 }, /* after kscePfsApprove */
+        { 0x1102, 45 }, /* GDSD VFS callback 0 return */
+        { 0x1116, 46 }, /* GDSD VFS callback 1 return */
+        { 0x115a, 47 }, /* GDSD VFS callback 2 return */
+        { 0x3912, 48 }, /* after files.db initialization */
+        { 0xff2c, 49 }, /* files.db vnode open result */
+        { 0xff60, 50 }, /* files.db header read result */
+        { 0xff94, 51 }, /* files.db authenticated parse result */
+        { 0x10032, 52 }, /* files.db type-specific integrity result */
+        { 0x12850, 54 }, /* files.db parser entry: r2 points to HMAC key */
+        { 0x12998, 55 }, /* result of files.db header HMAC comparison */
+        { 0x129f8, 56 }, /* result of files.db root digest comparison */
+    };
+    static bool done;
+    CPUState *cpu = current_cpu;
+
+    if (done || !PSP2_ENV_SET("PSP2_APP_TRACE") || !cpu) {
+        return;
+    }
+    done = true;
+    for (unsigned i = 0; i < ARRAY_SIZE(probes); i++) {
+        uint32_t va = text_va + probes[i].off;
+        uint16_t orig;
+
+        if (cpu_memory_rw_debug(cpu, va, &orig, sizeof(orig), false) != 0 ||
+            !psp2_probe_add(va, probes[i].id, orig)) {
+            continue;
+        }
+    }
+    qemu_log_mask(LOG_UNIMP,
+                  "psp2.secmon: pfsmgr probes installed (text=%08" PRIx32 "\n",
+                  text_va);
+}
+
+void psp2_npdrm_patch_moduli(uint32_t text_va)
+{
+    static const unsigned offsets[4] = { 0xfd64, 0xfe64, 0xff64, 0x10064 };
+    static bool done;
+    CPUState *cpu = current_cpu;
+
+    if (done || !psp2_npdrm_rsa_root_set) {
+        return;
+    }
+    if (!cpu) {
+        qemu_log_mask(LOG_UNIMP, "psp2.secmon: npdrm patch: no current CPU\n");
+        return;
+    }
+    done = true;
+
+    for (unsigned i = 0; i < 4; i++) {
+        uint32_t addr = text_va + offsets[i];
+        if (cpu_memory_rw_debug(cpu, addr, psp2_npdrm_rsa_root, 0x100, true) != 0) {
+            qemu_log_mask(LOG_UNIMP,
+                          "psp2.secmon: npdrm modulus patch failed @%08x\n", addr);
+            continue;
+        }
+    }
+    qemu_log_mask(LOG_UNIMP,
+                  "psp2.secmon: SceNpDrm rif moduli replaced with own root "
+                  "(text=%08" PRIx32 ")\n", text_va);
+}
+
 static void psp2_secure_module_call(hwaddr ctx)
 {
-    if (!psp2_hle_update_service(ctx)) {
+    if (!psp2_hle_update_service(ctx) && !psp2_hle_npdrm(ctx)) {
         psp2_kprx_auth(ctx);
     }
 }

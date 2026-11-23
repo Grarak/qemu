@@ -88,6 +88,9 @@ static char *syscon_input;
 static char *syscon_touch;
 static char *second_loader_path;
 static char *qaf_root_path;
+static char *npdrm_rsa_root_path;
+bool psp2_npdrm_rsa_root_set;
+uint8_t psp2_npdrm_rsa_root[0x100];
 static uint8_t psp2_qa_flags[PSP2_QA_FLAGS_SIZE];
 bool psp2_syscon_rtc_lost;
 static char *cp_usb;
@@ -837,6 +840,30 @@ static void psp2_set_qaf_root(Object *obj, const char *value, Error **errp)
     qaf_root_path = g_strdup(value);
 }
 
+static char *psp2_get_npdrm_rsa_root(Object *obj, Error **errp)
+{
+    return g_strdup(npdrm_rsa_root_path);
+}
+
+static void psp2_set_npdrm_rsa_root(Object *obj, const char *value, Error **errp)
+{
+    g_autofree char *key = NULL;
+    gsize len = 0;
+
+    g_free(npdrm_rsa_root_path);
+    psp2_npdrm_rsa_root_set = false;
+    npdrm_rsa_root_path = g_strdup(value);
+    if (!npdrm_rsa_root_path) {
+        return;
+    }
+    if (!g_file_get_contents(npdrm_rsa_root_path, &key, &len, NULL) || len != 0x100) {
+        error_setg(errp, "psp2: npdrm-rsa-root needs a 0x100-byte file");
+        return;
+    }
+    memcpy(psp2_npdrm_rsa_root, key, 0x100);
+    psp2_npdrm_rsa_root_set = true;
+}
+
 static char *psp2_get_syscon_touch(Object *obj, Error **errp)
 {
     return g_strdup(syscon_touch);
@@ -1088,6 +1115,12 @@ static void psp2_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "qaf-root",
         "0x100-byte big-endian RSA modulus that stands in for Sony's Qaf signing key; a token "
         "in syscon-nvs signed under it (tools/mkqaf.py) yields the console's QA flags");
+    object_class_property_add_str(oc, "npdrm-rsa-root", psp2_get_npdrm_rsa_root,
+                                  psp2_set_npdrm_rsa_root);
+    object_class_property_set_description(oc, "npdrm-rsa-root",
+        "0x100-byte RSA modulus standing in for Sony's rif signing key: the four rif "
+        "moduli in SceNpDrm's text are replaced with it as the module loads, so the "
+        "genuine rif verify accepts licences signed by tools/mkrif.py's private key");
     object_class_property_add_bool(oc, "syscon-rtc-lost",
                                    psp2_get_syscon_rtc_lost,
                                    psp2_set_syscon_rtc_lost);

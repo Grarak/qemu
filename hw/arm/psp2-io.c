@@ -66,7 +66,50 @@ struct Psp2UartState {
     uint32_t regs[PSP2_UART_REGS / 4];
     uint8_t rx[PSP2_UART_RX_DEPTH];
     unsigned rx_head, rx_count;
+    uint8_t line[128];
+    unsigned line_len;
 };
+
+/*
+ * The kernel's module loader prints "[SceNpDrm ... ]:text=0x........(...)" once
+ * it has placed the module text.  That banner is the earliest deterministic
+ * "npdrm text is resident" signal this machine offers, and no rif is verified
+ * before a game launches: hand the base to the own-root moduli patch.
+ */
+static void psp2_uart_npdrm_watch(Psp2UartState *s, uint8_t ch)
+{
+    if (ch == '\n' || ch == '\r' || s->line_len >= sizeof(s->line) - 1) {
+        s->line[s->line_len] = 0;
+        if (strstr((const char *)s->line, "[SceNpDrm")) {
+            const char *text = strstr((const char *)s->line, "text=0x");
+            if (text) {
+                uint32_t base = (uint32_t)strtoul(text + 7, NULL, 16);
+                if (base) {
+                    psp2_npdrm_patch_moduli(base);
+                }
+            }
+        }
+        if (strstr((const char *)s->line, "[SceAppMgr")) {
+            const char *text = strstr((const char *)s->line, "text=0x");
+            if (text) {
+                uint32_t base = (uint32_t)strtoul(text + 7, NULL, 16);
+                if (base) {
+                    psp2_appmgr_probe_install(base);
+                }
+            }
+        }
+        /*
+         * Linux has started: it has no SceKernelCorelock barrier, so the SEV
+         * progress rule that barrier needs would only throttle its spinlocks.
+         */
+        if (strstr((const char *)s->line, "Booting Linux on physical CPU")) {
+            psp2_tb_progress_set(false);
+        }
+        s->line_len = 0;
+        return;
+    }
+    s->line[s->line_len++] = ch;
+}
 
 static int psp2_uart_can_receive(void *opaque)
 {
@@ -119,6 +162,7 @@ static void psp2_uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned 
     if (addr % PSP2_UART_REGS == 0x70) {
         ch = value & 0xff;
         qemu_chr_fe_write_all(&s->chr, &ch, 1);
+        psp2_uart_npdrm_watch(s, ch);
         return;
     }
     s->regs[(addr % PSP2_UART_REGS) / 4] = value;

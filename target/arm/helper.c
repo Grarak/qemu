@@ -30,6 +30,7 @@
 #ifdef CONFIG_TCG
 #include "accel/tcg/probe.h"
 #include "accel/tcg/getpc.h"
+#include "exec/tb-flush.h"
 #include "hw/core/boards.h"
 #include "semihosting/common-semi.h"
 #endif
@@ -9095,6 +9096,159 @@ static void arm_cpu_do_interrupt_aarch32_hyp(CPUState *cs)
     take_aarch32_exception(env, ARM_CPU_MODE_HYP, mask, 0, addr);
 }
 
+/*
+ * psp2 appmgr launch probes.  psp2-io.c's UART banner watch registers function
+ * entries once SceAppMgr is resident; each registered entry is patched with a
+ * Thumb BKPT whose immediate is the probe id.  A hit lands here before the guest
+ * sees the exception: we log id/registers (with string dumps of r0/r1), restore
+ * the original halfword so the function runs normally, and flush the TBs.  Probe
+ * id 1 (the deci4p launch entry SceAppMgrForDriver_1B6C2FED) arms the "deep" set
+ * so boot-time hits of shared helpers (sfo reader, rif resolver, ...) do not
+ * consume them before the launch under study happens.
+ */
+#define PSP2_PROBE_MAX 56
+
+typedef struct Psp2ProbeEnt {
+    uint32_t va;        /* thumb bit cleared */
+    uint16_t orig;      /* original halfword */
+    uint8_t id;
+    bool set;
+} Psp2ProbeEnt;
+
+static Psp2ProbeEnt psp2_probes[PSP2_PROBE_MAX];
+
+bool psp2_probe_add(uint32_t va, uint8_t id, uint16_t orig);
+bool psp2_probe_arm_va(CPUState *cs, uint32_t va);
+
+static int psp2_probe_find(uint32_t va)
+{
+    for (int i = 0; i < PSP2_PROBE_MAX; i++) {
+        if (psp2_probes[i].set && psp2_probes[i].va == va) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool psp2_probe_add(uint32_t va, uint8_t id, uint16_t orig)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        on = getenv("PSP2_APP_TRACE") ? 1 : 0;
+    }
+    if (!on || psp2_probe_find(va & ~1u) >= 0) {
+        return false;
+    }
+    for (int i = 0; i < PSP2_PROBE_MAX; i++) {
+        if (!psp2_probes[i].set) {
+            psp2_probes[i].va = va & ~1u;
+            psp2_probes[i].orig = orig;
+            psp2_probes[i].id = id;
+            psp2_probes[i].set = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool psp2_probe_arm(CPUState *cs, int i)
+{
+    uint16_t insn = 0xBE00 | (psp2_probes[i].id & 0xff);
+
+    return cpu_memory_rw_debug(cs, psp2_probes[i].va, &insn, 2, true) == 0;
+}
+
+bool psp2_probe_arm_va(CPUState *cs, uint32_t va)
+{
+    int i = psp2_probe_find(va & ~1u);
+
+    return i >= 0 ? psp2_probe_arm(cs, i) : false;
+}
+
+static void psp2_probe_str(CPUState *cs, uint32_t va, char *out, size_t cap)
+{
+    uint8_t buf[72];
+    size_t n;
+
+    out[0] = '\0';
+    if (cap < 2 || va < 0x1000u || va >= 0xe0000000u) {
+        return;
+    }
+    memset(buf, 0, sizeof(buf));
+    cpu_memory_rw_debug(cs, va, buf, sizeof(buf) - 1, false);
+    for (n = 0; n < cap - 1 && n < sizeof(buf) && buf[n] >= 0x20 && buf[n] < 0x7f; n++) {
+        out[n] = buf[n];
+    }
+    out[n] = '\0';
+}
+
+static bool psp2_probe_bkpt(CPUState *cs)
+{
+    ARMCPU *cpu = ARM_CPU(cs);
+    CPUARMState *env = &cpu->env;
+    uint32_t va = env->regs[15] & ~1u;
+    int i = psp2_probe_find(va);
+    uint16_t orig;
+    char s0[72], s1[72];
+    uint8_t key[20];
+
+    if (i < 0) {
+        return false;
+    }
+    psp2_probes[i].set = false;
+    orig = psp2_probes[i].orig;
+    psp2_probe_str(cs, env->regs[0], s0, sizeof(s0));
+    psp2_probe_str(cs, env->regs[1], s1, sizeof(s1));
+    fprintf(stderr,
+            "psp2.probe: id=%u pc=%08x r0=%08x r1=%08x r2=%08x r3=%08x"
+            " r4=%08x r5=%08x r6=%08x r7=%08x"
+            "%s%s%s%s%s%s\n",
+            psp2_probes[i].id, va, env->regs[0], env->regs[1],
+            env->regs[2], env->regs[3], env->regs[4], env->regs[5],
+            env->regs[6], env->regs[7],
+            s0[0] ? " s0=\"" : "", s0, s0[0] ? "\"" : "",
+            s1[0] ? " s1=\"" : "", s1, s1[0] ? "\"" : "");
+    if (psp2_probes[i].id == 53 &&
+        cpu_memory_rw_debug(cs, env->regs[2], key, 16, false) == 0) {
+        fprintf(stderr,
+                "psp2.probe: pfsmgr mount key="
+                "%02x%02x%02x%02x%02x%02x%02x%02x"
+                "%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
+                key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15]);
+    }
+    if (psp2_probes[i].id == 54 &&
+        cpu_memory_rw_debug(cs, env->regs[2], key, sizeof(key), false) == 0) {
+        fprintf(stderr,
+                "psp2.probe: files.db HMAC key="
+                "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x"
+                "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7], key[8], key[9],
+                key[10], key[11], key[12], key[13], key[14], key[15], key[16], key[17], key[18], key[19]);
+    }
+    if (psp2_probes[i].id == 55 &&
+        cpu_memory_rw_debug(cs, env->regs[5], key, sizeof(key), false) == 0) {
+        fprintf(stderr,
+                "psp2.probe: files.db computed HMAC="
+                "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x"
+                "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7], key[8], key[9],
+                key[10], key[11], key[12], key[13], key[14], key[15], key[16], key[17], key[18], key[19]);
+    }
+    cpu_memory_rw_debug(cs, va, &orig, 2, true);
+    if (psp2_probes[i].id == 1 || psp2_probes[i].id == 22) {
+        /* deci4p launch entry: the deep probes now belong to this launch. */
+        for (int j = 0; j < PSP2_PROBE_MAX; j++) {
+            if (psp2_probes[j].set) {
+                psp2_probe_arm(cs, j);
+            }
+        }
+    }
+    queue_tb_flush(cs);
+    return true;
+}
+
 static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
 {
     ARMCPU *cpu = ARM_CPU(cs);
@@ -9104,6 +9258,10 @@ static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
     int new_mode;
     uint32_t offset;
     uint32_t moe;
+
+    if (cs->exception_index == EXCP_BKPT && psp2_probe_bkpt(cs)) {
+        return;
+    }
 
     /*
      * PSP2_BADVEC_TRACE: a non-secure exception whose vector does not translate is fatal (the

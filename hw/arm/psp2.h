@@ -177,6 +177,24 @@ bool psp2_cmep_dma_read(DeviceState *dev, uint32_t addr, void *buf,
 bool psp2_cmep_dma_write(DeviceState *dev, uint32_t addr, const void *buf,
                          size_t len);
 bool psp2_hle_update_service(hwaddr ctx);
+/*
+ * Own-root RSA modulus for the rif signature check: when the machine is given
+ * an npdrm-rsa-root file, psp2_npdrm_patch_moduli substitutes it for the four
+ * rif moduli in SceNpDrm's text (triggered from the UART banner once the module
+ * has loaded; the genuine RSA verify then runs against our key).
+ */
+extern bool psp2_npdrm_rsa_root_set;
+extern uint8_t psp2_npdrm_rsa_root[0x100];
+void psp2_npdrm_patch_moduli(uint32_t text_va);
+/*
+ * Appmgr launch probes (PSP2_APP_TRACE=1): psp2_probe_add/psp2_probe_arm_va are
+ * defined in target/arm/helper.c next to the BKPT interception; probe hits are
+ * logged as "psp2.probe:" lines on stderr.
+ */
+bool psp2_probe_add(uint32_t va, uint8_t id, uint16_t orig);
+bool psp2_probe_arm_va(CPUState *cs, uint32_t va);
+void psp2_appmgr_probe_install(uint32_t text_va);
+void psp2_pfsmgr_probe_install(uint32_t text_va);
 /* The MAIKA register file at 0xE0000000 that the ARM and the Cmep share. */
 typedef struct Psp2Maika Psp2Maika;
 typedef void (*Psp2MaikaCry2ArmNotify)(void *opaque, unsigned channel,
