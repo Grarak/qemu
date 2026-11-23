@@ -542,6 +542,35 @@ static void test_vec_unpack_signed(void)
 }
 
 /*
+ * psp2cgc's float4 query program's VTSTMSK (7881caa29013800c, NUMMASK, pa0.x - sp12.x > 0)
+ * with source 2 moved to sa24 (bank 3, no extension): 1.0 or 0.0 to pa0 alone.
+ */
+static void test_vec_testmask(void)
+{
+    uint32_t temp[124] = { 0 }, output[SGX_USSE_REGISTERS] = { 0 };
+    uint32_t primary[SGX_USSE_REGISTERS] = { 0 }, secondary[SGX_USSE_REGISTERS] = { 0 };
+    uint32_t internal[16] = { 0 };
+    SgxVecRegisters regs = {
+        .bank = { temp, output, primary, secondary },
+        .words = { ARRAY_SIZE(temp), SGX_USSE_REGISTERS, SGX_USSE_REGISTERS,
+                   SGX_USSE_REGISTERS },
+        .internal = internal,
+    };
+    const uint64_t insn = 0x7880caa2b013800cull;
+
+    primary[0] = float_bits(1.0f);
+    primary[1] = 0x5a5a5a5a;
+    secondary[24] = float_bits(0.5f);
+    g_assert_true(sgx_vec_testmask(insn, &regs, &error_abort));
+    g_assert_cmphex(primary[0], ==, float_bits(1.0f));
+    g_assert_cmphex(primary[1], ==, 0x5a5a5a5a);
+    secondary[24] = float_bits(1.0f);
+    g_assert_true(sgx_vec_testmask(insn, &regs, &error_abort));
+    g_assert_cmphex(primary[0], ==, float_bits(0.0f));
+    g_assert_cmphex(primary[1], ==, 0x5a5a5a5a);
+}
+
+/*
  * The DevKit's raw VPCK, pack.s16 and F16 non-MAD words: each word run on the
  * test's registers, the destination preset to the sentinel 0x5a5a5a5a, against the
  * word the DevKit stored.
@@ -2719,12 +2748,14 @@ static void test_texture_render_targets(void)
 
     /*
      * Unequal filters, CLAMP u with FLIP v and FLIP on both axes decode since
-     * every texture takes its own filters and mirror modes; ANISOPOINT filters,
-     * the reserved MIPMAPCLAMP 13 and 14, and five levels of an 8x2 texture,
-     * whose chain ends at 1x1 after four, do not.
+     * every texture takes its own filters and mirror modes; ANISOPOINT filters do
+     * not. MIPMAPCLAMP 13 and 14, which the guide reserves, and five levels of an
+     * 8x2 texture decode with the chain ending at its 1x1 level, fourth: the DevKit
+     * sampled such textures.
      */
     static const uint32_t accepted[] = { 0x03e01000, 0x03e01488, 0x03e00048 };
-    static const uint32_t rejected[] = { 0x03e03c00, 0x03fa1400, 0x03fc1400, 0x03e81400 };
+    static const uint32_t rejected[] = { 0x03e03c00 };
+    static const uint32_t past_chain[] = { 0x03fa1400, 0x03fc1400, 0x03e81400 };
     for (unsigned n = 0; n < ARRAY_SIZE(accepted); n++) {
         const uint32_t changed[4] = { accepted[n], 0x6c007001, 0x1000, 0x80000000 };
 
@@ -2736,6 +2767,12 @@ static void test_texture_render_targets(void)
         g_assert_false(sgx_texture_layout(changed, &layout, &err));
         error_free(err);
         err = NULL;
+    }
+    for (unsigned n = 0; n < ARRAY_SIZE(past_chain); n++) {
+        const uint32_t changed[4] = { past_chain[n], 0x6c007001, 0x1000, 0x80000000 };
+
+        g_assert_true(sgx_texture_layout(changed, &layout, &error_abort));
+        g_assert_cmpuint(layout.levels, ==, 4);
     }
     /*
      * DADJUST is zero at 31 and counts eighths from -3.875. The bias only
@@ -3636,6 +3673,7 @@ int main(int argc, char **argv)
     g_test_add_func("/psp2-sgx/vec/unpack-u8-unscaled", test_vec_unpack_u8_unscaled);
     g_test_add_func("/psp2-sgx/vec/unpack-signed", test_vec_unpack_signed);
     g_test_add_func("/psp2-sgx/vec/devkit-microtests", test_vec_devkit_microtests);
+    g_test_add_func("/psp2-sgx/vec/testmask", test_vec_testmask);
     g_test_add_func("/psp2-sgx/vertex/phase-and-emit", test_vertex_phase_and_emit);
     g_test_add_func("/psp2-sgx/vertex/relocated-phase", test_vertex_relocated_phase);
     g_test_add_func("/psp2-sgx/vertex/first-phase", test_vertex_first_phase);

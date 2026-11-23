@@ -492,21 +492,21 @@ static void test_texture_addressing(void)
     }
     /* Nearest, repeat: u = 1.1 is texel 4.4, which wraps to 0; -0.1 to 3. */
     texture(&t, texels, 4, 1, 1, SGX_TEXTURE_ADDR_REPEAT, true);
-    sgx_tex_sample(&t, (const float[3]){ 1.1f, 0.5f, 0 }, -INFINITY, rgba);
+    sgx_tex_sample(&t, (const float[3]){ 1.1f, 0.5f, 0 }, -INFINITY, 2, rgba);
     g_assert_cmpfloat(rgba[0], ==, 0);
-    sgx_tex_sample(&t, (const float[3]){ -0.1f, 0.5f, 0 }, -INFINITY, rgba);
+    sgx_tex_sample(&t, (const float[3]){ -0.1f, 0.5f, 0 }, -INFINITY, 2, rgba);
     g_assert_cmpfloat(rgba[0], ==, 240 / 255.0f);
     /* Mirror: texel 4.4 reflects to 3; -0.1 (texel -0.4) to 0. */
     texture(&t, texels, 4, 1, 1, SGX_TEXTURE_ADDR_MIRROR, true);
-    sgx_tex_sample(&t, (const float[3]){ 1.1f, 0.5f, 0 }, -INFINITY, rgba);
+    sgx_tex_sample(&t, (const float[3]){ 1.1f, 0.5f, 0 }, -INFINITY, 2, rgba);
     g_assert_cmpfloat(rgba[0], ==, 240 / 255.0f);
-    sgx_tex_sample(&t, (const float[3]){ -0.1f, 0.5f, 0 }, -INFINITY, rgba);
+    sgx_tex_sample(&t, (const float[3]){ -0.1f, 0.5f, 0 }, -INFINITY, 2, rgba);
     g_assert_cmpfloat(rgba[0], ==, 0);
     /* Clamp: the edge texels. */
     texture(&t, texels, 4, 1, 1, SGX_TEXTURE_ADDR_CLAMP, true);
-    sgx_tex_sample(&t, (const float[3]){ 7.0f, 0.5f, 0 }, -INFINITY, rgba);
+    sgx_tex_sample(&t, (const float[3]){ 7.0f, 0.5f, 0 }, -INFINITY, 2, rgba);
     g_assert_cmpfloat(rgba[0], ==, 240 / 255.0f);
-    sgx_tex_sample(&t, (const float[3]){ -3.0f, 0.5f, 0 }, -INFINITY, rgba);
+    sgx_tex_sample(&t, (const float[3]){ -3.0f, 0.5f, 0 }, -INFINITY, 2, rgba);
     g_assert_cmpfloat(rgba[0], ==, 0);
 }
 
@@ -545,7 +545,7 @@ static int claim_sample(const SgxTexture *t, float u, float v, bool v_axis, unsi
 {
     float rgba[4];
 
-    sgx_tex_sample(t, (const float[3]){ u, v, 0 }, -INFINITY, rgba);
+    sgx_tex_sample(t, (const float[3]){ u, v, 0 }, -INFINITY, 2, rgba);
     if (lrintf(rgba[3] * 255) < 0xf0) {
         return -1;
     }
@@ -665,7 +665,7 @@ static void test_texture_devkit_samples(void)
                 float rgba[4];
 
                 sgx_tex_sample(&c.t, (const float[3]){ (x + 0.5f) / 4, (y + 0.5f) / 4, 0 },
-                               -INFINITY, rgba);
+                               -INFINITY, 2, rgba);
                 if (lrintf(rgba[3] * 255) < 0xf0) {
                     g_string_append(seen, " ?");
                 } else {
@@ -699,7 +699,7 @@ static void test_texture_devkit_samples(void)
                 unsigned index;
 
                 sgx_tex_sample(&c.t, (const float[3]){ v_axis ? 0.5f : at, v_axis ? at : 0.5f, 0 },
-                               -INFINITY, rgba);
+                               -INFINITY, 2, rgba);
                 index = lrintf(rgba[0] * 255) / 8 | lrintf(rgba[1] * 255) / 8 << 5 |
                         lrintf(rgba[2] * 255) / 8 << 10;
                 g_assert_cmpuint(index, ==, want % 4096);
@@ -722,7 +722,7 @@ static void test_texture_devkit_samples(void)
 
             sgx_tex_sample(&c.t, (const float[3]){ ((b % 4) * 4 + 1.5f) / 16,
                                                    ((b / 4) * 4 + 1.5f) / 8, 0 },
-                           -INFINITY, rgba);
+                           -INFINITY, 2, rgba);
             g_assert_cmpint(lrintf(rgba[0] * 255) / 32, ==, expect[b]);
         }
         g_free(c.texels);
@@ -737,7 +737,7 @@ static void test_texture_devkit_samples(void)
             memcpy(data + 8 * b, block, 8);
         }
         claim_texture(&c, (const uint32_t[4]){ 0x83fe0090, 0x04030003, 0, 0x80000000 }, data);
-        sgx_tex_sample(&c.t, (const float[3]){ 0.5f, 0.5f, 0 }, -INFINITY, rgba);
+        sgx_tex_sample(&c.t, (const float[3]){ 0.5f, 0.5f, 0 }, -INFINITY, 2, rgba);
         g_assert_cmpint(lrintf(rgba[0] * 255), ==, 0x2f);
         g_assert_cmpint(lrintf(rgba[1] * 255), ==, 0xbb);
         g_assert_cmpint(lrintf(rgba[2] * 255), ==, 0x2f);
@@ -761,10 +761,10 @@ static void test_texture_devkit_samples(void)
             const float u = (72 + 16 * n + 0.5f) / 256;
             float rgba[4];
 
-            sgx_tex_sample(&c.t, (const float[3]){ u, 0.5f, 0 }, -INFINITY, rgba);
+            sgx_tex_sample(&c.t, (const float[3]){ u, 0.5f, 0 }, -INFINITY, 2, rgba);
             g_assert_cmpint(abs((int)lrintf(rgba[0] * 255) - f16[n]), <=, 1);
             g_assert_cmpfloat(rgba[0], ==, rgba[3]);    /* RRRR */
-            sgx_tex_sample(&f.t, (const float[3]){ u, 0.5f, 0 }, -INFINITY, rgba);
+            sgx_tex_sample(&f.t, (const float[3]){ u, 0.5f, 0 }, -INFINITY, 2, rgba);
             g_assert_cmpfloat(rgba[0], ==, n < 4 ? 0 : 1);
             /* FCONV NONE of F32 is the F32 word. */
             g_assert_cmpuint(sgx_tex_result(&f.t, rgba, 0, result), ==, 1);
@@ -786,14 +786,14 @@ static void test_texture_filtering(void)
     }
     /* Bilinear halfway between texel centres 0 and 1 (u = 1/4) averages them. */
     texture(&t, texels, 4, 1, 1, SGX_TEXTURE_ADDR_CLAMP, false);
-    sgx_tex_sample(&t, (const float[3]){ 0.25f, 0.5f, 0 }, -INFINITY, rgba);
+    sgx_tex_sample(&t, (const float[3]){ 0.25f, 0.5f, 0 }, -INFINITY, 2, rgba);
     g_assert_cmpfloat(fabsf(rgba[0] - 40 / 255.0f), <, 1e-6);
     /* At a texel centre it is that texel. */
-    sgx_tex_sample(&t, (const float[3]){ 0.375f, 0.5f, 0 }, -INFINITY, rgba);
+    sgx_tex_sample(&t, (const float[3]){ 0.375f, 0.5f, 0 }, -INFINITY, 2, rgba);
     g_assert_cmpfloat(fabsf(rgba[0] - 80 / 255.0f), <, 1e-6);
     /* Repeat blends the last texel with the first across the edge. */
     texture(&t, texels, 4, 1, 1, SGX_TEXTURE_ADDR_REPEAT, false);
-    sgx_tex_sample(&t, (const float[3]){ 1.0f, 0.5f, 0 }, -INFINITY, rgba);
+    sgx_tex_sample(&t, (const float[3]){ 1.0f, 0.5f, 0 }, -INFINITY, 2, rgba);
     g_assert_cmpfloat(fabsf(rgba[0] - 120 / 255.0f), <, 1e-6);
 
     /*
@@ -805,12 +805,12 @@ static void test_texture_filtering(void)
     texture(&t, texels, 4, 4, 2, SGX_TEXTURE_ADDR_CLAMP, true);
     g_assert_cmpfloat(sgx_tex_lod(&t, 0.5f, 0, 0, 0.5f), ==, 1.0f);
     g_assert_cmpfloat(sgx_tex_lod(&t, 0.25f, 0, 0, 0.25f), ==, 0.0f);
-    sgx_tex_sample(&t, (const float[3]){ 0.5f, 0.5f, 0 }, 1.0f, rgba);
+    sgx_tex_sample(&t, (const float[3]){ 0.5f, 0.5f, 0 }, 1.0f, 2, rgba);
     g_assert_cmpfloat(rgba[0], ==, 200 / 255.0f);
-    sgx_tex_sample(&t, (const float[3]){ 0.5f, 0.5f, 0 }, 0.0f, rgba);
+    sgx_tex_sample(&t, (const float[3]){ 0.5f, 0.5f, 0 }, 0.0f, 2, rgba);
     g_assert_cmpfloat(rgba[0], ==, 0);
     t.layout.mip_linear = true;
-    sgx_tex_sample(&t, (const float[3]){ 0.5f, 0.5f, 0 }, 0.5f, rgba);
+    sgx_tex_sample(&t, (const float[3]){ 0.5f, 0.5f, 0 }, 0.5f, 2, rgba);
     g_assert_cmpfloat(fabsf(rgba[0] - 100 / 255.0f), <, 1e-6);
     /* DADJUST biases the level: 23 is one level down. */
     t.words[0] = 23u << 21;
@@ -841,6 +841,115 @@ static void test_texture_filtering(void)
     }
 }
 
+/*
+ * The raw formats (sgx_texture_layout_sampled) against DevKit samples: 8x8 SWIZZLED textures of
+ * index bytes (byte i of memory is i), point-sampled at texel (1, 0), memory index 2.
+ */
+static void raw_sample(const uint32_t words[4], unsigned fconv, uint32_t result[4])
+{
+    SgxTexture t = { 0 };
+    uint8_t memory[512], *texels;
+    Error *err = NULL;
+    float rgba[4];
+
+    for (unsigned n = 0; n < sizeof(memory); n++) {
+        memory[n] = n;
+    }
+    memcpy(t.words, words, sizeof(t.words));
+    if (!sgx_texture_layout_sampled(words, &t.layout, &err)) {
+        g_error("%08x/%08x/%08x/%08x: %s", words[0], words[1], words[2], words[3],
+                error_get_pretty(err));
+    }
+    g_assert_cmpuint(t.layout.format, ==, SGX_TEXTURE_RAW);
+    texels = g_malloc0(sgx_texture_decoded_bytes(&t.layout));
+    sgx_texture_decode(&t.layout, memory, NULL, texels);
+    t.texels = texels;
+    sgx_tex_setup(&t);
+    memset(result, 0, 4 * sizeof(result[0]));
+    sgx_tex_sample(&t, (const float[3]){ 1.5f / 8, 0.5f / 8, 0 }, -INFINITY, fconv, rgba);
+    sgx_tex_result(&t, rgba, fconv, result);
+    g_free(texels);
+}
+
+static void test_texture_raw_formats(void)
+{
+    uint32_t r[4];
+
+    /* U8: raw 00000002, half4 2/255 (0x2004) and green 0, float4 2/255. */
+    raw_sample((const uint32_t[4]){ 0x03fe0090, 0x00030003, 0, 0x81c04e00 }, 0, r);
+    g_assert_cmphex(r[0], ==, 0x00000002);
+    raw_sample((const uint32_t[4]){ 0x03fe0090, 0x00030003, 0, 0x81c04e00 }, 2, r);
+    g_assert_cmphex(r[0], ==, 0x00002004);
+    raw_sample((const uint32_t[4]){ 0x03fe0090, 0x00030003, 0, 0x81c04e00 }, 3, r);
+    g_assert_cmpfloat(*(float *)&r[0], ==, 2 / 255.0f);
+    /* U4U4U4U4, texel 0x0504: raw bytes widened, 0x00550044. */
+    raw_sample((const uint32_t[4]){ 0x03fe0090, 0x02030003, 0, 0x81c04e00 }, 0, r);
+    g_assert_cmphex(r[0], ==, 0x00550044);
+}
+
+/*
+ * The byte formats' table lanes (tex_raw_fast) against the generic conversion, for every
+ * byte format, swizzle, NORM and gamma mode, the F16 and F32 queries, and 64 texels of
+ * varied bits each, point and bilinear.
+ */
+static void test_texture_raw_fast(void)
+{
+    static const unsigned codes[] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0c, 0x0d, 0x14, 0x98, 0x99,
+    };
+    uint8_t memory[512];
+    unsigned checked = 0;
+
+    for (unsigned n = 0; n < sizeof(memory); n++) {
+        memory[n] = (n * 0x9d + (n >> 3) * 0x3b) ^ (n >> 1);
+    }
+    for (unsigned c = 0; c < ARRAY_SIZE(codes); c++) {
+        for (unsigned variant = 0; variant < 8 * 2 * 4; variant++) {
+            const unsigned swizzle = variant & 7, norm = variant >> 3 & 1, gamma = variant >> 4;
+            const uint32_t words[4] = {
+                (codes[c] >= 0x98 ? 0x80000000u : 0) | gamma << 27 | 0x03fe0090,
+                (codes[c] & 0x1f) << 24 | 0x00030003, 0,
+                norm << 31 | swizzle << 28 | 0x01c04e00,
+            };
+            SgxTexture t = { 0 };
+            Error *err = NULL;
+
+            memcpy(t.words, words, sizeof(t.words));
+            if (!sgx_texture_layout_sampled(words, &t.layout, &err)) {
+                error_free(err);
+                continue;
+            }
+            t.texels = g_malloc0(sgx_texture_decoded_bytes(&t.layout));
+            sgx_texture_decode(&t.layout, memory, NULL, t.texels);
+            sgx_tex_setup(&t);
+            g_assert_true(t.raw_fast);
+            for (unsigned fconv = 2; fconv <= 3; fconv++) {
+                for (unsigned i = 0; i < 64 * 2; i++) {
+                    const float coord[3] = {
+                        ((i & 7) + (i >= 64 ? 0.3f : 0.5f)) / 8,
+                        ((i >> 3 & 7) + (i >= 64 ? 0.7f : 0.5f)) / 8, 0,
+                    };
+                    float fast[4], slow[4];
+
+                    t.raw_fast = true;
+                    sgx_tex_sample(&t, coord, i >= 64 ? -INFINITY : 0, fconv, fast);
+                    t.raw_fast = false;
+                    sgx_tex_sample(&t, coord, i >= 64 ? -INFINITY : 0, fconv, slow);
+                    if (memcmp(fast, slow, sizeof(fast))) {
+                        g_error("code %02x swizzle %u norm %u gamma %u fconv %u texel %u: "
+                                "%g %g %g %g against %g %g %g %g", codes[c], swizzle, norm,
+                                gamma, fconv, i, fast[0], fast[1], fast[2], fast[3],
+                                slow[0], slow[1], slow[2], slow[3]);
+                    }
+                    checked++;
+                }
+            }
+            g_free(t.texels);
+        }
+    }
+    g_assert_cmpuint(checked, >, 0);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -855,5 +964,7 @@ int main(int argc, char **argv)
     g_test_add_func("/psp2-sgx-isp/texture/addressing", test_texture_addressing);
     g_test_add_func("/psp2-sgx-isp/texture/filtering", test_texture_filtering);
     g_test_add_func("/psp2-sgx-isp/texture/devkit-samples", test_texture_devkit_samples);
+    g_test_add_func("/psp2-sgx-isp/texture/raw-formats", test_texture_raw_formats);
+    g_test_add_func("/psp2-sgx-isp/texture/raw-fast", test_texture_raw_fast);
     return g_test_run();
 }

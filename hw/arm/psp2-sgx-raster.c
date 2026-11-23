@@ -72,14 +72,16 @@ static uint64_t texture_source_hash(const uint8_t *data, size_t size)
  * every frame and would otherwise be copied in on every read. Large textures only,
  * the least recently used replaced first, within SGX_TEXTURE_CACHE_BUDGET.
  */
+/* sampled: the software sampler's decode (sgx_texture_layout_sampled), which differs. */
 static struct SgxTextureCacheEntry *texture_cache_find(Psp2Sgx *s, const uint32_t words[4],
-                                                       uint64_t hash, size_t raw_bytes)
+                                                       uint64_t hash, size_t raw_bytes,
+                                                       bool sampled)
 {
     for (unsigned n = 0; n < SGX_TEXTURE_CACHE_ENTRIES; n++) {
         struct SgxTextureCacheEntry *e = &s->texture_cache[n];
 
         if (e->used && e->hash == hash && e->raw_bytes == raw_bytes &&
-            !memcmp(e->words, words, sizeof(e->words))) {
+            e->sampled == sampled && !memcmp(e->words, words, sizeof(e->words))) {
             return e;
         }
     }
@@ -88,7 +90,7 @@ static struct SgxTextureCacheEntry *texture_cache_find(Psp2Sgx *s, const uint32_
 
 static void texture_cache_insert(Psp2Sgx *s, const uint32_t words[4], uint64_t hash,
                                  size_t raw_bytes, const SgxTextureLayout *layout,
-                                 const uint8_t *texels, size_t decoded_bytes)
+                                 const uint8_t *texels, size_t decoded_bytes, bool sampled)
 {
     struct SgxTextureCacheEntry *slot;
     size_t total = decoded_bytes;
@@ -125,6 +127,7 @@ static void texture_cache_insert(Psp2Sgx *s, const uint32_t words[4], uint64_t h
         .raw_bytes = raw_bytes,
         .decoded_bytes = decoded_bytes,
         .layout = *layout,
+        .sampled = sampled,
         .texels = texels ? g_memdup2(texels, decoded_bytes) : NULL,
         .used = ++s->texture_cache_clock,
     };
@@ -182,7 +185,7 @@ static bool texture_resident(Psp2Sgx *s, const SgxTextureLayout *layout, uint64_
  * *resident set.
  */
 static uint8_t *texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayout *layout,
-                             uint64_t *content, bool *resident, Error **errp)
+                             uint64_t *content, bool *resident, bool sampled, Error **errp)
 {
     g_autofree uint8_t *data = NULL;
     struct SgxTextureCacheEntry *cached;
@@ -190,12 +193,13 @@ static uint8_t *texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayo
     uint64_t hash, identity;
     uint8_t *texels;
 
-    if (!sgx_texture_layout(words, layout, errp)) {
+    if (!(sampled ? sgx_texture_layout_sampled : sgx_texture_layout)(words, layout, errp)) {
         return NULL;
     }
     raw_bytes = layout->index_bytes + layout->palette_bytes;
     data = g_malloc(raw_bytes);
-    if (!raster_read(s, words[2], data, layout->index_bytes) ||
+    /* TEXADDR is word 2's bits 31..2; bits 1..0 are LODMIN's high bits (DevKit). */
+    if (!raster_read(s, words[2] & ~3u, data, layout->index_bytes) ||
         !raster_read(s, (words[3] & 0x3ffffff) << 6, data + layout->index_bytes,
                      layout->palette_bytes)) {
         error_setg(errp, "texture or palette read at %08x/%08x", words[2], words[3]);
@@ -222,7 +226,7 @@ static uint8_t *texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayo
     if (decoded_bytes >= SGX_TEXTURE_CACHE_MIN) {
         QEMU_LOCK_GUARD(&s->texture_lock);
 
-        cached = texture_cache_find(s, words, hash, raw_bytes);
+        cached = texture_cache_find(s, words, hash, raw_bytes, sampled);
         if (cached && cached->texels) {
             cached->used = ++s->texture_cache_clock;
             *layout = cached->layout;
@@ -235,12 +239,13 @@ static uint8_t *texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayo
         QEMU_LOCK_GUARD(&s->texture_lock);
 
         /* Seen before with these bytes: worth keeping now. */
-        cached = texture_cache_find(s, words, hash, raw_bytes);
+        cached = texture_cache_find(s, words, hash, raw_bytes, sampled);
         if (cached && !cached->texels) {
             *cached = (struct SgxTextureCacheEntry){ 0 };
-            texture_cache_insert(s, words, hash, raw_bytes, layout, texels, decoded_bytes);
+            texture_cache_insert(s, words, hash, raw_bytes, layout, texels, decoded_bytes,
+                                 sampled);
         } else if (!cached) {
-            texture_cache_insert(s, words, hash, raw_bytes, layout, NULL, 0);
+            texture_cache_insert(s, words, hash, raw_bytes, layout, NULL, 0, sampled);
         }
     }
     return texels;
@@ -249,7 +254,13 @@ static uint8_t *texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayo
 uint8_t *sgx_texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayout *layout,
                           uint64_t *content, Error **errp)
 {
-    return texture_load(s, words, layout, content, NULL, errp);
+    return texture_load(s, words, layout, content, NULL, false, errp);
+}
+
+uint8_t *sgx_texture_load_sampled(Psp2Sgx *s, const uint32_t words[4],
+                                  SgxTextureLayout *layout, Error **errp)
+{
+    return texture_load(s, words, layout, NULL, NULL, true, errp);
 }
 
 bool sgx_texture_load_borrowed(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayout *layout,
@@ -282,7 +293,7 @@ bool sgx_texture_load_borrowed(Psp2Sgx *s, const uint32_t words[4], SgxTextureLa
             return true;
         }
     }
-    texels = texture_load(s, words, layout, &hash, &resident, errp);
+    texels = texture_load(s, words, layout, &hash, &resident, false, errp);
     if (!texels && !resident) {
         return false;
     }

@@ -21,6 +21,13 @@ typedef struct SgxTexture {
     size_t level_offset[SGX_TEX_MAX_LEVELS];
     size_t face_bytes;                      /* decoded bytes of one face's chain */
     float bias;                             /* DOUTT0 DADJUST, in levels */
+    /*
+     * A raw byte format's lanes, fixed by its layout (sgx_tex_setup): what each reads and
+     * from which bits, so a sample converts through tables (psp2-sgx-tex.c tex_raw_fast).
+     */
+    bool raw_fast;
+    uint8_t raw_lane[4], raw_lo[4], raw_width[4];
+    float raw_const[4];
 } SgxTexture;
 
 typedef struct Psp2Sgx Psp2Sgx;
@@ -45,9 +52,12 @@ float sgx_tex_lod(const SgxTexture *t, float dudx, float dvdx, float dudy, float
 
 /*
  * A filtered sample at normalised coordinates, or a cube map direction, at level of
- * detail lod: red, green, blue and alpha as floats before the result conversion.
+ * detail lod, for result conversion fconv (sgx_tex_result): red, green, blue and alpha as
+ * floats before the conversion. An SGX_TEXTURE_RAW texture converts its texels for the
+ * query here, and for FCONV NONE returns its unconverted words as the floats' bits.
  */
-void sgx_tex_sample(const SgxTexture *t, const float coord[3], float lod, float rgba[4]);
+void sgx_tex_sample(const SgxTexture *t, const float coord[3], float lod, unsigned fconv,
+                    float rgba[4]);
 
 /* A cube map direction's face (+X, -X, +Y, -Y, +Z, -Z) and its coordinates there. */
 unsigned sgx_tex_cube_face(const float dir[3], float *s, float *t);

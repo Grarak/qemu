@@ -71,19 +71,34 @@ typedef enum SgxTextureFormat {
     SGX_TEXTURE_BC2,
     SGX_TEXTURE_BC3,
     SGX_TEXTURE_ETC1,               /* TEXFEXT TEXFORMAT 4, gxm's 0x84000000 */
+    /* RGTC (0x88-0x8b): red, or red and green; the signed ones decode to half floats. */
+    SGX_TEXTURE_UBC4,
+    SGX_TEXTURE_SBC4,
+    SGX_TEXTURE_UBC5,
+    SGX_TEXTURE_SBC5,
     /* A depth-stencil store sampled back; texels decode to F32 depth and stencil words. */
     SGX_TEXTURE_X8U24,
+    /*
+     * The software sampler's uncompressed formats (sgx_texture_layout_sampled): each texel
+     * decodes to its bits, zero-extended to 64, and a sample converts them for the query
+     * (psp2-sgx-tex.c). layout.code names the format.
+     */
+    SGX_TEXTURE_RAW,
 } SgxTextureFormat;
 
 /*
  * PDS_DOUTT0 UADDRMODE and VADDRMODE (GPU User's Guide): bit 0 mirrors, bit 1 clamps.
- * The border modes (4 to 7) are not modelled.
+ * The border modes (4 to 7) are the software sampler's (SgxTextureLayout border_side).
  */
 typedef enum {
     SGX_TEXTURE_ADDR_REPEAT = 0,
     SGX_TEXTURE_ADDR_MIRROR = 1,
     SGX_TEXTURE_ADDR_CLAMP = 2,
     SGX_TEXTURE_ADDR_MIRROR_CLAMP = 3,
+    SGX_TEXTURE_ADDR_REPEAT_IGNORE_BORDER = 4,
+    SGX_TEXTURE_ADDR_CLAMP_FULL_BORDER = 5,
+    SGX_TEXTURE_ADDR_CLAMP_IGNORE_BORDER = 6,
+    SGX_TEXTURE_ADDR_CLAMP_HALF_BORDER = 7,
 } SgxTextureAddr;
 
 typedef struct SgxTextureLayout {
@@ -111,7 +126,31 @@ typedef struct SgxTextureLayout {
     bool strided;
     /* A TEXFEXT block format under TEXTYPE LINEAR: blocks at the 4bpp texel address. */
     bool block_linear;
-    uint8_t swizzle1;       /* DOUTT3 SWIZ of a *_SWIZZLE1 format */
+    uint8_t swizzle1;       /* DOUTT3 SWIZ of a *_SWIZZLE1 or RAW format */
+    /* SGX_TEXTURE_RAW: TEXFEXT << 7 | TEXFORMAT, its texel bytes, NORM and GAMMA (w0 28:27). */
+    uint8_t code, texel_bytes;
+    bool norm;
+    uint8_t gamma_mode;
+    uint8_t lod_min;        /* LODMIN, w2 1:0 and w3 27:26: the lowest level sampled */
+    /*
+     * SGX_TEXTURE_RAW decoded from a palette (4 or 8 index bits) or from YUV (the code, 0x90
+     * to 0x92, under yuv_swizzle), each texel as the U8U8U8U8 word it names.
+     */
+    uint8_t palette_bits, yuv, yuv_swizzle;
+    /*
+     * An SGX_TEXTURE_RAW texture under a border address mode: its memory starts with the
+     * border block for side border_side (the larger side rounded up to a power of two) and
+     * the image follows image_offset bytes in. border_texels raw texels from the start
+     * decode after the image; the left and right edges step border_step texels a row.
+     */
+    unsigned border_side, border_texels, border_step;
+    size_t image_offset;
+    /*
+     * An SGX_TEXTURE_RAW texture of a block format (BC1-5, ETC1, PVRT): block_format's
+     * decode, kept as the bytes of code's texel (U8U8U8U8, U8/S8 for BC4, U8U8/S8S8 for BC5).
+     */
+    bool blocks;
+    SgxTextureFormat block_format;
     /*
      * The size the coordinates scale by, where it exceeds the decoded texels: a SWIZZLED
      * side of 8192 to 32768 addresses its first 4096 texels (DevKit). 0: width, height.
@@ -309,6 +348,12 @@ GArray *sgx_fragment_background(void);
  */
 bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
                         Error **errp);
+/*
+ * As sgx_texture_layout, for the software sampler: every uncompressed format, swizzle, NORM
+ * and gamma the DevKit measured becomes SGX_TEXTURE_RAW.
+ */
+bool sgx_texture_layout_sampled(const uint32_t words[4], SgxTextureLayout *layout,
+                                Error **errp);
 size_t sgx_texture_decoded_bytes(const SgxTextureLayout *layout);
 void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
                         const uint8_t *palette, uint8_t *rgba);
@@ -499,6 +544,12 @@ bool sgx_smp_decode(uint64_t insn, SgxSmpInsn *smp, Error **errp);
  */
 bool sgx_vec_test(uint64_t insn, const SgxVecRegisters *regs, unsigned *predicate,
                   bool *condition, Error **errp);
+
+/*
+ * A vector TESTMASK on the float ALU with the NUMMASK type: 1.0 or 0.0 to the destination's x
+ * as the test of its x lane holds. EPRED is the caller's.
+ */
+bool sgx_vec_testmask(uint64_t insn, SgxVecRegisters *regs, Error **errp);
 
 /* One lane of a decoded vector operand, as sgx_vec_execute() reads it. */
 bool sgx_vec_read(const SgxVecOperand *op, unsigned lane, const SgxVecRegisters *regs,

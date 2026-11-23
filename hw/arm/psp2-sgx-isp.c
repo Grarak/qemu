@@ -197,20 +197,34 @@ typedef struct Isp {
     unsigned generation;                /* the render's, never 0 */
 } Isp;
 
-/* Diagnostics: say what went wrong the first few times, not for every pixel. */
+/*
+ * Diagnostics: say what went wrong once for each distinct message, not for every pixel, and
+ * stop after 256 of them, so one draw's repeated failure leaves room for the others.
+ */
 static void G_GNUC_PRINTF(2, 3) isp_warn(Isp *isp, const char *fmt, ...)
 {
-    static unsigned reported;
+    static GMutex lock;
+    static GHashTable *seen;
+    static bool full;
+    g_autofree char *message = NULL;
     va_list ap;
 
-    if (qatomic_fetch_inc(&reported) >= 64) {
+    if (qatomic_read(&full)) {
         return;
     }
     va_start(ap, fmt);
-    fprintf(stderr, "psp2.sgx: software ISP: ");
-    vfprintf(stderr, fmt, ap);
-    fprintf(stderr, "\n");
+    message = g_strdup_vprintf(fmt, ap);
     va_end(ap);
+    g_mutex_lock(&lock);
+    if (!seen) {
+        seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    }
+    if (g_hash_table_size(seen) < 256 && !g_hash_table_contains(seen, message)) {
+        g_hash_table_add(seen, g_strdup(message));
+        qemu_log_mask(LOG_UNIMP, "psp2.sgx: software ISP: %s\n", message);
+    }
+    qatomic_set(&full, g_hash_table_size(seen) >= 256);
+    g_mutex_unlock(&lock);
 }
 
 bool psp2_sgx_vulkan;
@@ -953,7 +967,9 @@ static int isp_set_word(const IspDraw *d, unsigned use, unsigned *lanes)
 /*
  * Lane values of a set for quad pixel k: perspective-correct, the vertex values weighted
  * by 1/w, or linear in screen space. Lanes past the set's own are zero, as the host raster
- * iterates them; what the hardware iterates there is not known.
+ * iterates them, except the third lane of a texture coordinate (quantise) from a two-lane
+ * set, which is 1: a CUBE texture read with texture2D on the DevKit took (u, v, 1), face +Z
+ * at x = 16 + 16u in a 32x32 target. The other padding lanes were not measured.
  */
 static void isp_attribute(const Isp *isp, const IspQuad *q, unsigned k, const IspDraw *d,
                           unsigned use, unsigned lanes, bool perspective, bool quantise,
@@ -1008,6 +1024,9 @@ static void isp_attribute(const Isp *isp, const IspQuad *q, unsigned k, const Is
         }
         value[c] = perspective ? sum / (quantise ? isp_fp24(rhw) : rhw) : sum;
     }
+    if (quantise && set_lanes == 2 && lanes > 2) {
+        value[2] = 1;
+    }
 }
 
 /* Lanes into words: one F32 lane a word, or two F16 lanes, an odd last one alone. */
@@ -1058,6 +1077,16 @@ static bool isp_attributes(Isp *isp, IspQuad *q, const SgxPixelInputs *pixel,
         warned_pa = true;
         isp_warn(isp, "a pixel primary PDS program writes attributes with DOUTA or DOUTD; "
                  "on the DevKit most instances read stale words there, here zero");
+    }
+    /*
+     * DOUTU1 TEXTUREDEPENDENCY (bit 3) holds the
+     * task until its issued samples land. Without it the DevKit's program read stale words
+     * where the samples go; here they are there at once.
+     */
+    if (pixel->textures && !(pixel->doutu[1] & (1u << 3))) {
+        isp_warn(isp, "a pixel primary issues %u texture(s) without DOUTU TEXTUREDEPENDENCY; "
+                 "on the DevKit the program reads stale words for them, here the samples",
+                 pixel->textures);
     }
     for (unsigned i = 0; i < MIN(pixel->iterators, SGX_PIXEL_ITERATORS); i++) {
         const uint32_t douti = pixel->douti[i];
@@ -1135,7 +1164,7 @@ static bool isp_attributes(Isp *isp, IspQuad *q, const SgxPixelInputs *pixel,
                 float rgba[4];
                 uint32_t result[4] = { 0 };
 
-                sgx_tex_sample(tex, coord[k], lod, rgba);
+                sgx_tex_sample(tex, coord[k], lod, pixel->conversion[u], rgba);
                 sgx_tex_result(tex, rgba, pixel->conversion[u], result);
                 for (unsigned w = 0; w < count && at + w < SGX_NREG; w++) {
                     words[k][(at + w) * stride] = w < 4 ? result[w] : 0;

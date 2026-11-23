@@ -505,6 +505,7 @@ typedef struct Psp2Sgx {
         uint64_t hash;
         size_t raw_bytes, decoded_bytes;
         SgxTextureLayout layout;
+        bool sampled;               /* sgx_texture_load_sampled's decode */
         uint8_t *texels;
         uint64_t used;
     } texture_cache[SGX_TEXTURE_CACHE_ENTRIES];
@@ -856,6 +857,9 @@ Psp2SgxTexture sgx_host_texture(const SgxTextureLayout *layout, const uint8_t *t
 void sgx_texture_memo_clear(Psp2Sgx *s);
 uint8_t *sgx_texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayout *layout,
                           uint64_t *content, Error **errp);
+/* As sgx_texture_load, in the software sampler's layout (sgx_texture_layout_sampled). */
+uint8_t *sgx_texture_load_sampled(Psp2Sgx *s, const uint32_t words[4],
+                                  SgxTextureLayout *layout, Error **errp);
 
 #include "psp2-sgx-isp.h"
 

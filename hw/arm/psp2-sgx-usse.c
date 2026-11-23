@@ -642,7 +642,7 @@ static void sgx_smp_finish(Psp2Sgx *s, SgxThread *t, const SgxSmpRead *read, flo
     } else if (read->smp.lod_mode == 2) {
         lod = read->lod_source + read->texture->bias;
     }
-    sgx_tex_sample(read->texture, read->coord, lod, rgba);
+    sgx_tex_sample(read->texture, read->coord, lod, read->smp.f32 ? 3 : 2, rgba);
     count = sgx_tex_result(read->texture, rgba, read->smp.f32 ? 3 : 2, words);
     for (unsigned k = 0; k < count; k++) {
         const unsigned n = read->smp.dest + k;
@@ -935,6 +935,28 @@ static uint32_t sgx_lane16(unsigned op, uint32_t a, uint32_t b)
     case 7: case 10: return (a - b) & 0xffff;
     default: return (a * b) & 0xffff;
     }
+}
+
+/* A vector TESTMASK: the float ALU's NUMMASK form (sgx_vec_testmask()) under EPRED. */
+static bool sgx_vtstmsk(Psp2Sgx *s, SgxThread *t, uint64_t i)
+{
+    SgxVecRegisters regs;
+    Error *err = NULL;
+    int take = sgx_pred(t, F(i, 58, 56), true);
+
+    if (take <= 0) {
+        return take == 0 || sgx_stop(s, t, "predicate pn", i);
+    }
+    if (F(i, 19, 18)) {
+        return sgx_stop(s, t, "integer or bitwise test mask", i);
+    }
+    regs = sgx_vec_registers(s, t);
+    if (!sgx_vec_testmask(i, &regs, &err)) {
+        sgx_stop(s, t, error_get_pretty(err), i);
+        error_free(err);
+        return false;
+    }
+    return true;
 }
 
 static bool sgx_vtst(Psp2Sgx *s, SgxThread *t, uint64_t i)
@@ -2042,6 +2064,9 @@ void sgx_step_insn(Psp2Sgx *s, SgxThread *t, uint64_t insn)
         break;
     case 0x09:
         sgx_vtst(s, t, insn);
+        break;
+    case 0x0f:
+        sgx_vtstmsk(s, t, insn);
         break;
     case 0x0a ... 0x0e:
         sgx_vbw(s, t, insn);

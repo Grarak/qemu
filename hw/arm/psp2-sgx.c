@@ -316,14 +316,13 @@ static SgxTexture *sgx_tex_find(Psp2Sgx *s, GHashTable *table, const uint32_t wo
                                 Error **errp)
 {
     SgxTexture *t = g_hash_table_lookup(table, words);
-    uint64_t content;
 
     if (t) {
         return t;
     }
     t = g_new0(SgxTexture, 1);
     memcpy(t->words, words, sizeof(t->words));
-    t->texels = sgx_texture_load(s, words, &t->layout, &content, errp);
+    t->texels = sgx_texture_load_sampled(s, words, &t->layout, errp);
     if (!t->texels) {
         g_free(t);
         return NULL;
