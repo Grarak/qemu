@@ -1691,6 +1691,7 @@ typedef struct Psp2Pervasive {
     uint32_t usb_vbus;
     uint32_t usb_vbus_irq_status;
     qemu_irq usb_vbus_irq[PSP2_USB_PORTS];
+    uint32_t usb_cable;         /* ports with a cable supplying VBUS; configuration */
     qemu_irq mailbox_irq[PSP2_MAILBOX_SLOTS];
     bool mailbox_level;     /* the mailbox interrupt into Venezia */
     uint32_t vnzwin[PSP2_VNZWIN_WORDS];     /* ScePervasive2Reg +0x300..+0x400 */
@@ -1832,6 +1833,25 @@ void psp2_io_set_msif_present(bool present)
     }
 }
 
+/*
+ * A USB cable supplies VBUS: +0xf50 bit n follows it, and udcd's VBUS handler
+ * (udcd.skprx 0x81006870) takes +0xf54 bit 4n as an insertion and bit 4n + 1
+ * as a removal.  A cable present from power-on stays set through reset
+ * without a latch; udcd's activation then finds VBUS and starts the port.
+ */
+void psp2_io_set_usb_cable(unsigned port, bool present)
+{
+    Psp2Pervasive *p = psp2_pervasive;
+
+    if (!p || port >= PSP2_USB_PORTS || !!(p->usb_cable & (1u << port)) == present) {
+        return;
+    }
+    p->usb_cable ^= 1u << port;
+    p->usb_vbus = p->usb_cable;
+    p->usb_vbus_irq_status |= 1u << (port * 4 + !present);
+    psp2_usb_phy_update(p);
+}
+
 static void psp2_pervasive2_write(void *opaque, hwaddr addr,
                                   uint64_t value, unsigned size)
 {
@@ -1880,7 +1900,7 @@ static void psp2_usb_phy_reset(void *opaque)
     p->regs[PSP2_USB_POWER / 4] = 0;
     p->usb_ready = 0;
     p->usb_irq_status = 0;
-    p->usb_vbus = 0;
+    p->usb_vbus = p->usb_cable;
     p->usb_vbus_irq_status = 0;
     psp2_usb_phy_update(p);
     psp2_msif_set_enabled(false);

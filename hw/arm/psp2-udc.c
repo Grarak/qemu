@@ -87,6 +87,8 @@ struct Psp2UdcState {
 
     uint32_t bus;
     bool held_in_reset;
+    bool ready;                 /* USB_Ready given since the last reset */
+    bool setup_fin;             /* Setup_Fin given since the last SETUP */
     uint32_t regs[PSP2_UDC_REG_WORDS];
     uint8_t fifo[PSP2_UDC_ENDPOINTS * PSP2_UDC_FIFO_SIZE];
     uint16_t fifo_len[PSP2_UDC_ENDPOINTS];
@@ -222,7 +224,8 @@ static void psp2_udc_command(Psp2UdcState *s, uint32_t value)
     status = psp2_udc_reg(s, UDC2_EP_STS(ep));
 
     switch (command) {
-    case 0x1: /* Setup_Fin */
+    case 0x1: /* Setup_Fin: lets the status stage complete */
+        s->setup_fin = true;
         break;
     case 0x2: /* Set_DATA0 */
         *status &= ~UDC2_EP_TOGGLE_MASK;
@@ -260,9 +263,10 @@ static void psp2_udc_command(Psp2UdcState *s, uint32_t value)
             psp2_udc_fifo_clear(s, n);
         }
         break;
-    case 0xa: /* USB_Ready */
+    case 0xa: /* USB_Ready: pulls DP up, so a host sees the device connect */
         s->regs[UDC2_ADR >> 2] &= ~((7u << 8) | 0x7f);
         s->regs[UDC2_ADR >> 2] |= UDC2_ADR_DEFAULT;
+        s->ready = true;
         break;
     case 0xb: /* Setup_Received */
         *status &= ~(1u << 15); /* ep0_mask */
@@ -359,6 +363,14 @@ static void psp2_udc_dma_complete(Psp2UdcState *s, unsigned ep,
     psp2_udc_sync_summary(s);
 }
 
+/* Whether @length bytes for OUT endpoint @ep end with a short or zero-length packet. */
+static bool psp2_udc_short_packet(Psp2UdcState *s, unsigned ep, size_t length)
+{
+    uint32_t max_packet = s->regs[UDC2_EP_MSZ(ep) >> 2] & 0x7ff;
+
+    return !length || (max_packet && length % max_packet);
+}
+
 /*
  * Move one host transaction through the descriptor chain prepared by
  * udcd.skprx.  The driver uses four little-endian words per descriptor:
@@ -428,7 +440,13 @@ static int psp2_udc_dma_transfer(Psp2UdcState *s, unsigned ep, bool device_in,
     }
 
     s->regs[UDC_DMA_ACTUAL(ep) >> 2] += moved;
-    if (s->regs[UDC_DMA_ACTUAL(ep) >> 2] >= total) {
+    /*
+     * A transfer ends when its buffers are full or, receiving, at a short or
+     * zero-length packet (USB 2.0 5.3.2); udcd then takes the byte count from
+     * +0x28 (udcd.skprx 0x81005a1c).
+     */
+    if (s->regs[UDC_DMA_ACTUAL(ep) >> 2] >= total ||
+        (!device_in && psp2_udc_short_packet(s, ep, length))) {
         psp2_udc_dma_complete(s, ep, UDC_DMA_STATUS_COMPLETE);
     }
     return moved;
@@ -477,6 +495,13 @@ void psp2_udc_host_bus_reset(unsigned bus, bool asserted, bool high_speed)
     psp2_udc_sync_summary(s);
 }
 
+bool psp2_udc_host_connected(unsigned bus)
+{
+    Psp2UdcState *s = psp2_udc_host_controller(bus);
+
+    return s && s->ready;
+}
+
 int psp2_udc_host_setup(unsigned bus, const uint8_t setup[8])
 {
     Psp2UdcState *s = psp2_udc_host_controller(bus);
@@ -485,6 +510,7 @@ int psp2_udc_host_setup(unsigned bus, const uint8_t setup[8])
         return -ENODEV;
     }
     psp2_udc_fifo_clear(s, 0);
+    s->setup_fin = false;
     s->regs[UDC2_BRQ >> 2] = lduw_le_p(setup);
     s->regs[UDC2_WVL >> 2] = lduw_le_p(setup + 2);
     s->regs[UDC2_WIDX >> 2] = lduw_le_p(setup + 4);
@@ -495,6 +521,37 @@ int psp2_udc_host_setup(unsigned bus, const uint8_t setup[8])
     s->regs[UDC2_INT >> 2] |= 1u << 0;
     psp2_udc_sync_summary(s);
     return 0;
+}
+
+static bool psp2_udc_stalled(Psp2UdcState *s, unsigned ep)
+{
+    return (s->regs[UDC2_EP_STS(ep) >> 2] & UDC2_EP_STATUS_MASK) ==
+           UDC2_EP_STATUS_STALL;
+}
+
+/* A SETUP that the driver has not yet taken with Setup_Received. */
+static bool psp2_udc_setup_pending(Psp2UdcState *s)
+{
+    return s->regs[UDC2_EP_STS(0) >> 2] & (1u << 15);
+}
+
+/*
+ * An endpoint the driver set to direct access (EPx_Status bus_sel, bit 14)
+ * moves data only through the DMA bridge, so it NAKs while no transfer is
+ * armed.  udcd sets bus_sel on every endpoint but EP0 (udcd.skprx 0x81006370).
+ */
+static int psp2_udc_direct_transfer(Psp2UdcState *s, unsigned ep, bool device_in,
+                                    uint8_t *data, size_t length)
+{
+    if (psp2_udc_stalled(s, ep)) {
+        return -EPIPE;
+    }
+    return psp2_udc_dma_transfer(s, ep, device_in, data, length);
+}
+
+static bool psp2_udc_direct_access(Psp2UdcState *s, unsigned ep)
+{
+    return ep && (s->regs[UDC2_EP_STS(ep) >> 2] & (1u << 14));
 }
 
 int psp2_udc_host_out(unsigned bus, unsigned ep, const uint8_t *data,
@@ -508,8 +565,8 @@ int psp2_udc_host_out(unsigned bus, unsigned ep, const uint8_t *data,
     if (!s || ep >= PSP2_UDC_ENDPOINTS) {
         return -ENODEV;
     }
-    if (ep && psp2_udc_dma_active(s, ep)) {
-        return psp2_udc_dma_transfer(s, ep, false, (uint8_t *)data, length);
+    if (psp2_udc_direct_access(s, ep)) {
+        return psp2_udc_direct_transfer(s, ep, false, (uint8_t *)data, length);
     }
     fifo = &s->fifo[ep * PSP2_UDC_FIFO_SIZE];
     amount = MIN(length, (size_t)PSP2_UDC_FIFO_SIZE - s->fifo_len[ep]);
@@ -542,8 +599,23 @@ int psp2_udc_host_in(unsigned bus, unsigned ep, uint8_t *data,
     if (!s || ep >= PSP2_UDC_ENDPOINTS) {
         return -ENODEV;
     }
-    if (ep && psp2_udc_dma_active(s, ep)) {
-        return psp2_udc_dma_transfer(s, ep, true, data, length);
+    if (psp2_udc_direct_access(s, ep)) {
+        return psp2_udc_direct_transfer(s, ep, true, data, length);
+    }
+    if (ep == 0) {
+        if (psp2_udc_stalled(s, 0)) {
+            return -EPIPE;
+        }
+        /*
+         * The IN token NAKs until the driver has finished a packet: a full
+         * FIFO, EP_EOP or EP_TX_0DATA.  udcd writes a data stage's first packet
+         * when the request is queued (udcd.skprx 0x81007ebc) and each further
+         * one on i_ep0, which reading a packet raises.
+         */
+        if (psp2_udc_setup_pending(s) ||
+            !(s->regs[UDC2_EP_MSZ(0) >> 2] & (UDC2_EP_DSET | UDC2_EP_TX_ZERO))) {
+            return -EAGAIN;
+        }
     }
     fifo = &s->fifo[ep * PSP2_UDC_FIFO_SIZE];
     amount = MIN(length, (size_t)s->fifo_len[ep]);
@@ -564,14 +636,34 @@ int psp2_udc_host_in(unsigned bus, unsigned ep, uint8_t *data,
     return amount;
 }
 
-void psp2_udc_host_status(unsigned bus)
+int psp2_udc_host_status(unsigned bus)
 {
     Psp2UdcState *s = psp2_udc_host_controller(bus);
 
-    if (s) {
-        s->regs[UDC2_INT >> 2] |= 1u << 2;
-        psp2_udc_sync_summary(s);
+    if (!s) {
+        return -ENODEV;
     }
+    if (psp2_udc_stalled(s, 0)) {
+        return -EPIPE;
+    }
+    if (psp2_udc_setup_pending(s)) {
+        return -EAGAIN;
+    }
+    /*
+     * UDC2 NAKs the status stage until the driver answers the request with
+     * Setup_Fin, and reports each NAK as i_status_nak (INT bit 1); udcd uses
+     * that interrupt to finish requests that carry no data stage
+     * (udcd.skprx 0x810076d0, INT bit 1).  Only once Setup_Fin has been given
+     * does the handshake go through and raise i_status (INT bit 2).
+     */
+    if (!s->setup_fin) {
+        s->regs[UDC2_INT >> 2] |= 1u << 1;
+        psp2_udc_sync_summary(s);
+        return -EAGAIN;
+    }
+    s->regs[UDC2_INT >> 2] |= 1u << 2;
+    psp2_udc_sync_summary(s);
+    return 0;
 }
 
 static uint64_t psp2_udc_read(void *opaque, hwaddr offset, unsigned size)
@@ -742,6 +834,8 @@ static void psp2_udc_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->fifo, 0, sizeof(s->fifo));
     memset(s->fifo_len, 0, sizeof(s->fifo_len));
+    s->ready = false;
+    s->setup_fin = false;
     s->regs[UDC2_ADR >> 2] = UDC2_ADR_SPEED_FS;
     s->regs[UDC2_FRM >> 2] = 2u << 12; /* frame state: Lost */
     s->regs[UDC2_EP_MSZ(0) >> 2] = 0x40;
@@ -783,11 +877,13 @@ static void psp2_udc_realize(DeviceState *dev, Error **errp)
 
 static const VMStateDescription vmstate_psp2_udc = {
     .name = "psp2.udc",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(bus, Psp2UdcState),
         VMSTATE_BOOL(held_in_reset, Psp2UdcState),
+        VMSTATE_BOOL_V(ready, Psp2UdcState, 2),
+        VMSTATE_BOOL_V(setup_fin, Psp2UdcState, 2),
         VMSTATE_UINT32_ARRAY(regs, Psp2UdcState, PSP2_UDC_REG_WORDS),
         VMSTATE_BUFFER(fifo, Psp2UdcState),
         VMSTATE_UINT16_ARRAY(fifo_len, Psp2UdcState, PSP2_UDC_ENDPOINTS),

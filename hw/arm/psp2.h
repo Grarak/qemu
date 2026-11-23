@@ -113,13 +113,32 @@ void psp2_add_msif(MemoryRegion *sysmem, qemu_irq ins_irq, qemu_irq smshc_irq,
 /* Toshiba UDC2 cores at Kermit's two USB device-controller ports. */
 void psp2_add_udcs(MemoryRegion *sysmem, qemu_irq *pic);
 void psp2_udc_set_reset(unsigned bus, bool asserted);
+/*
+ * The cable side of UDC bus @bus, for an HLE USB host.
+ * psp2_udc_host_connected() is true once the driver has pulled DP up with
+ * USB_Ready.  psp2_udc_host_in() and psp2_udc_host_out() move data through
+ * endpoint @ep: on EP0 one packet of the FIFO, on a direct-access endpoint
+ * the armed DMA transfer, IN up to @length bytes and OUT @length bytes that
+ * end the transfer with a short or zero-length packet unless they are a whole
+ * number of packets.  psp2_udc_host_status() runs a control transfer's status
+ * stage.  They return the bytes moved (0 for the status stage), -EAGAIN while
+ * the endpoint would NAK and -EPIPE while it is stalled or points the other way.
+ */
+bool psp2_udc_host_connected(unsigned bus);
 void psp2_udc_host_bus_reset(unsigned bus, bool asserted, bool high_speed);
 int psp2_udc_host_setup(unsigned bus, const uint8_t setup[8]);
 int psp2_udc_host_out(unsigned bus, unsigned ep, const uint8_t *data,
                       size_t length);
 int psp2_udc_host_in(unsigned bus, unsigned ep, uint8_t *data,
                      size_t length);
-void psp2_udc_host_status(unsigned bus);
+int psp2_udc_host_status(unsigned bus);
+/* A cable on USB port @port: ScePervasive2 reports its VBUS. */
+void psp2_io_set_usb_cable(unsigned port, bool present);
+/*
+ * An HLE PC USB host on UDC bus @bus (psp2-usb-host.c): it plugs in the cable,
+ * enumerates the device and carries its bulk endpoints to and from @chr.
+ */
+void psp2_add_usb_host(unsigned bus, Chardev *chr);
 /* IFTU0/1 with their control blocks, the IFTU2 blitter and DSI0. */
 void psp2_add_display(MemoryRegion *sysmem, qemu_irq *pic);
 /* DMAC0..DMAC5 and the DMAC5 key ring. */
