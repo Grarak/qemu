@@ -36,9 +36,6 @@
 #include "crypto/aes.h"
 #include "crypto/hash.h"
 #include "crypto/hmac.h"
-#ifdef CONFIG_GCRYPT
-#include <gcrypt.h>
-#endif
 
 #include "psp2.h"
 
@@ -99,7 +96,9 @@
 #define MAIKA_BM_FILL       0x34
 
 #define MAIKA_BM_FUNC_COPY  0x00
+#define MAIKA_BM_FUNC_AES_ECB_ENC 0x01
 #define MAIKA_BM_FUNC_AES_ECB_DEC 0x02
+#define MAIKA_BM_FUNC_AES_CBC_ENC 0x09
 #define MAIKA_BM_FUNC_AES_CBC_DEC 0x0a
 #define MAIKA_BM_FUNC_SET   0x0c
 #define MAIKA_BM_FUNC_SHA256 0x13
@@ -165,6 +164,59 @@ struct Psp2Maika {
 
 static void psp2_maika_arm2cry(Psp2Maika *s, unsigned n);
 
+/* r = a * b mod m by double-and-add; a and b may be any n-limb values. */
+static void psp2_maika_bignum_mulmod(uint32_t *r, const uint32_t *a,
+                                     const uint32_t *b, const uint32_t *m,
+                                     unsigned n)
+{
+    uint32_t acc[0x40] = { 0 }, x[0x40], y[0x40];
+
+    memcpy(x, a, n * 4);
+    memcpy(y, b, n * 4);
+    for (int bit = n * 32 - 1; bit >= 0; bit--) {
+        for (int step = 0; step < 2; step++) {
+            /* step 0: acc = 2 * acc; step 1: acc += y if the bit is set */
+            const uint32_t *add = step ? y : acc;
+            uint64_t carry = 0;
+            bool ge;
+
+            if (step && !(x[bit / 32] & (1u << (bit % 32)))) {
+                continue;
+            }
+            for (unsigned i = 0; i < n; i++) {
+                carry += (uint64_t)acc[i] + add[i];
+                acc[i] = carry;
+                carry >>= 32;
+            }
+            /* acc < m before, and the addend is < 2^(32n), so the sum can
+             * need more than one subtraction only when y >= m. */
+            for (;;) {
+                ge = carry != 0;
+                if (!ge) {
+                    ge = true;
+                    for (int i = n - 1; i >= 0; i--) {
+                        if (acc[i] != m[i]) {
+                            ge = acc[i] > m[i];
+                            break;
+                        }
+                    }
+                }
+                if (!ge) {
+                    break;
+                }
+                int64_t borrow = 0;
+                for (unsigned i = 0; i < n; i++) {
+                    borrow += (int64_t)acc[i] - m[i];
+                    acc[i] = borrow;
+                    borrow >>= 32;
+                }
+                carry += borrow;
+            }
+        }
+    }
+    memcpy(r, acc, n * 4);
+}
+
 static void psp2_maika_bignum_powmod(Psp2Maika *s, uint32_t exponent)
 {
     unsigned mod_words = (s->bignum_cmd & 0x03fc0000) >> 18;
@@ -177,56 +229,35 @@ static void psp2_maika_bignum_powmod(Psp2Maika *s, uint32_t exponent)
         return;
     }
 
-#ifdef CONFIG_GCRYPT
-    uint8_t sig[0x100], modulus[0x100], result[0x100] = { 0 };
-    gcry_mpi_t a = NULL, e = NULL, m = NULL, r = NULL;
-    size_t actual = 0;
-    gcry_error_t error;
+    /*
+     * Self-contained so that the result does not depend on which crypto
+     * library the host build found: without one, every SELF signature check
+     * failed and secure_kernel answered 0x8016.  Operands are little-endian
+     * 32-bit limbs, as the registers hold them.
+     */
+    uint32_t base[0x40], mod[0x40], result[0x40] = { 1 };
+    bool mod_nonzero = false;
 
-    memcpy(sig, (uint8_t *)s->bignum + 0x108, bytes);
-    memcpy(modulus, (uint8_t *)s->bignum + 0x400, bytes);
-    for (size_t i = 0; i < bytes / 2; i++) {
-        uint8_t t = sig[i];
-        sig[i] = sig[bytes - 1 - i];
-        sig[bytes - 1 - i] = t;
-        t = modulus[i];
-        modulus[i] = modulus[bytes - 1 - i];
-        modulus[bytes - 1 - i] = t;
+    for (unsigned i = 0; i < mod_words; i++) {
+        base[i] = s->bignum[0x108 / 4 + i];
+        mod[i] = s->bignum[0x400 / 4 + i];
+        mod_nonzero |= mod[i] != 0;
     }
-    error = gcry_mpi_scan(&a, GCRYMPI_FMT_USG, sig, bytes, NULL);
-    error |= gcry_mpi_scan(&m, GCRYMPI_FMT_USG, modulus, bytes, NULL);
-    e = gcry_mpi_set_ui(NULL, exponent);
-    r = gcry_mpi_new(bytes * 8);
-    if (error || !a || !e || !m || !r) {
+    if (!mod_nonzero) {
         s->bignum_status = 0x02000000;
-        goto out;
+        return;
     }
-    gcry_mpi_powm(r, a, e, m);
-    error = gcry_mpi_print(GCRYMPI_FMT_USG, result, bytes, &actual, r);
-    if (error || actual > bytes) {
-        s->bignum_status = 0x02000000;
-        goto out;
-    }
-    if (actual < bytes) {
-        memmove(result + bytes - actual, result, actual);
-        memset(result, 0, bytes - actual);
-    }
-    for (size_t i = 0; i < bytes / 2; i++) {
-        uint8_t t = result[i];
-        result[i] = result[bytes - 1 - i];
-        result[bytes - 1 - i] = t;
+    /* Reduce 1 and the base below m, then left-to-right square and multiply. */
+    psp2_maika_bignum_mulmod(base, base, result, mod, mod_words);
+    psp2_maika_bignum_mulmod(result, result, result, mod, mod_words);
+    for (int bit = 31; bit >= 0; bit--) {
+        psp2_maika_bignum_mulmod(result, result, result, mod, mod_words);
+        if (exponent & (1u << bit)) {
+            psp2_maika_bignum_mulmod(result, result, base, mod, mod_words);
+        }
     }
     memcpy((uint8_t *)s->bignum + 0x508, result, bytes);
     s->bignum_status = mod_words << 16;
-
-out:
-    gcry_mpi_release(a);
-    gcry_mpi_release(e);
-    gcry_mpi_release(m);
-    gcry_mpi_release(r);
-#else
-    s->bignum_status = 0x02000000;
-#endif
 }
 
 static bool psp2_maika_bigmac_transfer(Psp2Maika *s, unsigned channel)
@@ -344,8 +375,12 @@ static bool psp2_maika_bigmac_transfer(Psp2Maika *s, unsigned channel)
                psp2_cmep_dma_write(s->cmep, iv_addr, iv, sizeof(iv));
     }
 
-    if (op == MAIKA_BM_FUNC_AES_ECB_DEC || op == MAIKA_BM_FUNC_AES_CBC_DEC) {
-        bool cbc = op == MAIKA_BM_FUNC_AES_CBC_DEC;
+    if (op == MAIKA_BM_FUNC_AES_ECB_ENC || op == MAIKA_BM_FUNC_AES_ECB_DEC ||
+        op == MAIKA_BM_FUNC_AES_CBC_ENC || op == MAIKA_BM_FUNC_AES_CBC_DEC) {
+        bool decrypt = op == MAIKA_BM_FUNC_AES_ECB_DEC ||
+                       op == MAIKA_BM_FUNC_AES_CBC_DEC;
+        bool cbc = op == MAIKA_BM_FUNC_AES_CBC_ENC ||
+                   op == MAIKA_BM_FUNC_AES_CBC_DEC;
         uint32_t iv_addr = s->bigmac[base + 0x14 / 4];
         size_t key_len = 8 + 8 * ((cmd & 0x300) >> 8);
         unsigned key_base = (0x200 + channel * 0x80) / 4;
@@ -365,15 +400,31 @@ static bool psp2_maika_bigmac_transfer(Psp2Maika *s, unsigned channel)
         if (!psp2_cmep_dma_read(s->cmep, src, crypt, left)) {
             return false;
         }
-        AES_set_decrypt_key(key, key_len * 8, &aes);
+        if (decrypt) {
+            AES_set_decrypt_key(key, key_len * 8, &aes);
+        } else {
+            AES_set_encrypt_key(key, key_len * 8, &aes);
+        }
         for (uint32_t off = 0; off < left; off += 16) {
-            memcpy(previous, crypt + off, sizeof(previous));
-            AES_decrypt(crypt + off, crypt + off, &aes);
-            if (cbc) {
-                for (unsigned i = 0; i < sizeof(iv); i++) {
-                    crypt[off + i] ^= iv[i];
+            if (decrypt) {
+                memcpy(previous, crypt + off, sizeof(previous));
+                AES_decrypt(crypt + off, crypt + off, &aes);
+                if (cbc) {
+                    for (unsigned i = 0; i < sizeof(iv); i++) {
+                        crypt[off + i] ^= iv[i];
+                    }
+                    memcpy(iv, previous, sizeof(iv));
                 }
-                memcpy(iv, previous, sizeof(iv));
+            } else {
+                if (cbc) {
+                    for (unsigned i = 0; i < sizeof(iv); i++) {
+                        crypt[off + i] ^= iv[i];
+                    }
+                }
+                AES_encrypt(crypt + off, crypt + off, &aes);
+                if (cbc) {
+                    memcpy(iv, crypt + off, sizeof(iv));
+                }
             }
         }
         return psp2_cmep_dma_write(s->cmep, dst, crypt, left) &&
