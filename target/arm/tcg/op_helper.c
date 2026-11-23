@@ -25,10 +25,32 @@
 #include "cpu-features.h"
 #include "accel/tcg/cpu-loop.h"
 #include "accel/tcg/probe.h"
+#include "system/tcg.h"
 #include "cpregs.h"
+#include "trace.h"
+#ifndef CONFIG_USER_ONLY
+#include "hw/core/boards.h"
+#endif
 
 #define SIGNBIT (uint32_t)0x80000000
 #define SIGNBIT64 ((uint64_t)1 << 63)
+/*
+ * Under the psp2 rules the -smp CPUs keep executing a WFE instead of halting in
+ * it (psp2_wfe_spin()).  CPUs added beside them, such as the DevKit CP board's
+ * ARM1176, still halt.
+ */
+static bool psp2_wfe_spins(CPUState *cs)
+{
+    if (g_once_init_enter(cached)) {
+        g_once_init_leave(cached, g_getenv(name) ? 2 : 1);
+    }
+#ifdef CONFIG_USER_ONLY
+    return false;
+#else
+    return psp2_tcg_rules_enabled() && qemu_tcg_mttcg_enabled() &&
+           cs->cpu_index < current_machine->smp.cpus;
+#endif
+}
 
 int exception_target_el(CPUARMState *env)
 {
@@ -385,6 +407,14 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
     uint32_t excp;
     int target_el = check_wfx_trap(env, false, &excp);
 
+    /* A debugger single-step must return control after the WFI instruction;
+     * otherwise the halt path waits for an interrupt before the step can be
+     * reported.  The delayed PSP2 MTTCG prefix uses this same architectural
+     * single-step exit to hand turns between the four cores. */
+    if (cpu_single_stepping(cs)) {
+        return;
+    }
+
     if (cpu_has_work(cs)) {
         /* Don't bother to go into our "low power state" if
          * we would just wake up immediately.
@@ -611,6 +641,10 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
     int target_el;
 
     if (qatomic_xchg(&env->event_register, false)) {
+        return;
+    }
+
+    if (psp2_wfe_spins(cs)) {
         return;
     }
 

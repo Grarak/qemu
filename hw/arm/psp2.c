@@ -246,9 +246,15 @@ static void psp2_init(MachineState *machine)
     uint8_t kbl_param[0x200];
     int n;
 
-    if (tcg_enabled() && qemu_tcg_mttcg_enabled()) {
-        error_report("psp2: MTTCG is unsupported; use -accel tcg,thread=single "
-                     "-icount shift=0,sleep=off");
+    /* The single-threaded icount scheduler remains the supported deterministic
+     * path.  Keep MTTCG available for experiments, but require an explicit opt-in:
+     * the Vita devices below share state which was originally designed to be
+     * serialized at the guest barrier. */
+    if (tcg_enabled() && qemu_tcg_mttcg_enabled() &&
+        !g_getenv("PSP2_EXPERIMENTAL_MTTCG")) {
+        error_report("psp2: MTTCG requires PSP2_EXPERIMENTAL_MTTCG=1; use "
+                     "-accel tcg,thread=single -icount shift=0,sleep=off for "
+                     "the deterministic path");
         exit(1);
     }
     if (machine->smp.cpus != PSP2_NCPUS) {

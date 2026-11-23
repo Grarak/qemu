@@ -239,6 +239,21 @@ static bool psp2_maika_bigmac_transfer(Psp2Maika *s, unsigned channel)
     uint32_t op = cmd & 0x7f;
     uint8_t buf[4096];
 
+    /* The secure scheduler uses one small shared context for both SELF
+     * authentication and UpdateMgr's 0x60002/0x70002 calls.  Keep an opt-in
+     * view of that wire command so a missing secure-service response can be
+     * diagnosed without tracing every MeP instruction. */
+    if (getenv("PSP2_BIGMAC_TRACE") &&
+        (src == 0x40219300 || src == 0x402194c0) && left <= 0x190) {
+        uint32_t words[4] = { 0 };
+
+        address_space_read(&address_space_memory, src,
+                           MEMTXATTRS_UNSPECIFIED, words, sizeof(words));
+        fprintf(stderr, "psp2.maika: context transfer src=%08x dst=%08x "
+                "len=%x cmd=%08x words=%08x,%08x,%08x,%08x\n",
+                src, dst, left, cmd, words[0], words[1], words[2], words[3]);
+    }
+
     if (!s->cmep) {
         return false;
     }
@@ -650,6 +665,25 @@ static void psp2_maika_write(void *opaque, hwaddr addr, uint64_t value, unsigned
     unsigned dev = addr / MAIKA_DEV_SIZE;
     hwaddr off = addr % MAIKA_DEV_SIZE;
     uint32_t v = value;
+
+    /* Secure-module calls pass a physical request buffer through Arm2Cry1.
+     * This opt-in dump makes the service command visible while leaving the
+     * normal mailbox path untouched. */
+    if (getenv("PSP2_SM_REQUEST_TRACE") && !port->from_cmep &&
+        off == MAIKA_ARM2CRY + 4 && (v & 1) && (v & ~3u) >= 0x40200000 &&
+        (v & ~3u) < 0x50000000) {
+        uint32_t words[16] = { 0 };
+        hwaddr pa = v & ~3u;
+
+        address_space_read(&address_space_memory, pa,
+                           MEMTXATTRS_UNSPECIFIED, words, sizeof(words));
+        fprintf(stderr, "psp2.maika: secure request pa=%08" HWADDR_PRIx
+                " words=", pa);
+        for (unsigned i = 0; i < ARRAY_SIZE(words); i++) {
+            fprintf(stderr, "%s%08x", i ? "," : "", words[i]);
+        }
+        fputc('\n', stderr);
+    }
 
     if (port->from_cmep && s->cmep) {
         qemu_log_mask(LOG_UNIMP, "psp2.maika: cmep write e%03x+0x%03"
