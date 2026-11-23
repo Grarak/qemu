@@ -341,17 +341,17 @@ uint32_t sgx_event_sideband(Psp2Sgx *s, uint32_t bank)
  * A host kick runs the event program of the core it is written to. Which input bits it presents
  * is not established: the first kick (EVENT_KICK2, once, from gpu_es4's SGX start)
  * runs a boot program that ignores them; EVENT_KICK, after every kernel CCB command, is given
- * SWEVENT, which core 0's dispatcher sends to the microkernel's general handler.
+ * SWEVENT, which core 0's dispatcher sends to the microkernel's general handler. On the DevKit
+ * a core-0 KICK2 presented IR0 = 0x10000 and IR1 = 0, and a KICK
+ * IR0 = 0 and IR1 = 0x40.
  */
-static void sgx_kick(Psp2Sgx *s, unsigned core, uint32_t ir1)
+static void sgx_kick(Psp2Sgx *s, unsigned core, uint32_t ir0, uint32_t ir1)
 {
     unsigned bank = SGX_CORE_BANK(core);
 
-    TRACE(s, "SGX kick core %u IR1 0x%x\n", core, ir1);
-    EVENTLOG(s, "host kick core=%u ir1=%x", core, ir1);
     sgx_queue_pds(s, s->regs[(bank + SGX_OTHER_PDS_EXEC) / 4] & ~0xfu,
                   s->regs[(bank + SGX_OTHER_PDS_DATA) / 4] & 0x1f,
-                  0, ir1, core + 1, sgx_event_sideband(s, bank));
+                  ir0, ir1, core + 1, sgx_event_sideband(s, bank));
 }
 
 static const uint16_t sgx_service_event_reg[4] = {
@@ -705,7 +705,24 @@ void sgx_reg_write(Psp2Sgx *s, uint32_t off, uint32_t val, bool host)
     bool master = bank == 0x4000;
 
     TRACE(s, "SGX      REG WR 0x%05x = 0x%x (%s)\n", off, val, host ? "host" : "usse");
-    s->regs[off / 4] = val;
+    /*
+     * EVENT_STATUS and EVENT_STATUS2 latch: a write sets bits and only the HOST_CLEAR
+     * registers clear them. The microkernel raises SW_EVENT with a plain store while
+     * completion bits (DPM, OTPM, TA) are pending, and those stay visible to the host;
+     * replacing the register lost them.
+     */
+    if (base == SGX_EVENT_STATUS || base == SGX_EVENT_STATUS2) {
+        s->regs[off / 4] |= val;
+    } else {
+        s->regs[off / 4] = val;
+    }
+    /*
+     * USE_GLOBCOM<n> holds 8 bits: the DevKit's CPU
+     */
+    if (base >= 0x0B40 && base < 0x0B50 && bank >= SGX_CORE_BANK(0) &&
+        bank < SGX_CORE_BANK(SGX_NCORES)) {
+        s->regs[off / 4] = val & 0xff;
+    }
     if (base == SGX_EVENT_TIMER && bank >= SGX_CORE_BANK(0) &&
         bank < SGX_CORE_BANK(SGX_NCORES)) {
         sgx_event_timer_program(s, (bank - SGX_CORE_BANK(0)) >> 14, val);
@@ -762,7 +779,8 @@ void sgx_reg_write(Psp2Sgx *s, uint32_t off, uint32_t val, bool host)
     if ((base == SGX_EVENT_KICK2 || base == SGX_EVENT_KICK) && host && bank >= SGX_CORE_BANK(0) &&
         (val & 1)) {
         s->regs[off / 4] = 0;
-        sgx_kick(s, (bank - SGX_CORE_BANK(0)) >> 14, base == SGX_EVENT_KICK ? SGX_IR1_SWEVENT : 0);
+        sgx_kick(s, (bank - SGX_CORE_BANK(0)) >> 14, base == SGX_EVENT_KICK ? 0 : SGX_IR0_KICK2,
+                 base == SGX_EVENT_KICK ? SGX_IR1_SWEVENT : 0);
     }
     sgx_update_irq(s);
 }

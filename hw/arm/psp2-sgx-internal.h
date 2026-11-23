@@ -78,6 +78,7 @@
 #define SGX_SERV_EVENT_EMPTY    0x00010000
 #define SGX_SERV_EVENT_COUNT    0x0000ffff
 #define SGX_IR0_TIMER           0x2
+#define SGX_IR0_KICK2           0x10000   /* DevKit: a core-0 KICK2's IR0 */
 #define SGX_IR1_SWEVENT         0x40
 
 #define SGX_MAX_THREADS         16

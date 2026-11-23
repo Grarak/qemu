@@ -273,7 +273,8 @@ enum { SGX_VEC_NEGATE = 1, SGX_VEC_ABS = 2 };
 typedef struct SgxVecOperand {
     uint8_t bank;
     bool f16;               /* unified-store words and constants hold half floats */
-    bool u8;                /* the word at number holds four bytes, each read as byte / 255 */
+    bool u8;                /* the word at number holds four bytes */
+    bool u8_unscaled;       /* VPCK without SCALE converts the byte to a float integer */
     uint8_t modifier;       /* SGX_VEC_ABS, then SGX_VEC_NEGATE */
     uint16_t number;        /* first word, internal register or constant */
     uint8_t lane[4];        /* per destination lane: x, y, z, w, 0, 1, 2 or 0.5 */

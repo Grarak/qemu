@@ -429,6 +429,29 @@ static void test_vertex_colour_program(void)
     sgx_vertex_free(&program);
 }
 
+static void test_vec_unpack_u8_unscaled(void)
+{
+    uint32_t temp[124] = { 0 }, output[SGX_USSE_REGISTERS] = { 0 };
+    uint32_t primary[SGX_USSE_REGISTERS] = { 0 }, secondary[SGX_USSE_REGISTERS] = { 0 };
+    uint32_t internal[16] = { 0 };
+    SgxVecRegisters regs = {
+        .bank = { temp, output, primary, secondary },
+        .words = { ARRAY_SIZE(temp), SGX_USSE_REGISTERS, SGX_USSE_REGISTERS,
+                   SGX_USSE_REGISTERS },
+        .internal = internal,
+    };
+    SgxVecInsn vec[SGX_VEC_OPS];
+
+    temp[6] = 0x80ff4000;
+    temp[12] = 0x5a5a000c;
+    temp[13] = 0x5a5a000d;
+    g_assert_cmpuint(sgx_vec_decode(0x4000018c019a8301, vec, &error_abort), ==, 1);
+    g_assert_cmpuint(vec->mask, ==, 1);
+    g_assert_true(sgx_vec_execute(vec, 1, &regs, &error_abort));
+    g_assert_cmphex(temp[12], ==, float_bits(64.0f));
+    g_assert_cmphex(temp[13], ==, 0x5a5a000d);
+}
+
 static void test_vertex_word_copy(void)
 {
     /* or.u32 o0.x, pa0.x, 0x0; or.u32 o1.x, pa1.x, 0x0 */
@@ -2449,6 +2472,7 @@ static void test_texture_u8_1rrr(void)
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    g_test_add_func("/psp2-sgx/vec/unpack-u8-unscaled", test_vec_unpack_u8_unscaled);
     g_test_add_func("/psp2-sgx/vertex/phase-and-emit", test_vertex_phase_and_emit);
     g_test_add_func("/psp2-sgx/vertex/relocated-phase", test_vertex_relocated_phase);
     g_test_add_func("/psp2-sgx/vertex/first-phase", test_vertex_first_phase);

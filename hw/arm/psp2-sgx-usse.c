@@ -168,6 +168,97 @@ fail:
     return false;
 }
 
+static int sgx_sop_factor(unsigned select, bool complement, uint32_t first, uint32_t second,
+                          bool alpha)
+{
+    int factor;
+
+    if (select == 0) {
+        factor = 0;
+    } else if (select == (alpha ? 1 : 3)) {
+        factor = first >> 24;
+    } else if (select == (alpha ? 2 : 4)) {
+        factor = second >> 24;
+    } else {
+        return -1;
+    }
+    return complement ? 255 - factor : factor;
+}
+
+static bool sgx_sop(Psp2Sgx *s, SgxThread *t, uint64_t insn)
+{
+    static const unsigned banks[4] = { B_R, B_O, B_PA, B_SA };
+    const uint32_t hi = insn >> 32, lo = insn;
+    const bool wm = (insn >> 59) == 0x12;
+    const unsigned dest = F(lo, 27, 21), source1 = F(lo, 13, 7), source2 = F(lo, 6, 0);
+    unsigned select[4], operation[2];
+    bool complement[4], alpha_reverse;
+    uint32_t first, second, result = 0;
+
+    if (F(hi, 26, 25) || F(hi, 1, 0) == 3 || dest >= 64 ||
+        source1 >= 64 || source2 >= 64 || (lo & 0x00108000)) {
+        return sgx_stop(s, t, "SOP operand form", insn);
+    }
+    if (wm) {
+        if (F(hi, 14, 11) != 15 || F(hi, 21, 20) || F(hi, 10, 9) ||
+            F(hi, 8, 3) || (lo & 0x0010c000)) {
+            return sgx_stop(s, t, "SOPWM form not measured", insn);
+        }
+        select[0] = select[1] = select[2] = select[3] = 0;
+        complement[0] = complement[2] = F(hi, 24, 24);
+        complement[1] = complement[3] = F(hi, 15, 15);
+        operation[0] = operation[1] = 0;
+    } else {
+        if (hi & 0x000b7000) {
+            return sgx_stop(s, t, "SOP2 repeat or bank extension", insn);
+        }
+        select[0] = F(hi, 8, 6);
+        select[1] = F(hi, 5, 3);
+        select[2] = F(hi, 21, 20);
+        select[3] = F(hi, 10, 9);
+        complement[0] = F(hi, 24, 24);
+        complement[1] = F(hi, 15, 15);
+        complement[2] = F(hi, 11, 11);
+        complement[3] = F(hi, 2, 2);
+        operation[0] = F(lo, 19, 18);
+        operation[1] = F(lo, 17, 16);
+    }
+    if (operation[0] > 1 || operation[1] > 1 ||
+        !sgx_get(s, t, banks[F(lo, 31, 30)], source1, &first) ||
+        !sgx_get(s, t, banks[F(lo, 29, 28)], source2, &second)) {
+        return sgx_stop(s, t, "SOP source or operation", insn);
+    }
+    alpha_reverse = !wm && (lo & 0x4000);
+    for (unsigned lane = 0; lane < 4; lane++) {
+        const bool alpha = lane == 3;
+        const unsigned index = alpha ? 2 : 0;
+        const int factor1 = sgx_sop_factor(select[index], complement[index], first, second, alpha);
+        const int factor2 = sgx_sop_factor(select[index + 1], complement[index + 1],
+                                            first, second, alpha);
+        const int first_byte = (first >> (lane * 8)) & 0xff;
+        const int second_byte = (second >> (lane * 8)) & 0xff;
+        int value;
+
+        if (factor1 < 0 || factor2 < 0) {
+            return sgx_stop(s, t, "SOP factor selector not measured", insn);
+        }
+        value = first_byte * factor1 +
+                (operation[alpha] ? -second_byte * factor2 : second_byte * factor2);
+        if (alpha && alpha_reverse) {
+            value = -value;
+        }
+        value = MIN(255, MAX(0, (value + 127) / 255));
+        result |= (uint32_t)value << (lane * 8);
+    }
+    if (!sgx_put(s, t, banks[F(hi, 1, 0)], dest, result)) {
+        return sgx_stop(s, t, "SOP destination", insn);
+    }
+    if (F(hi, 18, 18)) {
+        sgx_end_phase(s, t);
+    }
+    return true;
+}
+
 static bool sgx_put(Psp2Sgx *s, SgxThread *t, unsigned bank, unsigned num, uint32_t v)
 {
     unsigned n;
@@ -250,9 +341,32 @@ static int32_t sext32(uint32_t v, unsigned bits)
     return bits == 32 ? (int32_t)v : (int32_t)(v << (32 - bits)) >> (32 - bits);
 }
 
+/*
+ * A bitwise operation. SRC2ROT (bits 42..38) rotates an immediate source 2 only:
+ * on the DevKit
+ * `or r2, r3, r4` with the field at 4 gave plain r3 | r4. PARTIAL (bit 34) left
+ * AND/OR/XOR at full width there (`and.partial` of 0x89abcdef, 0x0f0f1234 = 0x090b0024) and makes
+ * the shifts work on two 16-bit lanes: SHL, SHR, ASR and ROL of 0x89ab1234 by an immediate 4 (8
+ */
+static uint32_t sgx_vbw_shift(unsigned op, uint32_t a, uint32_t b, unsigned bits)
+{
+    uint32_t mask = bits == 16 ? 0xffff : 0xffffffff;
+    unsigned rot;
+
+    a &= mask;
+    switch (op) {
+    case 4 << 1 | 0: return b < 32 ? (a << b) & mask : 0;
+    case 4 << 1 | 1: rot = b % bits; return rot ? ((a << rot) | (a >> (bits - rot))) & mask : a;
+    case 5 << 1 | 0: return b < 32 ? a >> b : 0;
+    default:         return (uint32_t)(sext32(a, bits) >> (b > 31 ? 31 : b)) & mask;
+    }
+}
+
 static bool sgx_vbw(Psp2Sgx *s, SgxThread *t, uint64_t i)
 {
-    unsigned bits = F(i, 34, 34) ? 16 : 32, rot;
+    unsigned bits = F(i, 34, 34) && F(i, 61, 59) >= 4 ? 16 : 32, rot;
+    unsigned shape = F(i, 61, 59) << 1 | F(i, 35, 35);
+    bool imm2 = false;
     uint32_t mask = bits == 16 ? 0xffff : 0xffffffff, a, b, v;
     int take = sgx_pred(t, F(i, 58, 56), true);
 
@@ -291,27 +405,35 @@ static bool sgx_vbw(Psp2Sgx *s, SgxThread *t, uint64_t i)
     }
     if (F(i, 48, 48) && F(i, 29, 28) == 2) {
         b = F(i, 6, 0) | F(i, 20, 14) << 7 | F(i, 37, 36) << 14;
+        imm2 = true;
     } else if (!sgx_get(s, t, src12_banks[F(i, 48, 48)][F(i, 29, 28)], F(i, 6, 0), &b)) {
         return sgx_stop(s, t, "vbw source 2", i);
     }
-    a &= mask;
+    if (bits == 32) {
+        a &= mask;
+    }
     b &= mask;
     rot = F(i, 42, 38) % bits;
-    if (rot) {
+    if (imm2 && rot) {
         b = ((b << rot) | (b >> (bits - rot))) & mask;
     }
     if (F(i, 43, 43)) {
         b = ~b & mask;
     }
-    switch (F(i, 61, 59) << 1 | F(i, 35, 35)) {
+    switch (shape) {
     case 2 << 1 | 0: v = a & b; break;
     case 2 << 1 | 1: v = a | b; break;
     case 3 << 1 | 0:
     case 3 << 1 | 1: v = a ^ b; break;
-    case 4 << 1 | 0: v = b < 32 ? (a << b) & mask : 0; break;
-    case 4 << 1 | 1: rot = b % bits; v = rot ? ((a << rot) | (a >> (bits - rot))) & mask : a; break;
-    case 5 << 1 | 0: v = b < 32 ? a >> b : 0; break;
-    case 5 << 1 | 1: v = (uint32_t)(sext32(a, bits) >> (b > 31 ? 31 : b)) & mask; break;
+    case 4 << 1 | 0:
+    case 4 << 1 | 1:
+    case 5 << 1 | 0:
+    case 5 << 1 | 1:
+        v = sgx_vbw_shift(shape, a, b, bits);
+        if (bits == 16) {
+            v |= sgx_vbw_shift(shape, a >> 16, b, bits) << 16;
+        }
+        break;
     default:
         return sgx_stop(s, t, "vbw operation", i);
     }
@@ -334,12 +456,27 @@ static bool sgx_vbw(Psp2Sgx *s, SgxThread *t, uint64_t i)
  * counts cores down with r19 - 1 (A 0x0d71) and must see 0 as positive. A subtraction's flags come
  * from the exact difference of the sources.
  */
+/*
+ * The high lane of an I16 test's written result. On the DevKit ISUBU of 0x89abcdef
+ * and 0x0f0f1234 wrote 0x7a9cbbbb: both halves, not a zero-extended low half. Without a borrow
+ * that is also the 32-bit difference; two lanes are assumed, as IMA16 computes. The predicates
+ * follow the low lane.
+ */
+static uint32_t sgx_lane16(unsigned op, uint32_t a, uint32_t b)
+{
+    switch (op) {
+    case 6: case 9: return (a + b) & 0xffff;
+    case 7: case 10: return (a - b) & 0xffff;
+    default: return (a * b) & 0xffff;
+    }
+}
+
 static bool sgx_vtst(Psp2Sgx *s, SgxThread *t, uint64_t i)
 {
     unsigned sel = F(i, 19, 18), op = F(i, 17, 14), zero = F(i, 41, 40), sign = F(i, 43, 42);
     unsigned bits = 32;
     bool sub = false, sgn = false, cond;
-    uint32_t a, b, res, mask;
+    uint32_t a, b, res, mask, hi;
     int64_t x, y;
     int take = sgx_pred(t, F(i, 58, 56), true);
 
@@ -363,6 +500,7 @@ static bool sgx_vtst(Psp2Sgx *s, SgxThread *t, uint64_t i)
         bits = 16;
     }
     mask = bits == 16 ? 0xffff : 0xffffffff;
+    hi = bits == 16 ? sgx_lane16(op, a >> 16, b >> 16) << 16 : 0;
     a &= mask;
     b &= mask;
     switch (sel << 4 | op) {
@@ -402,7 +540,7 @@ static bool sgx_vtst(Psp2Sgx *s, SgxThread *t, uint64_t i)
     cond = F(i, 39, 39) ? sign_ok && zero_ok : sign_ok || zero_ok;
     t->p[F(i, 35, 34)] = cond;
     if (F(i, 20, 20) &&
-        !sgx_put(s, t, dest_banks[F(i, 51, 51)][F(i, 33, 32)], F(i, 27, 21), res)) {
+        !sgx_put(s, t, dest_banks[F(i, 51, 51)][F(i, 33, 32)], F(i, 27, 21), res | hi)) {
         return sgx_stop(s, t, "vtst destination", i);
     }
     return true;
@@ -532,21 +670,45 @@ static bool sgx_imad(Psp2Sgx *s, SgxThread *t, uint64_t i, unsigned op1)
         v = (uint32_t)((int64_t)s0 * s1) + g2;
         break;
     case 0x14:                                  /* i16mad; assumed: src2_neg subtracts */
-        if (F(i, 46, 44) || (F(i, 43, 42) & 1) || F(i, 41, 38) || F(i, 56, 56)) {
+        if (F(i, 46, 44) || F(i, 41, 38) || F(i, 56, 56)) {
             return sgx_stop(s, t, "i16mad variant", i);
         }
-        if (F(i, 43, 42) == 2) {
-            s0 = (int16_t)g0, s1 = (int16_t)g1, s2 = (int16_t)g2;
-        } else {
-            s0 = g0 & 0xffff, s1 = g1 & 0xffff, s2 = g2 & 0xffff;
+        /*
+         * Two 16-bit lanes, no carry between them: on the DevKit signed
+         * 0x89abcdef * 0x0f0f1234 + 0x00018005 gave 0x16062291.
+         */
+        v = 0;
+        for (unsigned lane = 0; lane < 32; lane += 16) {
+            if (F(i, 43, 42) & 2) {
+                s0 = (int16_t)(g0 >> lane), s1 = (int16_t)(g1 >> lane), s2 = (int16_t)(g2 >> lane);
+            } else {
+                s0 = (g0 >> lane) & 0xffff, s1 = (g1 >> lane) & 0xffff, s2 = (g2 >> lane) & 0xffff;
+            }
+            int64_t r = F(i, 53, 53) ? (int64_t)s0 * s1 - s2 : (int64_t)s0 * s1 + s2;
+
+            /* Modes 1 and 3 saturate each lane: 0xffff * 0xffff + r6 gave ffffffff on the DevKit. */
+            if (F(i, 43, 42) == 1) {
+                r = r < 0 ? 0 : r > 0xffff ? 0xffff : r;
+            } else if (F(i, 43, 42) == 3) {
+                r = r < -0x8000 ? -0x8000 : r > 0x7fff ? 0x7fff : r;
+            }
+            v |= ((uint32_t)r & 0xffff) << lane;
         }
-        v = (uint32_t)(F(i, 53, 53) ? (int64_t)s0 * s1 - s2 : (int64_t)s0 * s1 + s2) & 0xffff;
         break;
-    default:                                    /* i32mad2 */
-        if (F(i, 53, 52) || F(i, 46, 44) || F(i, 40, 40)) {
+    default:                                    /* i32mad2: IMA32 step 1 */
+        /*
+         * SGX543 multiplies 32 x 16 + 32: step 1
+         * (STEP, bits 53..52, = 0) is src0 * low 16 bits of src1 + src2 and step 2 adds
+         * src0 * the high half. The DevKit gave 0x0b622291 for
+         * 0x89abcdef, 0x0f0f1234, 0x00018005. Step 2 is shifted so
+         * that the two steps make a 32 x 32 product: alone it gave 0x1d0d8005, and after
+         * step 1 0xa1572291.
+         */
+        if (F(i, 53, 52) > 1 || F(i, 46, 44) || F(i, 40, 40)) {
             return sgx_stop(s, t, "i32mad2 variant", i);
         }
-        v = g0 * g1 + (F(i, 39, 39) ? -g2 : g2);
+        v = F(i, 53, 52) ? (g0 * (g1 >> 16) << 16) : g0 * (g1 & 0xffff);
+        v += F(i, 39, 39) ? -g2 : g2;
         break;
     }
     if (!sgx_put(s, t, dest_banks[F(i, 51, 51)][F(i, 33, 32)], F(i, 27, 21), v)) {
@@ -832,6 +994,10 @@ void sgx_step(Psp2Sgx *s, SgxThread *t)
         break;
     case 0x0a ... 0x0e:
         sgx_vbw(s, t, insn);
+        break;
+    case 0x10:
+    case 0x12:
+        sgx_sop(s, t, insn);
         break;
     case 0x14:
         sgx_imad(s, t, insn, op1);

@@ -9,6 +9,7 @@
 #include "qapi/error.h"
 #include "qemu/bitops.h"
 #include "qemu/bswap.h"
+#include "qemu/log.h"
 #include "psp2-sgx-shader.h"
 
 /*
@@ -72,6 +73,46 @@ typedef struct SmpInsn {
 } SmpInsn;
 
 static bool smp_decode(uint64_t insn, SmpInsn *smp, Error **errp);
+static void smp_quirks(const uint64_t *code, unsigned index, const SmpInsn *smp);
+
+/*
+ * Encodings whose hardware result is not known run as the model
+ * always ran them, but say so under -d guest_errors, once per program and rule.
+ * A program is its words up to the instruction: fragment tasks compile per draw,
+ * and the same code reaches here from every draw that uses it.
+ */
+enum { USSE_QUIRK_SMP_ALIGN, USSE_QUIRK_SMP_DRC, USSE_QUIRK_KILLS };
+
+G_LOCK_DEFINE_STATIC(usse_quirk_lock);
+
+static void G_GNUC_PRINTF(4, 5) usse_quirk(const uint64_t *code, unsigned index,
+                                           unsigned rule, const char *fmt, ...)
+{
+    static GHashTable *seen;
+    uint64_t key = UINT64_C(0xcbf29ce484222325) ^ rule;
+    g_autofree char *message = NULL;
+    va_list ap;
+    bool fresh;
+
+    for (unsigned n = 0; n <= index; n++) {
+        key = (key ^ code[n]) * UINT64_C(0x100000001b3);
+    }
+    G_LOCK(usse_quirk_lock);
+    if (!seen || g_hash_table_size(seen) >= 4096) {
+        g_clear_pointer(&seen, g_hash_table_unref);
+        seen = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
+    }
+    fresh = g_hash_table_add(seen, g_memdup2(&key, sizeof(key)));
+    G_UNLOCK(usse_quirk_lock);
+    if (!fresh) {
+        return;
+    }
+    va_start(ap, fmt);
+    message = g_strdup_vprintf(fmt, ap);
+    va_end(ap);
+    qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: USSE +0x%x %016" PRIx64 ": %s\n",
+                  index * 8, code[index], message);
+}
 
 /*
  * SPIR-V
@@ -478,6 +519,7 @@ typedef struct FragmentState {
      */
     uint32_t over[SGX_VEC_SECONDARY][SGX_USSE_REGISTERS];
     uint32_t fpi[16];           /* FPINTERNAL lanes as float values, 0 while undefined */
+    bool fpi_lost[16];          /* written before a WDF, which the hardware does not keep */
     uint32_t secondary[SGX_FRAGMENT_SECONDARY_WORDS];
     uint32_t sa_block, sa_word, texture[SGX_FRAGMENT_TEXTURES], texture_type, unit[2];
     uint32_t varying[SGX_VERTEX_SETS][2];   /* perspective-correct, then linear */
@@ -743,6 +785,11 @@ static bool frag_vec_read(FragmentState *f, const SgxVecOperand *op, unsigned la
     if (channel >= CH_ZERO) {
         *value = spv_float(m, usse_constant[channel]);
     } else if (op->bank == SGX_VEC_INTERNAL) {
+        if (f->fpi_lost[op->number * 4 + channel]) {
+            error_setg(errp, "i%u.%c read after a WDF, across which the hardware keeps no "
+                       "FPINTERNAL register", op->number, "xyzw"[channel]);
+            return false;
+        }
         *value = f->fpi[op->number * 4 + channel];
     } else if (op->bank == SGX_VEC_CONSTANT) {
         if (!vec_constant_value(op, channel, &constant, errp)) {
@@ -789,6 +836,7 @@ static bool frag_vec_write(FragmentState *f, const SgxVecInsn *vec, const uint32
         }
         if (dest->bank == SGX_VEC_INTERNAL) {
             f->fpi[dest->number * 4 + lane] = result[lane];
+            f->fpi_lost[dest->number * 4 + lane] = false;
             continue;
         }
         if (dest->bank != SGX_VEC_TEMP && dest->bank != SGX_VEC_OUTPUT &&
@@ -1416,7 +1464,7 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
     SpvModule *m = &f->m;
     Error *local = NULL;
     uint32_t output = 0;
-    unsigned count = 0, words = 0, issued = 0, phase_end = 0;
+    unsigned count = 0, words = 0, issued = 0, phase_end = 0, kills = 0;
     int texture_state[SGX_FRAGMENT_TEXTURES];
     SgxBlend blend = { .write_mask = 15 };
 
@@ -1566,6 +1614,7 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
             if (!smp_decode(insn, &smp, &local)) {
                 goto unsupported;
             }
+            smp_quirks(code, n, &smp);
             if (smp.lod_mode) {
                 FRAG_FAIL("SMP2D LOD mode %u not modelled", smp.lod_mode);
             }
@@ -1621,7 +1670,15 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
         }
         if ((insn & ~(UINT64_C(0x800) << 32)) == UINT64_C(0xf920000000000000) ||
             (insn & ~(UINT64_C(0x800) << 32)) == UINT64_C(0xf920000100000000)) {
-            /* WDF, with or without nosched, after the synchronous Vulkan sample. */
+            /*
+             * WDF, with or without nosched, after the synchronous Vulkan sample. It
+             * deschedules the instance, so FPINTERNAL does not survive it;
+             * the Vulkan values would, and hide a program that
+             * reads one afterwards.
+             */
+            for (unsigned i = 0; i < ARRAY_SIZE(f->fpi); i++) {
+                f->fpi_lost[i] = f->fpi[i] != 0;
+            }
             continue;
         }
         for (unsigned i = 0; i < ARRAY_SIZE(fragment_moves); i++) {
@@ -2354,6 +2411,16 @@ static unsigned vec_decode_move(uint32_t hi, uint32_t lo, const uint8_t *offsets
 }
 
 /*
+ * An F32 unified-store destination holds two lanes in its register pair; mask bits 2 and 3 write
+ * nothing. On the DevKit a mask-0xf U8 unpack into r16 wrote r16 and
+ * r17 (bytes 0 and 1 / 255) and left r18-r21 alone.
+ */
+static unsigned pack_mask(const SgxVecInsn *vec, unsigned mask, unsigned dest)
+{
+    return dest == PCK_F32 && vec->dest.bank != SGX_VEC_INTERNAL ? mask & 3 : mask;
+}
+
+/*
  * VPCK between float formats selects a source channel for each destination
  * lane. An F32 unified-store source takes x and y from source 1 and z and w
  * from source 2; source 2 is decoded only when a written lane selects z or w,
@@ -2391,16 +2458,20 @@ static bool vec_decode_pack(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **e
      * colour program unpacks its colour attribute with 40a0018ea0c70202 and
      * 40a4018ea0850200: o6.xy from pa4.zw, then o4.xy from pa4.xy.
      */
-    if (VEC_BITS(lo, 18, 18) != (source == PCK_U8)) {
-        error_setg(errp, source == PCK_U8 ? "unscaled U8 unpack not modelled" :
-                                            "scaled float pack not modelled");
+    if (source != PCK_U8 && VEC_BITS(lo, 18, 18)) {
+        error_setg(errp, "scaled float pack not modelled");
+        return false;
+    }
+    if (source == PCK_U8 && !VEC_BITS(lo, 18, 18) &&
+        (dest != PCK_F32 || VEC_BITS(hi, 5, 2) != 3)) {
+        error_setg(errp, "unscaled U8 unpack form not measured");
         return false;
     }
     vec->op = SGX_VEC_MOV;
     vec->end = VEC_BITS(hi, 18, 18);
     if (!vec_register(&vec->dest, vec_dest_bank[VEC_BITS(hi, 19, 19)][VEC_BITS(hi, 1, 0)],
                       VEC_BITS(lo, 27, 21), false, 128, dest == PCK_F16, errp) ||
-        !vec_mask(vec, VEC_BITS(hi, 5, 2), true, errp) ||
+        !vec_mask(vec, pack_mask(vec, VEC_BITS(hi, 5, 2), dest), true, errp) ||
         !vec_register(&vec->src[0], vec_src_bank[VEC_BITS(hi, 17, 17)][VEC_BITS(lo, 31, 30)],
                       source == PCK_U8 ? VEC_BITS(lo, 13, 7) : VEC_BITS(lo, 13, 8),
                       source != PCK_U8, 128, source == PCK_F16, errp)) {
@@ -2412,6 +2483,10 @@ static bool vec_decode_pack(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **e
             return false;
         }
         vec->src[0].u8 = true;
+        vec->src[0].u8_unscaled = !VEC_BITS(lo, 18, 18);
+        if (vec->src[0].u8_unscaled) {
+            vec->mask = 1;
+        }
     }
     split = source == PCK_F32 && vec->src[0].bank != SGX_VEC_INTERNAL;
     for (unsigned lane = 0; lane < 4; lane++) {
@@ -2907,7 +2982,9 @@ static bool vec_read(const SgxVecOperand *op, unsigned lane, const SgxVecRegiste
             break;
         }
         if (op->u8) {
-            *value = ((bits >> (channel * 8)) & 0xff) / 255.0f;
+            unsigned byte = (bits >> (channel * 8)) & 0xff;
+
+            *value = op->u8_unscaled ? (float)byte : byte / 255.0f;
         } else if (op->f16 && op->bank != SGX_VEC_INTERNAL) {
             *value = vec_from_half(bits >> (channel & 1 ? 16 : 0));
         } else {
@@ -3068,9 +3145,20 @@ static bool smp_decode(uint64_t insn, SmpInsn *smp, Error **errp)
         error_setg(errp, "predicated texture sample not modelled");
         return false;
     }
-    /* SYNCSTART, MINPACK, the repeat count and the raw-sample mode. */
+    /*
+     * SYNCSTART, MINPACK, the repeat count and the raw-sample mode. RMSKCNT
+     * (13..12) is two bits; SGX543 has no SMP repeat mask,
+     * so it counts samples less one whatever RCNTSEL (bit 21)
+     * says, and 0 is the single sample every compiler emits. An SMP writes whole
+     * results: there is no masked or partial form to decode.
+     */
     if (VEC_BITS(hi, 20, 19) || VEC_BITS(hi, 13, 12) || VEC_BITS(hi, 6, 5)) {
         error_setg(errp, "texture sample modifiers 0x%08x not modelled", hi & 0x00183060);
+        return false;
+    }
+    /* FCONV: 0 NONE (the texel's own format), 1 reserved, 2 F16, 3 F32. */
+    if (fconv == 1) {
+        error_setg(errp, "texture sample with the reserved FCONV 1");
         return false;
     }
     if (VEC_BITS(hi, 11, 10) != 1 || VEC_BITS(hi, 4, 3) > 1 || fconv < 2) {
@@ -3093,6 +3181,28 @@ static bool smp_decode(uint64_t insn, SmpInsn *smp, Error **errp)
     }
     smp->coord.lane[1] = CH_Y;
     return true;
+}
+
+/*
+ * Encodings with no defined hardware result.
+ * The destination field is
+ * undoubled, so an odd one encodes, though an F16 or F32 destination should be
+ * aligned to 64 bits; the model still writes the
+ * result words from there. DRCSEL is two bits and only DRC 0 and 1 exist;
+ * the model's WDFs name 0 or 1, so a
+ * result on DRC 2 or 3 is never waited for.
+ */
+static void smp_quirks(const uint64_t *code, unsigned index, const SmpInsn *smp)
+{
+    if (smp->dest & 1) {
+        usse_quirk(code, index, USSE_QUIRK_SMP_ALIGN,
+                   "SMP F16/F32 result at odd %s word %u; SGX543 wants it 64-bit aligned",
+                   smp->dest_bank == SGX_VEC_PRIMARY ? "PA" : "temporary", smp->dest);
+    }
+    if (smp->drc > 1) {
+        usse_quirk(code, index, USSE_QUIRK_SMP_DRC,
+                   "SMP on DRC %u; SGX543 has only DRC 0 and 1", smp->drc);
+    }
 }
 
 /*
@@ -3707,7 +3817,11 @@ bool sgx_vertex_decode(const uint64_t *code, uint32_t entry_pc, SgxVertexProgram
         }
         if ((insn >> 59) == 0x1c) {
             op.sample = true;
-            ok = smp_decode(insn, &op.smp, &local) && vertex_sample_decode(d, &op, &local);
+            ok = smp_decode(insn, &op.smp, &local);
+            if (ok) {
+                smp_quirks(code, offset, &op.smp);
+            }
+            ok = ok && vertex_sample_decode(d, &op, &local);
         } else if (usse_word_copy(insn, &op.word)) {
             op.copy = true;
             ok = vertex_copy_decode(d, &op.word, &local);
