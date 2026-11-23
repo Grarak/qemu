@@ -158,7 +158,8 @@ static void mep_take(MepCpu *cpu, uint32_t vector, uint32_t pc)
     CRN(psw) = SetBit(CRN(psw), 0, 0);
     CRN(psw) = SetBit(CRN(psw), 3, GetBit(CRN(psw), 2));    /* UMP <- UMC */
     CRN(psw) = SetBit(CRN(psw), 2, 0);
-    CRN(pc) = cpu->vector_base + vector;
+    CRN(pc) = (vector >= MEP_VEC_IRQ && cpu->irq_vector_ram && (CRN(cfg) & 0x10)
+               ? cpu->irq_vector_ram : cpu->vector_base) + vector;
     cpu->rpb_in = -1;
     if (cpu->state == MEP_SLEEPING) {
         CRN(psw) &= ~MEP_PSW_HALT;      /* leaving the low-power state */

@@ -693,6 +693,7 @@ static void psp2_init(MachineState *machine)
      * path it is instantiated anyway so the release is still observable.
      */
     psp2_io_set_venezia(psp2_add_venezia());
+    psp2_io_set_vip(psp2_add_vip());
     psp2_add_timers(sysmem, pic);
 
     /* UARTs */

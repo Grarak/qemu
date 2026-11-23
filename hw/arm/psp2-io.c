@@ -2098,6 +2098,17 @@ static const struct {
 #define PSP2_MAILBOX_STATUS             0x6010
 #define PSP2_MAILBOX_DOORBELL           0x6110
 #define PSP2_MAILBOX_SLOTS              16
+/*
+ * The VIP's words, just past Venezia's:
+ * - +0x6050 + n*4 is PU-to-ARM status n, raising INTID 0x38 + n
+ *   (SceVipMailbox0/1); the ARM handler reads it and writes it back to clear
+ *   (vnz_wrapper 0x8100ac44). Both PUs post their bitmask to +0x6054.
+ * - +0x6154 rings PU0 and +0x6150 PU1, as interrupt channel 1; the PU handler
+ *   (0x8048fe / 0x8251b4) reads the word and writes it back to acknowledge.
+ */
+#define PSP2_VIP_MAILBOX_STATUS         0x6050
+#define PSP2_VIP_MAILBOX_DOORBELL       0x6150
+#define PSP2_IRQ_VIP_MAILBOX0           0x38
 
 typedef struct Psp2Pervasive {
     MemoryRegion iomem;
@@ -2113,6 +2124,7 @@ typedef struct Psp2Pervasive {
     qemu_irq usb_vbus_irq[PSP2_USB_PORTS];
     uint32_t usb_cable;         /* ports with a cable supplying VBUS; configuration */
     qemu_irq mailbox_irq[PSP2_MAILBOX_SLOTS];
+    qemu_irq vip_mailbox_irq[2];    /* INTID 0x38 + n, from +0x6050 + n*4 */
     bool mailbox_level;     /* the mailbox interrupt into Venezia */
     uint32_t vnzwin[PSP2_VNZWIN_WORDS];     /* ScePervasive2Reg +0x300..+0x400 */
     uint8_t vnzwin_set;     /* bit n: +0x390 + n*4 written; bit 4 + n: +0x3A0 + n*4 */
@@ -2166,6 +2178,7 @@ static void psp2_usb_phy_update(Psp2Pervasive *p)
 }
 
 static DeviceState *psp2_venezia_dev;
+static DeviceState *psp2_vip_dev;
 
 static bool psp2_vnzwin_reg(hwaddr addr)
 {
@@ -2381,11 +2394,18 @@ static uint64_t psp2_pervasive_read(void *opaque, hwaddr addr, unsigned size)
  * kick SceCodecEngineWrapper gives before waiting for the firmware's 8.
  */
 #define PSP2_PERVASIVE_RESET_VENEZIA    0x1030
+/* +0x34 is the VIP's: ScePervasiveForDriver_E2D8F6C3 clears bit 0 to release it. */
+#define PSP2_PERVASIVE_RESET_VIP        0x1034
 
 
 void psp2_io_set_venezia(DeviceState *dev)
 {
     psp2_venezia_dev = dev;
+}
+
+void psp2_io_set_vip(DeviceState *dev)
+{
+    psp2_vip_dev = dev;
 }
 
 /*
@@ -2438,6 +2458,30 @@ static void psp2_pervasive_write(void *opaque, hwaddr addr, uint64_t value, unsi
         return;
     }
 
+    if (addr == PSP2_VIP_MAILBOX_STATUS || addr == PSP2_VIP_MAILBOX_STATUS + 4) {
+        unsigned n = (addr - PSP2_VIP_MAILBOX_STATUS) / 4;
+
+        if (current_cpu) {
+            p->regs[addr / 4] &= ~(uint32_t)value;
+        } else {
+            p->regs[addr / 4] |= (uint32_t)value;
+        }
+        qemu_set_irq(p->vip_mailbox_irq[n], p->regs[addr / 4] != 0);
+        return;
+    }
+    if (addr == PSP2_VIP_MAILBOX_DOORBELL || addr == PSP2_VIP_MAILBOX_DOORBELL + 4) {
+        unsigned pu = addr == PSP2_VIP_MAILBOX_DOORBELL ? 1 : 0;
+
+        if (current_cpu) {
+            p->regs[addr / 4] |= (uint32_t)value;
+        } else {
+            p->regs[addr / 4] &= ~(uint32_t)value;
+        }
+        if (psp2_vip_dev) {
+            psp2_vip_mailbox_irq(psp2_vip_dev, pu, p->regs[addr / 4] != 0);
+        }
+        return;
+    }
     /* The mailbox words have their own write semantics; nothing plain-stores them. */
     if (addr >= PSP2_MAILBOX_STATUS
         && addr < PSP2_MAILBOX_STATUS + PSP2_MAILBOX_SLOTS * 4) {
@@ -2521,6 +2565,9 @@ static void psp2_pervasive_write(void *opaque, hwaddr addr, uint64_t value, unsi
          * 0x8100b094 reads 0x2802c000, and gva2gpa maps +0x30 to 0xE3101030.
          */
         psp2_venezia_set_reset(psp2_venezia_dev, (value & 1) != 0);
+    }
+    if (addr == PSP2_PERVASIVE_RESET_VIP && psp2_vip_dev) {
+        psp2_vip_set_reset(psp2_vip_dev, (value & 1) != 0);
     }
 }
 
@@ -2659,6 +2706,9 @@ static void psp2_add_pervasive(MemoryRegion *sysmem, qemu_irq *pic,
 
     for (i = 0; i < PSP2_MAILBOX_SLOTS; i++) {
         p->mailbox_irq[i] = PSP2_IRQ(pic, PSP2_IRQ_VENEZIA_MAILBOX0 + i);
+    }
+    for (i = 0; i < 2; i++) {
+        p->vip_mailbox_irq[i] = PSP2_IRQ(pic, PSP2_IRQ_VIP_MAILBOX0 + i);
     }
 
     memory_region_init_io(&p->iomem, NULL, &psp2_pervasive_ops, p, "psp2.pervasive",

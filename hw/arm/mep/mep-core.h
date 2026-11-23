@@ -152,6 +152,13 @@ struct MepCpu {
 
     uint32_t cbus[MEP_CBUS_NREG];
     uint32_t vector_base;   /* where the vector table sits, set at reset */
+    /*
+     * Optional: where interrupt vectors sit while CFG bit 4 is set, 0 for none.
+     * The VIP firmware sets that bit and writes its interrupt vectors only to
+     * local RAM at 0x200030 + 4n; the exception
+     * vectors stay at vector_base. Inferred from that firmware, not documented.
+     */
+    uint32_t irq_vector_ram;
     uint32_t reset_pc;
 
     unsigned id;            /* which core this is, for the trace */

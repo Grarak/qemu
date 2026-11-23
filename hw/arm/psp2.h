@@ -250,6 +250,9 @@ void psp2_cmep_set_reset(DeviceState *dev, bool assert_reset);
 
 /* Venezia, the MeP media processor (psp2-venezia.c). */
 DeviceState *psp2_add_venezia(void);
+DeviceState *psp2_add_vip(void);
+void psp2_vip_set_reset(DeviceState *dev, bool assert_reset);
+void psp2_vip_mailbox_irq(DeviceState *dev, unsigned pu, bool asserted);
 void psp2_venezia_set_reset(DeviceState *dev, bool assert_reset);
 /* The mailbox interrupt into Venezia (source 15), a level: see psp2-venezia.c. */
 void psp2_venezia_mailbox_irq(DeviceState *dev, bool asserted);
@@ -257,6 +260,7 @@ void psp2_venezia_mailbox_irq(DeviceState *dev, bool asserted);
 void psp2_venezia_set_window(DeviceState *dev, bool public_memory, unsigned n,
                              bool enabled, uint32_t pa);
 void psp2_io_set_venezia(DeviceState *dev);
+void psp2_io_set_vip(DeviceState *dev);
 /* The SGX543MP4+ GPU and its microkernel (psp2-sgx.c). */
 void psp2_add_sgx(MemoryRegion *sysmem, qemu_irq *pic);
 bool psp2_cmep_is_running(DeviceState *dev);
