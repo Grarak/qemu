@@ -164,6 +164,7 @@ enum {
     SPV_OP_CONSTANT_TRUE = 41,
     SPV_OP_CONSTANT_FALSE = 42,
     SPV_OP_CONVERT_F_TO_U = 109,
+    SPV_OP_CONVERT_S_TO_F = 111,
     SPV_OP_CONVERT_U_TO_F = 112,
     SPV_OP_IADD = 128,
     SPV_OP_ISUB = 130,
@@ -182,6 +183,8 @@ enum {
     SPV_OP_FORD_LESS_THAN_EQUAL = 188,
     SPV_OP_FORD_GREATER_THAN_EQUAL = 190,
     SPV_OP_SHIFT_RIGHT_LOGICAL = 194,
+    SPV_OP_SHIFT_RIGHT_ARITHMETIC = 195,
+    SPV_OP_SHIFT_LEFT_LOGICAL = 196,
     SPV_OP_BITWISE_AND = 199,
     SPV_OP_BIT_FIELD_INSERT = 201,
     SPV_OP_SELECTION_MERGE = 247,
@@ -887,8 +890,8 @@ static bool frag_vec_read(FragmentState *f, const SgxVecOperand *op, unsigned la
     uint8_t undefined;
     float constant;
 
-    if (op->u8) {
-        error_setg(errp, "U8 unpack in a fragment program not modelled");
+    if (op->u8 || op->integer) {
+        error_setg(errp, "integer unpack in a fragment program not modelled");
         return false;
     }
     if (channel >= CH_ZERO) {
@@ -2912,12 +2915,23 @@ static unsigned pack_mask(const SgxVecInsn *vec, unsigned mask, unsigned dest)
 static bool vec_decode_pack(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **errp)
 {
     const unsigned source = VEC_BITS(hi, 11, 9), dest = VEC_BITS(hi, 8, 6);
+    /* An F32 or S16 source's lane x is x, then the pair's second register (lo bit 7). */
     const unsigned select[4] = {
-        source == PCK_F32 ? VEC_BITS(lo, 0, 0) | VEC_BITS(lo, 7, 7) << 1 : VEC_BITS(lo, 1, 0),
+        source == PCK_F32 || source == PCK_S16 ? VEC_BITS(lo, 0, 0) | VEC_BITS(lo, 7, 7) << 1 :
+                                                 VEC_BITS(lo, 1, 0),
         VEC_BITS(lo, 17, 16), VEC_BITS(lo, 15, 14), VEC_BITS(lo, 20, 19),
     };
     const bool float_source = source == PCK_F16 || source == PCK_F32;
     const bool byte_dest = dest == PCK_U8 || dest == PCK_S8 || dest == PCK_O8;
+    /*
+     * S8 and S16 to F32 without SCALE under mask x, as a vertex program unpacks byte and
+     * short integer attributes. On the DevKit the bytes
+     * ff 01 7f 80 unpacked to -1, 1, 127 and -128 (as U8 to 255, 1, 127 and 128), the halves
+     * 7fff 8000 0003 fffe of a register pair to 32767, -32768, 3 and -2, and the destination
+     * pair's second word kept its sentinel. Other masks, SCALE and F16 are not measured.
+     */
+    const bool signed_unpack = (source == PCK_S8 || source == PCK_S16) && dest == PCK_F32 &&
+                               !VEC_BITS(lo, 18, 18) && VEC_BITS(hi, 5, 2) == 1;
     bool split, second = false;
 
     if (!vec_predicate(vec, vec_predicate_generic[VEC_BITS(hi, 26, 24)], errp)) {
@@ -2927,7 +2941,7 @@ static bool vec_decode_pack(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **e
         error_setg(errp, "repeated vector instruction not modelled");
         return false;
     }
-    if (!(source == PCK_U8 && (dest == PCK_F16 || dest == PCK_F32)) &&
+    if (!(source == PCK_U8 && (dest == PCK_F16 || dest == PCK_F32)) && !signed_unpack &&
         !(float_source && (dest == PCK_F16 || dest == PCK_F32 || dest == PCK_S16 ||
                            byte_dest))) {
         error_setg(errp, "vector pack format %u to %u not modelled", source, dest);
@@ -3015,8 +3029,9 @@ static bool vec_decode_pack(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **e
      * temporary and from i0, predicated or not. Rounding of
      * a fraction is not measured; nearest is taken, the only mode SGX543 has.
      */
+    /* Mask xy (G4) and mask x (vpck_int) both wrote lane x alone. */
     if (source == PCK_U8 && !VEC_BITS(lo, 18, 18) &&
-        (dest != PCK_F32 || VEC_BITS(hi, 5, 2) != 3)) {
+        (dest != PCK_F32 || (VEC_BITS(hi, 5, 2) != 3 && VEC_BITS(hi, 5, 2) != 1))) {
         error_setg(errp, "unscaled U8 unpack form not measured");
         return false;
     }
@@ -3027,8 +3042,10 @@ static bool vec_decode_pack(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **e
                       errp) ||
         !vec_mask(vec, pack_mask(vec, VEC_BITS(hi, 5, 2), dest), true, errp) ||
         !vec_register(&vec->src[0], vec_src_bank[VEC_BITS(hi, 17, 17)][VEC_BITS(lo, 31, 30)],
-                      source == PCK_U8 ? VEC_BITS(lo, 13, 7) : VEC_BITS(lo, 13, 8),
-                      source != PCK_U8, 128, source == PCK_F16, errp)) {
+                      source == PCK_U8 || source == PCK_S8 ? VEC_BITS(lo, 13, 7) :
+                                                             VEC_BITS(lo, 13, 8),
+                      source != PCK_U8 && source != PCK_S8, 128,
+                      source == PCK_F16 || source == PCK_S16, errp)) {
         return false;
     }
     /*
@@ -3043,13 +3060,19 @@ static bool vec_decode_pack(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **e
         }
         vec->dest.s16 = true;
     }
-    if (source == PCK_U8) {
+    if (source == PCK_U8 || source == PCK_S8 || source == PCK_S16) {
         if (vec->src[0].bank == SGX_VEC_INTERNAL || vec->src[0].bank == SGX_VEC_CONSTANT) {
-            error_setg(errp, "U8 unpack from bank %u not modelled", vec->src[0].bank);
+            error_setg(errp, "integer unpack from bank %u not modelled", vec->src[0].bank);
             return false;
         }
+    }
+    if (source == PCK_S16) {
+        vec->src[0].integer = SGX_VEC_INTEGER_S16;
+    }
+    if (source == PCK_U8 || source == PCK_S8) {
         vec->src[0].u8 = true;
         vec->src[0].u8_unscaled = !VEC_BITS(lo, 18, 18);
+        vec->src[0].integer = source == PCK_S8 ? SGX_VEC_INTEGER_S8 : SGX_VEC_INTEGER_NONE;
         if (vec->src[0].u8_unscaled) {
             vec->mask = 1;
         }
@@ -3582,7 +3605,10 @@ static bool vec_read(const SgxVecOperand *op, unsigned lane, const SgxVecRegiste
         if (op->u8) {
             unsigned byte = (bits >> (channel * 8)) & 0xff;
 
-            *value = op->u8_unscaled ? (float)byte : byte / 255.0f;
+            *value = op->integer == SGX_VEC_INTEGER_S8 ? (float)(int8_t)byte :
+                     op->u8_unscaled ? (float)byte : byte / 255.0f;
+        } else if (op->integer == SGX_VEC_INTEGER_S16) {
+            *value = (float)(int16_t)(bits >> (channel & 1 ? 16 : 0));
         } else if (op->f16 && op->bank != SGX_VEC_INTERNAL) {
             *value = vec_from_half(bits >> (channel & 1 ? 16 : 0));
         } else {
@@ -3751,7 +3777,7 @@ bool sgx_vec_execute(const SgxVecInsn *vec, unsigned count, SgxVecRegisters *reg
 
 enum {
     SGX_VEC_LANE_CONSTANT, SGX_VEC_LANE_F32, SGX_VEC_LANE_F16, SGX_VEC_LANE_U8,
-    SGX_VEC_LANE_U8_UNSCALED, SGX_VEC_LANE_NORM8,
+    SGX_VEC_LANE_U8_UNSCALED, SGX_VEC_LANE_NORM8, SGX_VEC_LANE_S8, SGX_VEC_LANE_S16_SOURCE,
     SGX_VEC_LANE_F16_SATURATE, SGX_VEC_LANE_S16,   /* writes: vec_half_saturate, vec_s16 */
 };
 
@@ -3796,8 +3822,12 @@ static bool vec_plan_read(const SgxVecOperand *op, unsigned lane, const unsigned
         return false;
     }
     if (op->u8) {
-        r->kind = op->u8_unscaled ? SGX_VEC_LANE_U8_UNSCALED : SGX_VEC_LANE_U8;
+        r->kind = op->integer == SGX_VEC_INTEGER_S8 ? SGX_VEC_LANE_S8 :
+                  op->u8_unscaled ? SGX_VEC_LANE_U8_UNSCALED : SGX_VEC_LANE_U8;
         r->shift = channel * 8;
+    } else if (op->integer == SGX_VEC_INTEGER_S16) {
+        r->kind = SGX_VEC_LANE_S16_SOURCE;
+        r->shift = channel & 1 ? 16 : 0;
     } else if (op->f16 && op->bank != SGX_VEC_INTERNAL) {
         r->kind = SGX_VEC_LANE_F16;
         r->shift = channel & 1 ? 16 : 0;
@@ -3917,6 +3947,12 @@ static inline float vec_run_read(const SgxVecLane *r, uint32_t *const regs[5])
         break;
     case SGX_VEC_LANE_U8_UNSCALED:
         value = (float)((bits >> r->shift) & 0xff);
+        break;
+    case SGX_VEC_LANE_S8:
+        value = (float)(int8_t)(bits >> r->shift);
+        break;
+    case SGX_VEC_LANE_S16_SOURCE:
+        value = (float)(int16_t)(bits >> r->shift);
         break;
     case SGX_VEC_LANE_F16:
         value = vec_from_half(bits >> r->shift);
@@ -4058,6 +4094,7 @@ bool sgx_vec_plan_writes_sa(const SgxVecPlan *plan)
 /* Four instances' lanes: the same operations lane by lane as their scalar forms above. */
 typedef float VecF4 __attribute__((vector_size(16)));
 typedef uint32_t VecU4 __attribute__((vector_size(16)));
+typedef int32_t VecI4 __attribute__((vector_size(16)));
 typedef _Float16 VecH4 __attribute__((vector_size(8)));
 typedef uint16_t VecU16x4 __attribute__((vector_size(8)));
 
@@ -4137,6 +4174,12 @@ static inline VecF4 vec_run4_read(const SgxVecLane *r, uint32_t *const regs[5],
         break;
     case SGX_VEC_LANE_U8_UNSCALED:
         value = __builtin_convertvector((bits >> r->shift) & 0xff, VecF4);
+        break;
+    case SGX_VEC_LANE_S8:
+        value = __builtin_convertvector((VecI4)(bits << (24 - r->shift)) >> 24, VecF4);
+        break;
+    case SGX_VEC_LANE_S16_SOURCE:
+        value = __builtin_convertvector((VecI4)(bits << (16 - r->shift)) >> 16, VecF4);
         break;
     case SGX_VEC_LANE_F16:
         value = vec_from_half4(bits >> r->shift);
@@ -5792,19 +5835,34 @@ static bool vc_read(VertexCompute *vc, const SgxVecOperand *op, unsigned lane,
             return false;
         }
         bits = vc_load_word(vc, op->bank, word);
-        *value = op->u8 ?
-            SPV_OP(m, SPV_OP_FDIV, m->type_float,
-                   SPV_OP(m, SPV_OP_CONVERT_U_TO_F, m->type_float,
-                          SPV_OP(m, SPV_OP_BITWISE_AND, m->type_uint,
-                                 SPV_OP(m, SPV_OP_SHIFT_RIGHT_LOGICAL, m->type_uint, bits,
-                                        vc_uint(vc, channel * 8)),
-                                 vc_uint(vc, 0xff))),
-                   spv_float(m, 255.0f)) :
-            op->f16 ?
-            SPV_OP(m, SPV_OP_COMPOSITE_EXTRACT, m->type_float,
-                   SPV_OP(m, SPV_OP_EXT_INST, m->type_vec2, m->glsl, GLSL_UNPACK_HALF2X16,
-                          bits), channel & 1) :
-            SPV_OP(m, SPV_OP_BITCAST, m->type_float, bits);
+        if (op->integer) {
+            /* The byte or half moved to the top, shifted back down with its sign. */
+            const unsigned width = op->integer == SGX_VEC_INTEGER_S8 ? 8 : 16;
+            const unsigned shift = op->u8 ? channel * 8 : channel & 1 ? 16 : 0;
+
+            *value = SPV_OP(m, SPV_OP_CONVERT_S_TO_F, m->type_float,
+                            SPV_OP(m, SPV_OP_SHIFT_RIGHT_ARITHMETIC, m->type_uint,
+                                   SPV_OP(m, SPV_OP_SHIFT_LEFT_LOGICAL, m->type_uint, bits,
+                                          vc_uint(vc, 32 - width - shift)),
+                                   vc_uint(vc, 32 - width)));
+        } else if (op->u8) {
+            const uint32_t byte =
+                SPV_OP(m, SPV_OP_CONVERT_U_TO_F, m->type_float,
+                       SPV_OP(m, SPV_OP_BITWISE_AND, m->type_uint,
+                              SPV_OP(m, SPV_OP_SHIFT_RIGHT_LOGICAL, m->type_uint, bits,
+                                     vc_uint(vc, channel * 8)),
+                              vc_uint(vc, 0xff)));
+
+            /* Unscaled, the byte's integer value, as vec_read() takes it. */
+            *value = op->u8_unscaled ? byte :
+                     SPV_OP(m, SPV_OP_FDIV, m->type_float, byte, spv_float(m, 255.0f));
+        } else {
+            *value = op->f16 ?
+                SPV_OP(m, SPV_OP_COMPOSITE_EXTRACT, m->type_float,
+                       SPV_OP(m, SPV_OP_EXT_INST, m->type_vec2, m->glsl,
+                              GLSL_UNPACK_HALF2X16, bits), channel & 1) :
+                SPV_OP(m, SPV_OP_BITCAST, m->type_float, bits);
+        }
     }
     if (op->modifier & SGX_VEC_ABS) {
         *value = SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl, GLSL_FABS, *value);

@@ -88,6 +88,8 @@ extern bool psp2_genuine_boot_chain;
 /* What Second Loader copies out of Syscon at each boot: scratch word 0x0c and the wakeup factor. */
 void psp2_syscon_boot_state(uint32_t *context_pa, uint32_t *wakeup_factor);
 bool psp2_gpu_in_reset(void);
+/* The GPU domain entered reset: the SGX model resets (psp2-sgx.c). */
+void psp2_sgx_domain_reset(void);
 
 /* Legacy direct-NSKBL fallback: an SMC trampoline into the C stand-in device.
  * Full SKBL installs and owns its own MVBAR table. */

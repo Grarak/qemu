@@ -58,6 +58,8 @@ extern bool psp2_sgx_slc_off;
 #define SGX_EVENT_KICK          0x0AC8
 #define SGX_EVENT_TIMER         0x0ACC
 #define SGX_USE0_SERV_EVENT     0x0B10
+#define SGX_PDS_EVDM_PC_BASE    0x0B2C
+#define SGX_EMU_MEM_WRITE       0x0EBC
 #define SGX_USE1_SERV_EVENT     0x0B1C
 #define SGX_USE2_SERV_EVENT     0x0B90
 #define SGX_USE3_SERV_EVENT     0x0B9C
@@ -77,11 +79,27 @@ extern bool psp2_sgx_slc_off;
 #define SGX_MASTER_DPM_IDLE     0x4754
 #define SGX_USE_GLOBAL_SLOTNUMBER 22        /* special register g22 */
 #define SGX_USE_SPRV            0x0BA0
+#define SGX_BIF_INT_STAT        0x0C04
+#define SGX_BIF_INT_STAT_FLUSH_COMPLETE 0x00080000u
+#define SGX_BIF_CTRL_INVAL      0x0C34
+#define SGX_BIF_CTRL_INVAL_PTE  0x4u
+#define SGX_BIF_CTRL_INVAL_ALL  0x8u
 #define SGX_BIF_DIR_LIST_BASE1  0x0C38
 #define SGX_BIF_BANK0           0x0C78
 #define SGX_BIF_DIR_LIST_BASE0  0x0C84
 
 #define SGX_STATUS2_TE_RGNHDR_INIT_COMPLETE 0x20
+/*
+ * A render's end: PIXELBE_END_RENDER in bank 0, the master and every core bank, and
+ * DPM_3D_MEM_FREE (bit 0) in bank 0 and the master when the render deallocates. On a DevKit each
+ * core read 0x04142600 after a render that deallocates nothing, and bank 0 and the master
+ * 0x00040000. A TA's end, TA_FINISHED, likewise reaches every
+ * bank. sgx_event_render_end() and sgx_event_ta_end() (below) set them.
+ */
+#define SGX_PIXELBE_END_RENDER  0x00040000
+#define SGX_DPM_3D_MEM_FREE     0x00000001
+#define SGX_TA_FINISHED         0x00002000
+#define SGX_DPM_3D_DEALLOCATE   0x063C
 #define SGX_EVENT_TIMER_STATUS  0x20000000
 #define SGX_EVENT_TIMER_ENABLE  0x01000000
 #define SGX_EVENT_TIMER_VALUE   0x00ffffff
@@ -176,6 +194,7 @@ typedef struct SgxThread {
 
 typedef struct SgxScene {
     uint32_t owned, context, directory, page_count;
+    uint64_t serial;                    /* allocation order, for sgx_scene_rendered */
     /* The parameter pages in allocation order; the first holds the control stream. */
     uint32_t pages[SGX_SCENE_PAGES];
     /*
@@ -353,10 +372,11 @@ typedef struct Psp2Sgx {
      */
     uint32_t sa[SGX_NCORES][SGX_NPIPES][SGX_NREG];
     /*
-     * USE_GLOBCOM<n> holds 8 bits, but the first USSE ldr after a USSE str returns the stored
-     * value's low 14 bits (sgx_reg_write). Bit 31 marks a pending wide read. Not migrated.
+     * USE_GLOBCOM<n> holds 8 bits, but each core latches the last GLOBCOM write's low 14 bits
+     * for one read (sgx_reg_write, sgx_globcom_read): bit 31 valid, bits 17:16 the register,
+     * bits 13:0 the value. Not migrated.
      */
-    uint32_t globcom_wide[SGX_NCORES][4];
+    uint32_t globcom_latch[SGX_NCORES];
     /*
      * The pixel data master's own secondary attributes, per core and pipe: "Each data master
      * (VDM or PDM) has its own secondary attributes" (GPU User's Guide, "USSE"), so a pixel
@@ -393,6 +413,8 @@ typedef struct Psp2Sgx {
     uint32_t ta_sa[SGX_NREG], ta_state[SGX_NREG], ta_state_count;
     /* A control task failed; ta_executing (SgxExec) says one runs. Never live across a tick. */
     bool ta_failed;
+    /* A partial render deallocated: no free-list load completes until reset (sgx_dpm_load_free). */
+    bool dpm_loads_blocked;
     uint32_t ta_export_words;
     uint32_t ta_vertex_count, ta_primitive;
     uint32_t ta_next_pc, ta_clip_count, ta_draw_state_count;
@@ -524,6 +546,29 @@ static inline uint32_t *sgx_thread_sa(Psp2Sgx *s, const SgxThread *t)
     return s->sa[core][pipe];
 }
 
+/*
+ * Code base cbase's address on a core: each core executes from its own bank's copy, which the
+ * microkernel's supervised stores set core by core and a CPU store to bank 0 sets on every core
+ * (sgx_reg_write). The firmware gives the four cores the same values, so work the model does not
+ * place on a core reads core 0's.
+ */
+static inline uint32_t sgx_code_base(const Psp2Sgx *s, unsigned core, unsigned cbase)
+{
+    return (s->regs[(SGX_CORE_BANK(core) + SGX_USE_CODE_BASE0 + (cbase & 15) * 4) / 4] &
+            0x03ffffff) << 6;
+}
+
+/* A USSE thread's core: its pool slot's, else core 0. */
+static inline unsigned sgx_thread_core(Psp2Sgx *s, const SgxThread *t)
+{
+    const SgxExec *e = sgx_exec(s);
+
+    if (t >= e->thread && t < e->thread + SGX_MAX_THREADS && e->thread_core[t - e->thread]) {
+        return e->thread_core[t - e->thread] - 1;
+    }
+    return 0;
+}
+
 /* The PA a USSE thread reads: its own, or its pipe's SA when it was emitted persistent. */
 static inline uint32_t *sgx_thread_pa(Psp2Sgx *s, SgxThread *t)
 {
@@ -568,6 +613,8 @@ void sgx_event_log(Psp2Sgx *s, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
 #define EVENTLOG(s, ...) do { if ((s)->event_log) { sgx_event_log((s), __VA_ARGS__); } } while (0)
 
 void sgx_schedule(Psp2Sgx *s);
+void sgx_event_render_end(Psp2Sgx *s);
+void sgx_event_ta_end(Psp2Sgx *s);
 /*
  * For the worker, between steps of its work: threads waiting for the lock, such as
  * register writes, go first. Reset, VM stop and loadvm wait for the whole work.
@@ -712,11 +759,14 @@ void sgx_service_end(Psp2Sgx *s, SgxThread *t);
 /* Adds n tasks to a service register's COUNT for data master dm (SGX_PDSSB3_DM_*). */
 void sgx_service_count(Psp2Sgx *s, unsigned core, unsigned pipe, unsigned dm, unsigned n);
 void sgx_service_refresh(Psp2Sgx *s);
+void sgx_service_vertex_stall(Psp2Sgx *s);
 void sgx_thread_end(Psp2Sgx *s, SgxThread *t);
 void sgx_dm_slot_update(Psp2Sgx *s);
 void sgx_step(Psp2Sgx *s, SgxThread *t);
 /* The instruction at a thread's pc, as sgx_step() would fetch it. */
 bool sgx_fetch(Psp2Sgx *s, const SgxThread *t, uint64_t *insn);
+/* Whether insn is a PHAS (the OTHER2 phas of sgx_special()). */
+bool sgx_insn_is_phas(uint64_t insn);
 /* sgx_step() of the instruction sgx_fetch() read at the thread's pc. */
 void sgx_step_insn(Psp2Sgx *s, SgxThread *t, uint64_t insn);
 /*
@@ -796,9 +846,19 @@ uint8_t *sgx_texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayout 
 
 /*
  * The ISP's region arrays (ISP_MTILE1/2, ISP_MTILE, ISP_RGN_BASE and MASTER_ISP_RGN_BASE1-3)
- * with the last on-screen tile, and each core's array base.
+ * with the last on-screen tile, each core's array base, and the macrotiles the kick renders.
  */
-bool sgx_isp_regions(Psp2Sgx *s, SgxRegionLayout *l, uint32_t bases[SGX_NCORES]);
+bool sgx_isp_regions(Psp2Sgx *s, SgxRegionLayout *l, uint32_t bases[SGX_NCORES],
+                     unsigned *first, unsigned *macrotiles);
+/* The on-screen tiles a scene's primitives touch, as the TE bins them: a byte per tile. */
+void sgx_isp_scene_tiles(Psp2Sgx *s, const SgxScene *scene, const SgxRegionLayout *l,
+                         uint8_t *touched);
+/*
+ * The waiting scene a render reads, from the region arrays sgx_isp_regions returned and the
+ * render's page directory base; NULL for none.
+ */
+SgxScene *sgx_scene_rendered(Psp2Sgx *s, const SgxRegionLayout *l,
+                             const uint32_t regions[SGX_NCORES], uint32_t directory);
 /* Returns a rendered scene's parameter pages to the 3D free list and releases the scene. */
 bool sgx_scene_reclaim(Psp2Sgx *s, SgxScene *scene, const char **failure);
 /* Diagnostic recording only: a float or U8 R target's pixels clamped to RGBA8. */
@@ -831,4 +891,26 @@ static inline unsigned sgx_scenes_owned(const Psp2Sgx *s)
     }
     return owned;
 }
+/*
+ * A read of core <n>'s USE_GLOBCOM<m> (bank address addr, register value v): the first read,
+ * by a USSE ldr or the CPU, of the register the core's latch names returns the latched 14 bits
+ * and empties the latch (sgx_reg_write).
+ */
+static inline uint32_t sgx_globcom_read(Psp2Sgx *s, uint32_t addr, uint32_t v)
+{
+    uint32_t latch, *slot;
+
+    if ((addr & 0x3fff) < 0x0B40 || (addr & 0x3fff) >= 0x0B50 ||
+        addr < SGX_CORE_BANK(0) || addr >= SGX_CORE_BANK(SGX_NCORES)) {
+        return v;
+    }
+    slot = &s->globcom_latch[(addr - SGX_CORE_BANK(0)) >> 14];
+    latch = qatomic_read(slot);
+    if ((latch & 0x80000000u) && (latch >> 16 & 3) == ((addr & 0x3fff) - 0x0B40) / 4 &&
+        qatomic_cmpxchg(slot, latch, 0) == latch) {
+        return latch & 0x3fff;
+    }
+    return v;
+}
+
 #endif

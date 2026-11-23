@@ -357,11 +357,18 @@ enum {
     SGX_VEC_NORM8_U8_INT,
 };
 
+/*
+ * The signed sources of an unscaled VPCK to F32: S8 is a U8 operand (u8, u8_unscaled) whose
+ * bytes are signed, S16 an F16 operand (f16: a pair's halves) whose halves are signed integers.
+ */
+enum { SGX_VEC_INTEGER_NONE, SGX_VEC_INTEGER_S8, SGX_VEC_INTEGER_S16 };
+
 typedef struct SgxVecOperand {
     uint8_t bank;
     bool f16;               /* unified-store words and constants hold half floats */
     bool u8;                /* the word at number holds four bytes */
     bool u8_unscaled;       /* VPCK without SCALE converts the byte to a float integer */
+    uint8_t integer;        /* SGX_VEC_INTEGER_*: an unscaled VPCK's signed source */
     uint8_t norm8;          /* a destination word of four normalised bytes, SGX_VEC_NORM8_* */
     bool half_saturate;     /* VPCK to F16: a finite value beyond the largest half writes it */
     bool s16;               /* VPCK to S16: signed 16-bit integer lanes where F16 has halves */

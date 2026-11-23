@@ -2581,7 +2581,12 @@ static void psp2_pervasive_write(void *opaque, hwaddr addr, uint64_t value, unsi
         return;
     }
     if (addr >= 0x0008) {
+        const bool gpu_was_in_reset = psp2_gpu_in_reset();
+
         p->regs[addr / 4] = value;
+        if (!gpu_was_in_reset && psp2_gpu_in_reset()) {
+            psp2_sgx_domain_reset();
+        }
     }
     if (addr == PSP2_USB_POWER ||
         (addr >= PSP2_USB_MODE && addr < PSP2_USB_MODE + PSP2_USB_PORTS * 4) ||

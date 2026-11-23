@@ -492,6 +492,56 @@ static void test_vec_unpack_u8_unscaled(void)
 }
 
 /*
+ * Unscaled U8, S8 and S16 to F32 under mask x: the DevKit's words on its registers
+ * r4 = bytes ff 01 7f 80 and r6 r7 = halves 7fff 8000 0003 fffe, r2 and r3 preset to the
+ * sentinel. r3 kept it in every case. A form with skip-invalid and attribute banks decodes too.
+ */
+static void test_vec_unpack_signed(void)
+{
+    static const struct {
+        uint64_t insn;
+        float expect;
+    } cases[] = {
+        { 0x4000018400598200, 255.0f }, { 0x4000018400598201, 1.0f },
+        { 0x4000018400598202, 127.0f }, { 0x4000018400598203, 128.0f },
+        { 0x4000038400598200, -1.0f }, { 0x4000038400598201, 1.0f },
+        { 0x4000038400598202, 127.0f }, { 0x4000038400598203, -128.0f },
+        { 0x4000098400598300, 32767.0f }, { 0x4000098400598301, -32768.0f },
+        { 0x4000098400598380, 3.0f }, { 0x4000098400598381, -2.0f },
+    };
+    SgxVecInsn vec[SGX_VEC_OPS];
+
+    for (size_t n = 0; n < ARRAY_SIZE(cases); n++) {
+        uint32_t temp[124] = { 0 }, output[SGX_USSE_REGISTERS] = { 0 };
+        uint32_t primary[SGX_USSE_REGISTERS] = { 0 }, secondary[SGX_USSE_REGISTERS] = { 0 };
+        uint32_t internal[16] = { 0 };
+        SgxVecRegisters regs = {
+            .bank = { temp, output, primary, secondary },
+            .words = { ARRAY_SIZE(temp), SGX_USSE_REGISTERS, SGX_USSE_REGISTERS,
+                       SGX_USSE_REGISTERS },
+            .internal = internal,
+        };
+
+        temp[2] = temp[3] = 0x5a5a5a5a;
+        temp[4] = 0x807f01ff;
+        temp[6] = 0x80007fff;
+        temp[7] = 0xfffe0003;
+        g_assert_cmpuint(sgx_vec_decode(cases[n].insn, vec, &error_abort), ==, 1);
+        g_assert_cmpuint(vec->mask, ==, 1);
+        g_assert_true(sgx_vec_execute(vec, 1, &regs, &error_abort));
+        g_assert_cmphex(temp[2], ==, float_bits(cases[n].expect));
+        g_assert_cmphex(temp[3], ==, 0x5a5a5a5a);
+    }
+    g_assert_cmpuint(sgx_vec_decode(0x4080038680998600, vec, &error_abort), ==, 1);
+    g_assert_cmpuint(vec->src[0].integer, ==, SGX_VEC_INTEGER_S8);
+    g_assert_cmpuint(sgx_vec_decode(0x4080018680998600, vec, &error_abort), ==, 1);
+    g_assert_true(vec->src[0].u8_unscaled);
+    /* Scaled S8 and an S8 mask xy are not measured and fail closed. */
+    g_assert_cmpuint(sgx_vec_decode(0x40000384005d8200, vec, NULL), ==, 0);
+    g_assert_cmpuint(sgx_vec_decode(0x4000038c00598200, vec, NULL), ==, 0);
+}
+
+/*
  * The DevKit's raw VPCK, pack.s16 and F16 non-MAD words: each word run on the
  * test's registers, the destination preset to the sentinel 0x5a5a5a5a, against the
  * word the DevKit stored.
@@ -3584,6 +3634,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/psp2-sgx/vec/pack-norm8", test_vec_pack_norm8);
     g_test_add_func("/psp2-sgx/vec/unpack-u8-unscaled", test_vec_unpack_u8_unscaled);
+    g_test_add_func("/psp2-sgx/vec/unpack-signed", test_vec_unpack_signed);
     g_test_add_func("/psp2-sgx/vec/devkit-microtests", test_vec_devkit_microtests);
     g_test_add_func("/psp2-sgx/vertex/phase-and-emit", test_vertex_phase_and_emit);
     g_test_add_func("/psp2-sgx/vertex/relocated-phase", test_vertex_relocated_phase);

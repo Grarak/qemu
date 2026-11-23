@@ -167,6 +167,59 @@ static void test_coverage_thin(void)
 enum { NEVER, LT, EQ, LE, GT, NE, GE, ALWAYS };
 enum { KEEP, ZERO, REPLACE, INCSAT, DECSAT, INVERT, INC, DEC };
 
+/* The tiles (32 px) a triangle list touches as the TE bins them: a bit per tile, 16 x 16. */
+static void binned(const int64_t (*v)[2], unsigned triangles, uint32_t rows[16])
+{
+    const int64_t tile = 32 * 16;
+
+    memset(rows, 0, 16 * sizeof(rows[0]));
+    for (unsigned n = 0; n < triangles; n++) {
+        const int64_t (*p)[2] = v + 3 * n;
+        const int64_t x0 = MIN(MIN(p[0][0], p[1][0]), p[2][0]) / tile;
+        const int64_t y0 = MIN(MIN(p[0][1], p[1][1]), p[2][1]) / tile;
+        const int64_t x1 = MAX(MAX(p[0][0], p[1][0]), p[2][0]) / tile;
+        const int64_t y1 = MAX(MAX(p[0][1], p[1][1]), p[2][1]) / tile;
+        Triangle t;
+
+        g_assert_true(triangle(&t, p));
+        for (int64_t ty = y0; ty <= MIN(y1, 15); ty++) {
+            for (int64_t tx = x0; tx <= MIN(x1, 15); tx++) {
+                if (sgx_isp_tile_touched(t.edge, 3, tx * tile, ty * tile, tile, tile)) {
+                    rows[ty] |= 1u << tx;
+                }
+            }
+        }
+    }
+}
+
+/*
+ * The TE's binning. The DevKit's rectangle over x 96..352
+ * and y 96..256 touched tile columns 3..11 and rows 3..8, its right and bottom edges on tile
+ * edges included. A tile in a triangle's bounding
+ * box whose closed corners all lie outside one edge is not touched; one corner on the edge is.
+ */
+static void test_tile_binning(void)
+{
+    static const int64_t rect[6][2] = {
+        { 96 * 16, 96 * 16 }, { 352 * 16, 96 * 16 }, { 96 * 16, 256 * 16 },
+        { 96 * 16, 256 * 16 }, { 352 * 16, 96 * 16 }, { 352 * 16, 256 * 16 },
+    };
+    static const int64_t corner[3][2] = { { 0, 0 }, { 320 * 16, 0 }, { 0, 320 * 16 } };
+    uint32_t rows[16];
+
+    binned(rect, 2, rows);
+    for (unsigned ty = 0; ty < 16; ty++) {
+        g_assert_cmphex(rows[ty], ==, ty >= 3 && ty <= 8 ? 0xff8u : 0);
+    }
+    /* x + y <= 320 px: tile (tx, ty) has its nearest corner at 32 (tx + ty). */
+    binned(corner, 1, rows);
+    for (unsigned ty = 0; ty < 16; ty++) {
+        for (unsigned tx = 0; tx < 16; tx++) {
+            g_assert_cmpuint((rows[ty] >> tx) & 1, ==, tx <= 10 && ty <= 10 && tx + ty <= 10);
+        }
+    }
+}
+
 static void test_depth(void)
 {
     uint8_t stencil = 0;
@@ -794,6 +847,7 @@ int main(int argc, char **argv)
     g_test_add_func("/psp2-sgx-isp/raster/fill-rule-square", test_fill_rule_square);
     g_test_add_func("/psp2-sgx-isp/raster/fill-rule-fan", test_fill_rule_fan);
     g_test_add_func("/psp2-sgx-isp/raster/coverage-thin", test_coverage_thin);
+    g_test_add_func("/psp2-sgx-isp/raster/tile-binning", test_tile_binning);
     g_test_add_func("/psp2-sgx-isp/depth", test_depth);
     g_test_add_func("/psp2-sgx-isp/stencil", test_stencil);
     g_test_add_func("/psp2-sgx-isp/pbe/pack", test_pbe_pack);

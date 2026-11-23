@@ -43,41 +43,82 @@ bool sgx_region_layout(Psp2Sgx *s, SgxRegionLayout *layout)
  * last on-screen tile. 3D_AA_MODE (0x42c) is 1 for 2x and 2 for 4x samples,
  * the numbering gpu_es4 gives its render targets with two samples in Y only
  * and in each axis; MASTER_ISP_RGN must then hold the scaled array.
+ *
+ * MASTER_ISP_RGN may hold whole macrotiles only: Sony's microkernel renders a
+ * MACROTILE_SYNC render target one macrotile per kick, with MASTER_ISP_RGN 0xc0
+ * of a 0x300 array (2x2 macrotiles of 4x4 tiles). The first header's MACROTILE (bits 12-15)
+ * names the first macrotile; *first and *macrotiles return the range, and the
+ * bases the arrays' starts.
  */
-bool sgx_isp_regions(Psp2Sgx *s, SgxRegionLayout *l, uint32_t bases[SGX_NCORES])
+bool sgx_isp_regions(Psp2Sgx *s, SgxRegionLayout *l, uint32_t bases[SGX_NCORES],
+                     unsigned *first, unsigned *macrotiles)
 {
     uint32_t x = s->regs[0x520 / 4], y = s->regs[0x524 / 4], stride = s->regs[0x528 / 4];
-    uint32_t size = s->regs[0x451c / 4], mode = s->regs[0x42c / 4];
+    uint32_t size = s->regs[0x451c / 4], mode = s->regs[0x42c / 4], first_header = 0;
+    unsigned macro_bytes;
+    bool found = false;
 
     if (mode > 2 || !sgx_region_decode(x, y, stride, mode == 2 ? 2 : 1, mode ? 2 : 1, 0, 0, l) ||
-        size != l->count * l->count * l->width * l->height * 12) {
+        !size || size % (l->width * l->height * 12) ||
+        size > l->count * l->count * l->width * l->height * 12) {
         qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: unsupported ISP region layout "
                       "%08x/%08x/%08x size=%x aa=%x/%x\n", x, y, stride, size, mode,
                       s->regs[(SGX_CORE_BANK(0) + 0x42c) / 4]);
         return false;
     }
+    macro_bytes = l->width * l->height * 12;
+    *macrotiles = size / macro_bytes;
+    *first = 0;
     bases[0] = s->regs[0x408 / 4] & ~3u;
     for (unsigned core = 1; core < SGX_NCORES; core++) {
         bases[core] = s->regs[(0x4510 + (core - 1) * 4) / 4] & ~3u;
     }
+    if (*macrotiles < l->count * l->count) {
+        if (!sgx_vread(s, bases[0], 4, &first_header, "ISP region")) {
+            return false;
+        }
+        *first = (first_header >> 12) & 15;
+        if (*first + *macrotiles > l->count * l->count) {
+            qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: ISP region array %08x: macrotiles "
+                          "%u+%u of %u\n", bases[0], *first, *macrotiles, l->count * l->count);
+            return false;
+        }
+        for (unsigned core = 0; core < SGX_NCORES; core++) {
+            bases[core] -= *first * macro_bytes;
+        }
+    }
+    /*
+     * A MACROTILE_SYNC target's every on-screen macrotile ends in LASTREGION when its
+     * macrotiles are kicked: sgx_region_init marks only the screen's last tile, so Sony's
+     * firmware sets the others. A kick's screen is bounded by its own macrotiles'.
+     */
     for (unsigned tx = 0; tx < l->count * l->width; tx++) {
         for (unsigned ty = 0; ty < l->count * l->height; ty++) {
+            const unsigned macro = tx / l->width * l->count + ty / l->height;
             uint32_t header;
 
+            if (macro - *first >= *macrotiles) {
+                continue;
+            }
             if (!sgx_vread(s, bases[0] + sgx_region_index(l, tx, ty) * 12, 4, &header,
                            "ISP region")) {
                 return false;
             }
             if (header & 0x80000000) {
-                l->xmax = tx;
-                l->ymax = ty;
-                return true;
+                l->xmax = found ? MAX(l->xmax, tx) : tx;
+                l->ymax = found ? MAX(l->ymax, ty) : ty;
+                found = true;
+                if (*macrotiles == l->count * l->count) {
+                    return true;
+                }
             }
         }
     }
-    qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: ISP region array %08x has no last region\n",
-                  bases[0]);
-    return false;
+    if (!found) {
+        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: ISP region array %08x has no last region\n",
+                      bases[0]);
+    }
+    return found;
 }
 
 /* Empty-region initialisation. The layout is checked against the guest's
@@ -946,8 +987,7 @@ static void sgx_vertex_check(Psp2Sgx *s, uint32_t task, uint32_t entry,
 static bool sgx_host_vertices(Psp2Sgx *s)
 {
     uint32_t task = s->ta_vertex_task[0];
-    uint32_t entry = ((s->regs[(SGX_USE_CODE_BASE0 + (task & 15) * 4) / 4] &
-                       0x3ffffff) << 6) + ((task >> 4) & 0xfffff) * 8;
+    uint32_t entry = sgx_code_base(s, 0, task & 15) + ((task >> 4) & 0xfffff) * 8;
     uint64_t code[SGX_USSE_WINDOW];
     g_autofree SgxVertexOutput *positions = NULL;
     g_autoptr(GPtrArray) texels = g_ptr_array_new_with_free_func(g_free);
@@ -1090,22 +1130,29 @@ static bool sgx_host_vertices(Psp2Sgx *s)
     return true;
 }
 
-/* Reserve one global parameter page for the retained position payload. This
- * is an opt-in allocation stage, not a complete scene or a TA completion. */
-/* Publish a conservative tile list for the supported fullscreen opaque quad.
- * Both triangles may be submitted to every tile: ISP coverage clips them.
- * Each tile has one owner among four cores. No completion is emitted here. */
+static uint64_t scene_serial;
+
+/*
+ * Publish the scene's tiles: those its primitives touch as the TE bins them
+ * (sgx_isp_scene_tiles) lose EMPTY in one owner core's array, and the rest stay EMPTY in
+ * all four, so the ISP skips them and their pixels keep their bytes, as on the DevKit.
+ * Every touched tile's control stream holds the whole
+ * scene: ISP coverage clips it. No completion is emitted here.
+ */
 static bool sgx_scene_regions(Psp2Sgx *s, uint32_t control)
 {
     SgxRegionLayout l;
     unsigned entries, published = 0;
     g_autofree uint32_t *headers = NULL;
+    g_autofree uint8_t *touched = NULL;
 
     if (!sgx_region_layout(s, &l) || (control & ~0x0fffffc0u)) {
         return false;
     }
     entries = l.count * l.count * l.width * l.height;
     headers = g_new(uint32_t, 4 * entries);
+    touched = g_new(uint8_t, (l.xmax + 1) * (l.ymax + 1));
+    sgx_isp_scene_tiles(s, &s->scene[s->ta_scene], &l, touched);
     for (unsigned core = 0; core < 4; core++) {
         uint32_t base = s->regs[(0x821c + core * 0x4000) / 4];
         if ((uint64_t)base + entries * 12 > (1ULL << 32)) {
@@ -1122,7 +1169,8 @@ static bool sgx_scene_regions(Psp2Sgx *s, uint32_t control)
                     return false;
                 }
                 unsigned owner = (tx & 1) | ((ty & 1) << 1);
-                bool covered = tx <= l.xmax && ty <= l.ymax && owner == core;
+                bool covered = tx <= l.xmax && ty <= l.ymax && owner == core &&
+                               touched[ty * (l.xmax + 1) + tx];
                 headers[core * entries + index] = covered ?
                     ((old & ~0x03000400u) | (core << 24)) : (old | 0x400);
                 published += covered;
@@ -1145,8 +1193,10 @@ static bool sgx_scene_regions(Psp2Sgx *s, uint32_t control)
         uint32_t base = s->regs[(0x821c + core * 0x4000) / 4];
         for (unsigned index = 0; index < entries; index++) {
             uint32_t h = headers[core * entries + index];
-            if (!sgx_vwrite(s, base + index * 12 + 4, 4, h & 0x400 ? 0 : control,
-                            SGX_SLC_VERTEX, "scene control pointer") ||
+            /* An EMPTY header's CONTROLBASE keeps what was there. */
+            if ((!(h & 0x400) &&
+                 !sgx_vwrite(s, base + index * 12 + 4, 4, control, SGX_SLC_VERTEX,
+                             "scene control pointer")) ||
                 !sgx_vwrite(s, base + index * 12, 4, h, SGX_SLC_VERTEX,
                             "scene region publish")) {
                 return false;
@@ -1156,9 +1206,60 @@ static bool sgx_scene_regions(Psp2Sgx *s, uint32_t control)
     return true;
 }
 
+/*
+ * A render reads the scene whose control stream a non-EMPTY on-screen region header names
+ * (word 1, CONTROLBASE), in any core's array. A scene no primitive touched leaves every tile
+ * EMPTY and word 1 unwritten, as on the DevKit: the ISP renders
+ * none of its tiles, and the model takes the oldest waiting scene of the render's page
+ * directory, whose pages the render then frees. Open: how the DPM names an all-EMPTY
+ * scene's pages (DPM_STATE_CONTEXT_ID).
+ */
+SgxScene *sgx_scene_rendered(Psp2Sgx *s, const SgxRegionLayout *l,
+                             const uint32_t regions[SGX_NCORES], uint32_t directory)
+{
+    SgxScene *oldest = NULL;
+
+    for (unsigned ty = 0; ty <= l->ymax; ty++) {
+        for (unsigned tx = 0; tx <= l->xmax; tx++) {
+            for (unsigned core = 0; core < SGX_NCORES; core++) {
+                const uint32_t at = regions[core] + sgx_region_index(l, tx, ty) * 12;
+                uint32_t header, control;
+
+                if (!sgx_vread(s, at, 4, &header, "ISP region")) {
+                    return NULL;
+                }
+                if (header & 0x600) {
+                    continue;
+                }
+                if (!sgx_vread(s, at + 4, 4, &control, "ISP control")) {
+                    return NULL;
+                }
+                for (unsigned n = 0; n < SGX_MAX_SCENES; n++) {
+                    if (s->scene[n].owned &&
+                        control == s->scene[n].pages[0] * 4096 +
+                                   sgx_scene_control(&s->scene[n])) {
+                        return &s->scene[n];
+                    }
+                }
+                return NULL;
+            }
+        }
+    }
+    for (unsigned n = 0; n < SGX_MAX_SCENES; n++) {
+        if (s->scene[n].owned && s->scene[n].directory == directory &&
+            (!oldest || s->scene[n].serial < oldest->serial)) {
+            oldest = &s->scene[n];
+        }
+    }
+    return oldest;
+}
+
 /* Allocation rejections name their check under PSP2_SGX_STATE_TRACE. */
 static bool scene_reject(Psp2Sgx *s, unsigned draw, unsigned vertex, const char *reason)
 {
+    /* The TA stops here, so the guest sees its GPU lock up: say why. */
+    qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: scene refused: %s, draw %u of %u\n", reason,
+                  draw, s->scene[s->ta_scene].draw_count);
     if (s->state_trace) {
         const SgxScene *scene = &s->scene[s->ta_scene];
 
@@ -1276,9 +1377,7 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
         return scene_reject(s, 0, UINT_MAX, "scene pages");
     }
     if ((s->regs[0x724 / 4] & 65535) + l.pages > 65535 ||
-        (s->regs[0x724 / 4] >> 16) + l.pages > 65535 ||
-        (s->regs[0x72c / 4] & 65535) + l.pages > 65535 ||
-        (s->regs[0x72c / 4] >> 16) + l.pages > 65535) {
+        (s->regs[0x724 / 4] >> 16) + l.pages > 65535) {
         return scene_reject(s, 0, UINT_MAX, "entry state");
     }
     payload = g_malloc0(l.pages * 4096);
@@ -1333,10 +1432,14 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
             /*
              * The back words apply to back-facing primitives, which the host
              * raster draws with the front words. That is exact when they are
+             * the front words, and then the back ISPC word is the front's,
+             * stencil included (0x0e4900ff mirrored, say). Default back words keep the
+             * ISPC word 0x0e000000.
              */
             ((state[4] & ~0x00100000u) != 0x00c00200 &&
              (state[4] != state[1] || state[5] != state[2] || state[6] != state[3])) ||
-            state[5] || state[6] != 0x0e000000 ||
+            state[5] || (state[6] != 0x0e000000 &&
+                         (state[4] != state[1] || state[6] != state[3])) ||
             /*
              * PDSSTATEPTR's middle word is the pixel DMS information, which libgxm
              * writes between the secondary and primary PDS
@@ -1361,17 +1464,16 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
              * texcoords are; the host raster reads the executed float outputs.
              */
             (state[23] & ~texcoords)) {
-            if (s->state_trace) {
-                g_autoptr(GString) words = g_string_new(NULL);
+            g_autoptr(GString) words = g_string_new(NULL);
 
-                for (unsigned n = 0; n < 24; n++) {
-                    g_string_append_printf(words, "%s%08x", n ? "/" : "", state[n]);
-                }
-                fprintf(stderr, "SGX scene material rejected draw=%u vertices=%u "
-                        "primitive=%u state=%s%s%s\n",
-                        draw, vertices, scene->primitive[draw], words->str,
-                        err ? " layout: " : "", err ? error_get_pretty(err) : "");
+            for (unsigned n = 0; n < 24; n++) {
+                g_string_append_printf(words, "%s%08x", n ? "/" : "", state[n]);
             }
+            /* The TA stops here, so the guest sees its GPU lock up: say why. */
+            qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: scene refused: draw %u's material, "
+                          "vertices=%u primitive=%u state=%s%s%s\n",
+                          draw, vertices, scene->primitive[draw], words->str,
+                          err ? " layout: " : "", err ? error_get_pretty(err) : "");
             error_free(err);
             return false;
         }
@@ -1517,9 +1619,14 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
             return scene_reject(s, 0, UINT_MAX, "scene payload write");
         }
     }
-    /* Detach the taken pages; the new head has no previous page. */
+    /*
+     * The taken pages stay linked as a chain of their own, which the 3D frees whole
+     * (sgx_scene_reclaim): the last one loses its next page, and the new head its previous
+     * one. The DevKit's TA left 0x40 0xffff0041 and 0x41 0x0040ffff, with 0x42 the new head.
+     */
     for (unsigned n = 0; n <= l.pages; n++) {
-        stl_le_p(word, n < l.pages ? 0xffffffff : link[n] | 0xffff0000);
+        stl_le_p(word, n + 1 < l.pages ? link[n] :
+                       n < l.pages ? link[n] | 65535 : link[n] | 0xffff0000);
         if (!sgx_phys_write(link_pa[n], word, 4, SGX_SLC_VERTEX)) {
             /* Restore the links if a physical transaction failed. */
             for (unsigned k = 0; k <= n; k++) {
@@ -1534,13 +1641,14 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
     if (sgx_dpm_lists_shared(s, 0)) {
         s->regs[0x70c / 4] = s->regs[0x700 / 4];
     }
+    /* GLOBAL_PAGE_STATUS (0x072c) counts global pages; this model's scenes take none. */
     s->regs[0x724 / 4] += l.pages * 0x10001;
-    s->regs[0x72c / 4] += l.pages * 0x10001;
     scene->owned = 1;
     scene->page_count = l.pages;
     memcpy(scene->pages, page, l.pages * sizeof(page[0]));
     scene->context = (s->regs[0x630 / 4] >> 2) & 1;
     scene->directory = s->ta_directory;
+    scene->serial = ++scene_serial;
     if (!sgx_scene_regions(s, page[0] * 4096 + control)) {
         return scene_reject(s, 0, UINT_MAX, "region publication");
     }
@@ -1616,8 +1724,7 @@ void sgx_ta_tick(Psp2Sgx *s)
                  * context until downstream work releases it. Deliver the real
                  * TA-finished input through the firmware's event PDS program. */
                 s->ta_status = 5;
-                s->regs[SGX_EVENT_STATUS / 4] |= 0x2000;
-                s->regs[(0x4000 + SGX_EVENT_STATUS) / 4] |= 0x2000;
+                sgx_event_ta_end(s);
                 sgx_queue_pds(s, s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_EXEC) / 4] & ~15u,
                               s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_DATA) / 4] & 31,
                               0x10, 0, 1, sgx_event_sideband(s, SGX_CORE_BANK(0)));
@@ -1651,6 +1758,8 @@ void sgx_ta_tick(Psp2Sgx *s)
     s->ta_status = 3;
     /* The stream stopped, so the draws these jobs were filling in go nowhere. */
     sgx_vertex_discard(s);
+    qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: TA stopped at %08x: %s, %u draws; "
+                  "no TA_FINISHED\n", s->ta_pc, failure, s->scene[s->ta_scene].draw_count);
 done:
     s->exec.ta_executing = false;
 }
@@ -1781,11 +1890,24 @@ static SgxRenderProgressResult sgx_tile_pass_progress(void *opaque)
  * The render's DPM deallocation. It reads and links the page table through the render's
  * memory context (BIF_BANK0 INDEX_3D), which the caller has in place: the ISP's borrowed
  * TA context in sgx_isp_tick, isp_executing in sgx_isp_soft_tick.
+ *
+ * The DevKit: DEALLOCATE's ENABLE (bit 1)
+ * frees the scene's pages, which the TA left linked as a chain of their own
+ * (sgx_scene_allocate), to the free list's tail. The old tail links to the chain's first
+ * page; both lists' status registers keep their heads and take the chain's last page as
+ * the tail. PAGE_STATUS (0x0724) drops by the pages in both halves, DPM_PAGE (0x0728) reads
+ * 0xfffe, and GLOBAL_PAGE_STATUS (0x072c) keeps its value: this model's scenes take no
+ * global pages. A render without PARTIAL_RENDER also sets both lists' STATUS2 (0x0710,
+ * 0x071c) to the new tail's previous page, as it held the old tail's; a partial render
+ * leaves them. After a partial render that deallocates, no free-list load completes
+ * (sgx_dpm_load_free).
  */
 bool sgx_scene_reclaim(Psp2Sgx *s, SgxScene *scene, const char **failure)
 {
     uint32_t table = s->regs[0x600 / 4] & ~15u;
-    uint32_t status = s->regs[0x70c / 4], head = status & 65535;
+    uint32_t status = s->regs[0x70c / 4], tail = status >> 16;
+    const uint32_t deallocate = s->regs[0x63c / 4];
+    const bool partial = s->regs[0x658 / 4] & 1;
     const uint32_t *pages = scene->pages;
     const uint32_t count = scene->page_count;
     uint32_t link = 0, owned = 0;
@@ -1804,12 +1926,13 @@ bool sgx_scene_reclaim(Psp2Sgx *s, SgxScene *scene, const char **failure)
      * returns no pages, which stay allocated in the table. A driver that renders so
      * relinks its free list itself before the next render loads it.
      */
-    if (!(s->regs[0x63c / 4] & 3)) {
+    if (!(deallocate & 3)) {
         scene->owned = 0;
         return true;
     }
+    /* GLOBAL alone would return only global pages; no run has set it alone. */
     *failure = "3D context";
-    if ((s->regs[0x63c / 4] & 3) != 3) {
+    if (!(deallocate & 2)) {
         return false;
     }
     /*
@@ -1819,57 +1942,55 @@ bool sgx_scene_reclaim(Psp2Sgx *s, SgxScene *scene, const char **failure)
      * (DPM_TASK_TA_FREE) and this scene's pool, past its allocated pages, for 3D.
      */
     *failure = "3D pool";
-    if (table > UINT32_MAX - 0x40000 || head == 65535 || !count ||
-        (s->regs[0x724 / 4] & 65535) < count || (s->regs[0x724 / 4] >> 16) < count ||
-        (s->regs[0x72c / 4] & 65535) < count || (s->regs[0x72c / 4] >> 16) < count) {
+    if (table > UINT32_MAX - 0x40000 || tail == 65535 || !count ||
+        (s->regs[0x724 / 4] & 65535) < count || (s->regs[0x724 / 4] >> 16) < count) {
         return false;
     }
     *failure = "3D page links";
-    if (!sgx_vread(s, table + head * 4, 4, &link, "3D free head") || (link >> 16) != 65535 ||
-        !sgx_xlate(s, table + head * 4, &pa, "3D free head")) {
+    if (!sgx_vread(s, table + tail * 4, 4, &link, "3D free tail") || (link & 65535) != 65535 ||
+        !sgx_xlate(s, table + tail * 4, &pa, "3D free tail")) {
         if (s->state_trace) {
-            fprintf(stderr, "SGX 3D reclaim links head=%04x link=%08x\n", head, link);
+            fprintf(stderr, "SGX 3D reclaim links tail=%04x link=%08x\n", tail, link);
         }
         return false;
     }
     for (unsigned n = 0; n < count; n++) {
-        if (pages[n] == head ||
+        const uint32_t chain = (n ? pages[n - 1] : 65535) << 16 |
+                               (n + 1 < count ? pages[n + 1] : 65535);
+
+        if (pages[n] == tail ||
             !sgx_vread(s, table + pages[n] * 4, 4, &owned, "3D owned page") ||
-            owned != UINT32_MAX ||
+            owned != chain ||
             !sgx_xlate(s, table + pages[n] * 4, &pa, "3D released page")) {
             if (s->state_trace) {
-                fprintf(stderr, "SGX 3D reclaim links head=%04x link=%08x page=%04x "
-                        "owned=%08x\n", head, link, pages[n], owned);
+                fprintf(stderr, "SGX 3D reclaim links tail=%04x link=%08x page=%04x "
+                        "owned=%08x chain=%08x\n", tail, link, pages[n], owned, chain);
             }
             return false;
         }
     }
-    /*
-     * Prepend the pages in allocation order, leaving the tail and its previous
-     * link unchanged. Every link translated above, so no write faults.
-     */
+    /* Every link translated above, so no write faults. */
     *failure = "3D page write";
-    for (unsigned n = 0; n < count; n++) {
-        const uint32_t previous = n ? pages[n - 1] : 65535;
-        const uint32_t next = n + 1 < count ? pages[n + 1] : head;
-
-        if (!sgx_vwrite(s, table + pages[n] * 4, 4, previous << 16 | next, SGX_SLC_PIXEL,
-                        "3D released page")) {
-            return false;
-        }
-    }
-    if (!sgx_vwrite(s, table + head * 4, 4, pages[count - 1] << 16 | (link & 65535),
-                    SGX_SLC_PIXEL, "3D free head")) {
+    if (!sgx_vwrite(s, table + pages[0] * 4, 4, tail << 16 | (count > 1 ? pages[1] : 65535),
+                    SGX_SLC_PIXEL, "3D released page") ||
+        !sgx_vwrite(s, table + tail * 4, 4, (link & 0xffff0000) | pages[0], SGX_SLC_PIXEL,
+                    "3D free tail")) {
         return false;
     }
+    s->regs[0x70c / 4] = pages[count - 1] << 16 | (status & 65535);
     /* A TA list in the same parameter buffer is this list (sgx_dpm_lists_shared). */
     if (sgx_dpm_lists_shared(s, 0)) {
-        s->regs[0x700 / 4] = (status & 0xffff0000) | pages[0];
+        s->regs[0x700 / 4] = pages[count - 1] << 16 | (s->regs[0x700 / 4] & 65535);
     }
-    s->regs[0x70c / 4] = (status & 0xffff0000) | pages[0];
+    if (!partial) {
+        s->regs[0x710 / 4] = s->regs[0x71c / 4] = count > 1 ? pages[count - 2] : tail;
+    } else {
+        s->dpm_loads_blocked = true;
+    }
     s->regs[0x724 / 4] -= count * 0x10001;
-    s->regs[0x72c / 4] -= count * 0x10001;
-    TRACE(s, "SGX experimental 3D released pages=%u free_head=%04x\n", count, pages[0]);
+    s->regs[0x728 / 4] = 0xfffe;
+    TRACE(s, "SGX 3D released pages=%u free_tail=%04x%s\n", count, pages[count - 1],
+          partial ? " (partial render)" : "");
     scene->owned = 0;
     return true;
 }
@@ -2180,7 +2301,7 @@ void sgx_isp_tick(Psp2Sgx *s)
     SgxScene *retained = NULL;
     uint32_t directory = (s->regs[SGX_BIF_BANK0 / 4] >> 12) & 15;
     uint32_t base = s->regs[0xcac / 4] & 0xfff00000, framebuffer, format, zls;
-    unsigned zloads = 0;
+    unsigned zloads = 0, first_macrotile, macrotiles;
     float background;
     unsigned width, height, right, bpp, bytes, extent, origin, page_count;
     bool tiled;
@@ -2235,25 +2356,14 @@ void sgx_isp_tick(Psp2Sgx *s)
     width = ((packet[2] & 0x3fff) + 1) * 2;
     bpp = format == SGX_PBE_F16F16F16F16_RGBA || format == SGX_PBE_F16F16F16F16_ABGR ||
           format == SGX_PBE_F32F32_GR ? 8 : format == SGX_PBE_U8_R ? 1 : 4;
-    if (!sgx_isp_regions(s, &l, regions)) {
+    /* This renderer takes a whole array, so no MACROTILE_SYNC target. */
+    if (!sgx_isp_regions(s, &l, regions, &first_macrotile, &macrotiles) ||
+        macrotiles != l.count * l.count) {
         failure = "region layout";
         goto done;
     }
-    /*
-     * An on-screen region header's second word points to the control stream
-     * to render (sgx_scene_regions), which names one of the waiting scenes.
-     */
     failure = "retained scene";
-    if (!sgx_vread(s, regions[0] + sgx_region_index(&l, 0, 0) * 12 + 4, 4, &word,
-                   "ISP control")) {
-        goto done;
-    }
-    for (unsigned n = 0; n < SGX_MAX_SCENES && !retained; n++) {
-        if (s->scene[n].owned &&
-            word == s->scene[n].pages[0] * 4096 + sgx_scene_control(&s->scene[n])) {
-            retained = &s->scene[n];
-        }
-    }
+    retained = sgx_scene_rendered(s, &l, regions, ta.directory);
     if (!retained) {
         goto done;
     }
@@ -2613,8 +2723,7 @@ void sgx_isp_tick(Psp2Sgx *s)
     if (!failure && sgx_scene_reclaim(s, retained, &failure)) {
         /* Memory-free and pixel-end-render are now results of completed work.
          * The firmware's event handler performs its own fence/host notification. */
-        s->regs[SGX_EVENT_STATUS / 4] |= 0x40001;
-        s->regs[(0x4000 + SGX_EVENT_STATUS) / 4] |= 0x40001;
+        sgx_event_render_end(s);
         sgx_queue_pds(s, s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_EXEC) / 4] & ~15u,
                       s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_DATA) / 4] & 31,
                       0xc, 0, 1, sgx_event_sideband(s, SGX_CORE_BANK(0)));

@@ -122,6 +122,16 @@ bool sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0, uint32
     if (units > 32) {
         return false;
     }
+    /*
+     * PDS_EVDM_PC_BASE: the event program's first code word, as a word address. The DevKit read
+     * 0x0004000c, 0x0004008c and 0x000400cc in core 0 after event programs at 0x00100000,
+     * 0x00100200 and 0x00100300 with 3 data units, and 0x100cc888
+     * for a 2-unit program at 0x40332200.
+     */
+    if (SGX_PDSSB3_DM(sideband) == SGX_PDSSB3_DM_EVENT && core && core <= SGX_NCORES &&
+        !e->worker) {
+        s->regs[(SGX_CORE_BANK(core - 1) + SGX_PDS_EVDM_PC_BASE) / 4] = code >> 2;
+    }
     for (row = 0; row < units * 4; row++) {
         if (!sgx_vread(s, exec + 4 * row, 4, &w, "PDS data")) {
             return false;
@@ -512,6 +522,28 @@ bool sgx_ta_state(Psp2Sgx *s, uint32_t exec, uint32_t info,
              * (e8c32084a3f28000).
              */
             memcpy(t.pa, secondary ? s->ta_sa : pa, sizeof(t.pa));
+            if (secondary) {
+                /*
+                 * A vertex secondary program that does not open with a PHAS never
+                 * completes on the DevKit: every vertex task queues behind it (USE
+                 * pipe 0's SERV_VERTEX not EMPTY on all four cores), the TA never
+                 * finishes and nothing reaches the MTE. With a PHAS prepended, and
+                 * nothing else changed, the same draw renders.
+                 */
+                uint64_t first;
+
+                if (!sgx_fetch(s, &t, &first)) {
+                    return false;
+                }
+                if (!sgx_insn_is_phas(first)) {
+                    qemu_log_mask(LOG_GUEST_ERROR,
+                                  "psp2.sgx: TA vertex secondary at base %u pc 0x%x opens "
+                                  "with %016" PRIx64 ", not a PHAS; the DevKit's USE never "
+                                  "completes such a task\n", t.cbase, t.pc, first);
+                    sgx_service_vertex_stall(s);
+                    return false;
+                }
+            }
             for (unsigned n = 0; n < 4096 && t.active && !s->ta_failed; n++) {
                 sgx_step(s, &t);
             }

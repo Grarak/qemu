@@ -736,9 +736,7 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
             sgx_step(s, &t);
         }
         if (t.active || s->ta_failed) {
-            uint32_t code_base = (s->regs[(SGX_USE_CODE_BASE0 +
-                                           (secondary_task[0] & 15) * 4) / 4] &
-                                  0x03ffffff) << 6;
+            uint32_t code_base = sgx_code_base(s, 0, secondary_task[0] & 15);
             uint32_t entry_pc = (secondary_task[0] >> 4) & 0xfffff;
 
             qemu_log_mask(LOG_GUEST_ERROR,
@@ -765,8 +763,7 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
         }
         memcpy(s->ta_sa, t.pa, sizeof(t.pa));
     }
-    uint32_t entry = ((s->regs[(SGX_USE_CODE_BASE0 + (task[0] & 15) * 4) / 4] & 0x3ffffff) << 6) +
-                     ((task[0] >> 4) & 0xfffff) * 8;
+    uint32_t entry = sgx_code_base(s, 0, task[0] & 15) + ((task[0] >> 4) & 0xfffff) * 8;
     /* sgx_texture_load() decodes the issued texture's state words and rejects unknown ones. */
     if (!sgx_vertex_layout(state[19], state[22], &vertex_layout, &err) ||
         !raster_interface(&pixel, &vertex_layout, &interface, &used, &err)) {

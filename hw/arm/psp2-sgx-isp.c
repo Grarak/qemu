@@ -53,9 +53,11 @@
 #define ZLS_LOADTILED       0x00001000
 #define ZLS_SLOADEN         0x00002000
 #define ZLS_ZLOADEN         0x00004000
+#define ZLS_MLOADEN         0x00008000
 #define ZLS_STORETILED      0x00010000
 #define ZLS_SSTOREEN        0x00020000
 #define ZLS_ZSTOREEN        0x00040000
+#define ZLS_MSTOREEN        0x00080000
 #define RGN_EMPTY           0x00000400
 #define RGN_ZLOADENABLE     0x20000000
 #define RGN_ZSTOREENABLE    0x40000000
@@ -154,6 +156,9 @@ typedef struct Isp {
     SgxScene *scene;
     SgxRegionLayout l;
     uint32_t regions[SGX_NCORES];
+    /* the macrotiles this kick renders (all of them but for a MACROTILE_SYNC target) */
+    unsigned first_macrotile, macrotiles;
+    unsigned packet_tx, packet_ty;      /* the rendered tile whose PBE packet is kept */
     unsigned sx, sy;                    /* samples per pixel along x and y: 1 or 2 */
     unsigned xs, ys;                    /* their log2 */
     uint8_t sample_pos[4][2];           /* each sample's position in its pixel, 1/16 */
@@ -168,6 +173,7 @@ typedef struct Isp {
     uint32_t bg_prim;
     float bg_depth;
     uint8_t bg_stencil;
+    bool bg_mask;
     uint32_t zls;
     /* the tile, and the part of it rendered: one pipe's quarter, samples [x0, x1) x [y0, y1) */
     unsigned tx, ty, owner;
@@ -176,6 +182,7 @@ typedef struct Isp {
     int64_t sample_x[ISP_TILE_SAMPLES], sample_y[ISP_TILE_SAMPLES];    /* isp_sample_xy() */
     float depth[ISP_TILE_SAMPLES];
     uint8_t stencil[ISP_TILE_SAMPLES];
+    bool mask[ISP_TILE_SAMPLES];        /* isp_zls(): 0 rejects every object */
     uint32_t tag[ISP_TILE_SAMPLES];
     uint32_t o[ISP_TILE_SAMPLES][ISP_OWORDS];
     bool pending;                       /* some tag waits to be shaded */
@@ -602,6 +609,7 @@ static bool isp_setup_background(Isp *isp)
 
     memcpy(&isp->bg_depth, &s->regs[0x4b8 / 4], sizeof(isp->bg_depth));
     isp->bg_stencil = bgobj & 0xff;
+    isp->bg_mask = bgobj & 0x100;
     isp->bg_tag = bgobj & 0x200;
     isp->bg_prim = UINT32_MAX;
     if (!isp->bg_tag) {
@@ -691,6 +699,66 @@ static void isp_bin(Isp *isp)
         }
     }
     g_free(count);
+}
+
+/* floor(a / b) for b > 0. */
+static int64_t isp_floordiv(int64_t a, int64_t b)
+{
+    return a / b - (a % b < 0);
+}
+
+/*
+ * The TE's binning, which decides the tiles a TA clears EMPTY in (sgx_scene_regions): a
+ * primitive goes to a tile when its bounding box, floor(min / tile)..floor(max / tile) in
+ * 1/16 pixel, includes the tile and sgx_isp_tile_touched holds. Zero-area and culled primitives go nowhere, and neither does one whose bounding
+ * box holds no pixel centre (measured at one sample per pixel, so the centre test is applied
+ * there only). The DevKit's rectangle over x 96..352 and y 96..256 touched tile columns 3..11
+ * and rows 3..8.
+ * The primitives are the ISP's own setup: its clipping, snapping and culling.
+ * touched[] holds a byte per on-screen tile, x fastest.
+ */
+void sgx_isp_scene_tiles(Psp2Sgx *s, const SgxScene *scene, const SgxRegionLayout *l,
+                         uint8_t *touched)
+{
+    const unsigned tiles_x = l->xmax + 1, tiles_y = l->ymax + 1;
+    const int64_t tw = ISP_TILE / l->samples_x * 16, th = ISP_TILE / l->samples_y * 16;
+    const bool centres = l->samples_x == 1 && l->samples_y == 1;
+    Isp *isp = g_new0(Isp, 1);
+
+    memset(touched, 0, tiles_x * tiles_y);
+    isp->s = s;
+    isp->scene = (SgxScene *)scene;
+    isp->vertices = g_array_new(false, false, sizeof(IspVertex));
+    isp->prims = g_array_new(false, false, sizeof(IspPrim));
+    isp->draws = g_new0(IspDraw, MAX(scene->draw_count, 1u));
+    for (unsigned draw = 0; draw < scene->draw_count; draw++) {
+        isp_setup_draw(isp, draw);
+    }
+    for (uint32_t n = 0; n < isp->prims->len; n++) {
+        const IspPrim *p = isp_prim(isp, n);
+        int64_t x0, x1, y0, y1;
+
+        /* Pixel centres lie at 16 i + 8. */
+        if (centres && (isp_floordiv(p->x1 - 8, 16) < -isp_floordiv(8 - p->x0, 16) ||
+                        isp_floordiv(p->y1 - 8, 16) < -isp_floordiv(8 - p->y0, 16))) {
+            continue;
+        }
+        x0 = MAX(isp_floordiv(p->x0, tw), 0);
+        y0 = MAX(isp_floordiv(p->y0, th), 0);
+        x1 = MIN(isp_floordiv(p->x1, tw), (int64_t)tiles_x - 1);
+        y1 = MIN(isp_floordiv(p->y1, th), (int64_t)tiles_y - 1);
+        for (int64_t ty = y0; ty <= y1; ty++) {
+            for (int64_t tx = x0; tx <= x1; tx++) {
+                uint8_t *t = &touched[ty * tiles_x + tx];
+
+                *t = *t || sgx_isp_tile_touched(p->edge, p->edges, tx * tw, ty * th, tw, th);
+            }
+        }
+    }
+    g_array_free(isp->vertices, true);
+    g_array_free(isp->prims, true);
+    g_free(isp->draws);
+    g_free(isp);
 }
 
 /* ------------------------------------------------------------------ *
@@ -796,6 +864,61 @@ static double isp_fp24(double value)
     return ldexp(nearbyint(ldexp(value, 17)), exponent - 17);
 }
 
+/* v rounded to nearest (ties to even) or truncated to a significand of bits bits. */
+static double isp_significand(double v, int bits, bool nearest)
+{
+    int exponent;
+    double unit;
+
+    if (!isfinite(v) || !v) {
+        return v;
+    }
+    frexp(v, &exponent);
+    unit = ldexp(1.0, exponent - bits);
+    return (nearest ? nearbyint(v / unit) : trunc(v / unit)) * unit;
+}
+
+/*
+ * A screen-linear USE iterator (the UITR) at the point (x, y) in pixels, as the DevKit
+ * computes it. The TSP sets the plane up for
+ * each tile, with the vertices relative to the tile's top-left corner:
+ * - R is 1/det truncated to 24 significant bits;
+ * - the x and y slopes are rounded to nearest at 16;
+ * - the value at the corner is Cramer's rule (the vertex values over det) rounded at 25.
+ * The value at the point follows exactly from those and is truncated to 16 significant bits,
+ * so the F32 the USSE reads has its low 8 mantissa bits clear. Over 24 rectangles in four lanes
+ * (r, g of V0; u, v of TC0) it matches 99.0% of the DevKit's values bit for bit (97.9 to 99.6%
+ * per lane; the plain plane matched 12.9%). Most of the rest are one unit low where the exact
+ * value lies on a 16-bit boundary, which the DevKit reaches and this model misses.
+ * Not measured: back faces (a negative det), multisampled tiles, colours other than 0 and 1.
+ * NaN for a degenerate triangle.
+ */
+static double isp_uitr_linear(const Isp *isp, const IspVertex *const v[3], unsigned word,
+                              double x, double y)
+{
+    const double tx = (double)isp->tx * (ISP_TILE / isp->sx);
+    const double ty = (double)isp->ty * (ISP_TILE / isp->sy);
+    double X[3], Y[3], a[3], det, r, dx, dy, c;
+
+    for (unsigned i = 0; i < 3; i++) {
+        X[i] = v[i]->x / 16.0 - tx;
+        Y[i] = v[i]->y / 16.0 - ty;
+        a[i] = v[i]->out[word];
+    }
+    det = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
+    if (!det) {
+        return NAN;
+    }
+    r = isp_significand(1.0 / det, 24, false);
+    dx = isp_significand(((a[1] - a[0]) * (Y[2] - Y[0]) - (a[2] - a[0]) * (Y[1] - Y[0])) * r,
+                         16, true);
+    dy = isp_significand(((X[1] - X[0]) * (a[2] - a[0]) - (X[2] - X[0]) * (a[1] - a[0])) * r,
+                         16, true);
+    c = isp_significand((a[0] * (X[1] * Y[2] - X[2] * Y[1]) + a[1] * (X[2] * Y[0] - X[0] * Y[2]) +
+                         a[2] * (X[0] * Y[1] - X[1] * Y[0])) * r, 25, true);
+    return isp_significand(c + dx * (x - tx) + dy * (y - ty), 16, false);
+}
+
 /* The output word and lanes a DOUTI set names for a draw; -1 for none. */
 static int isp_set_word(const IspDraw *d, unsigned use, unsigned *lanes)
 {
@@ -877,6 +1000,11 @@ static void isp_attribute(const Isp *isp, const IspQuad *q, unsigned k, const Is
         }
         if (quantise) {
             sum = isp_fp24(sum);
+        }
+        if (!perspective && !quantise) {
+            const double linear = isp_uitr_linear(isp, v, word + c, q->x[k], q->y[k]);
+
+            sum = isnan(linear) ? sum : linear;
         }
         value[c] = perspective ? sum / (quantise ? isp_fp24(rhw) : rhw) : sum;
     }
@@ -1190,210 +1318,6 @@ static const IspPdsRun *isp_pixel_pds(Isp *isp, uint32_t va, unsigned units, uin
                               &record);
     }
     return run;
-}
-
-/*
- * Debugging: PSP2_SGX_ISP_DRAWS=dir writes, for the first 32 renders whose draw count is
- * listed in PSP2_SGX_ISP_DRAWS_COUNTS (every render when unset), rNNNN-draws.txt with each
- * draw's state words, primitives, first vertices, what its pixel PDS program issues for tile
- * (0, 0), rNNNN-dD-code.bin, its USSE program's first 64 instructions for ussedis.py, and
- * rNNNN-dD-tT.ppm and -a.pgm, level 0 of each byte-format texture it samples.
- * PSP2_SGX_ISP_DRAWS_AFTER=seconds skips renders before that much virtual time (the shell's).
- */
-static void isp_dump_draws(Isp *isp)
-{
-    static unsigned renders, dumped;
-    const char *dir = g_getenv("PSP2_SGX_ISP_DRAWS");
-    const char *counts = g_getenv("PSP2_SGX_ISP_DRAWS_COUNTS");
-    const unsigned render = renders++;
-    g_autofree char *path = NULL;
-    g_autofree char *want = NULL;
-    FILE *f;
-
-    if (!dir || dumped >= 32) {
-        return;
-    }
-    if (g_getenv("PSP2_SGX_ISP_DRAWS_AFTER") &&
-        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) <
-        atoll(g_getenv("PSP2_SGX_ISP_DRAWS_AFTER")) * NANOSECONDS_PER_SECOND) {
-        return;
-    }
-    want = g_strdup_printf(",%u,", isp->scene->draw_count);
-    if (counts) {
-        g_autofree char *list = g_strdup_printf(",%s,", counts);
-
-        if (!strstr(list, want)) {
-            return;
-        }
-    }
-    dumped++;
-    path = g_strdup_printf("%s/r%04u-draws.txt", dir, render);
-    f = fopen(path, "w");
-    if (!f) {
-        return;
-    }
-    fprintf(f, "render %u: %u draws, %u prims, %ux%u tiles, samples %ux%u\n", render,
-            isp->scene->draw_count, isp->prims->len, isp->tiles_x, isp->tiles_y, isp->sx,
-            isp->sy);
-    fprintf(f, "DOUBLE_PIXEL_PARTITIONS %08x DMS_CTRL %08x\n", isp->s->regs[0x148 / 4],
-            isp->s->regs[0xa74 / 4]);
-    fprintf(f, "background BGOBJ %08x BGOBJDEPTH %08x BGOBJTAG %08x ZLSCTL %08x",
-            isp->s->regs[0x4bc / 4], isp->s->regs[0x4b8 / 4], isp->s->regs[0x4c4 / 4],
-            isp->zls);
-    if (isp->bg_prim != UINT32_MAX) {
-        const IspPrim *p = isp_prim(isp, isp->bg_prim);
-
-        fprintf(f, " prim %u PDS %08x %08x %08x", isp->bg_prim, isp->bg_state[7],
-                isp->bg_state[8], isp->bg_state[9]);
-        for (unsigned k = 0; k < 3; k++) {
-            const IspVertex *v = isp_vertex(isp, p->v[k]);
-
-            fprintf(f, " (%.2f, %.2f)", v->x / 16.0, v->y / 16.0);
-        }
-    }
-    fprintf(f, "\n");
-    for (unsigned draw = 0; draw < isp->scene->draw_count; draw++) {
-        const IspDraw *d = &isp->draws[draw];
-        const uint32_t word = d->state[9], dms = d->state[8];
-        const uint32_t va = (word & 0x7ffffff) << 4 | (dms & 0x2000 ? 0x80000000u : 0);
-        IspPdsRun run = { 0 };
-        SgxPixelInputs record = { .emit = isp_pds_record, .opaque = &run };
-        unsigned prims = 0, first = UINT_MAX;
-
-        for (unsigned n = 0; n < isp->prims->len; n++) {
-            if (isp_prim(isp, n)->draw == draw) {
-                first = MIN(first, n);
-                prims++;
-            }
-        }
-        fprintf(f, "\ndraw %u: vertices %u primitive %u, %u prims\n  state", draw,
-                isp->scene->vertices[draw], isp->scene->primitive[draw], prims);
-        for (unsigned n = 0; n < SGX_DRAW_STATE; n++) {
-            fprintf(f, " %08x", d->state[n]);
-        }
-        fprintf(f, "\n  layout ok=%d words=%u base=%d", d->layout_ok, d->layout.words,
-                d->layout.base);
-        for (unsigned n = 0; n < SGX_TEXCOORDS; n++) {
-            fprintf(f, " tc%u=%d/%u", n, d->layout.texcoord[n], d->layout.lanes[n]);
-        }
-        if (first != UINT_MAX) {
-            const IspPrim *p = isp_prim(isp, first);
-
-            for (unsigned k = 0; k < 3; k++) {
-                const IspVertex *v = isp_vertex(isp, p->v[k]);
-
-                fprintf(f, "\n  v%u x=%.2f y=%.2f z=%g rhw=%g out", k, v->x / 16.0, v->y / 16.0,
-                        v->z, v->rhw);
-                for (unsigned n = 0; n < MIN(d->layout.words, 16u); n++) {
-                    fprintf(f, " %g", v->out[n]);
-                }
-            }
-        }
-        run.ok = sgx_run_pds(isp->s, va, word >> 27, 0, 0, 0, 1, SGX_PDSSB3_DM_PIXEL, false,
-                             false, NULL, &record);
-        fprintf(f, "\n  pixel PDS %08x units %u ok=%d emitted=%d textures=%u iterators=%u",
-                va, word >> 27, run.ok, run.emitted, run.pixel.textures, run.pixel.iterators);
-        for (unsigned n = 0; n < MIN(run.pixel.iterators, SGX_PIXEL_ITERATORS); n++) {
-            fprintf(f, "\n    DOUTI %08x tag %u itr %u", run.pixel.douti[n],
-                    run.pixel.tag_size[n], run.pixel.itr_size[n]);
-        }
-        for (unsigned n = 0; n < MIN(run.pixel.textures, SGX_PIXEL_TEXTURES); n++) {
-            Error *err = NULL;
-            SgxTexture *tex = sgx_tex_get(isp->s, run.pixel.texture[n], &err);
-            hwaddr pa = 0;
-            uint32_t pte;
-
-            fprintf(f, "\n    DOUTT %08x %08x %08x %08x fconv %u", run.pixel.texture[n][0],
-                    run.pixel.texture[n][1], run.pixel.texture[n][2], run.pixel.texture[n][3],
-                    run.pixel.conversion[n]);
-            if (!tex) {
-                fprintf(f, " (%s)", error_get_pretty(err));
-                error_free(err);
-                continue;
-            }
-            sgx_xlate_pte(isp->s, run.pixel.texture[n][2], &pa, &pte, "draw dump");
-            fprintf(f, " %ux%u levels %u format %d f16 %d pa %" HWADDR_PRIx,
-                    tex->layout.width, tex->layout.height, tex->layout.levels,
-                    tex->layout.format, tex->layout.f16, pa);
-            /* Level 0 as a PPM of the colour and a PGM of the alpha. */
-            if (!tex->layout.f16 && !tex->layout.f32) {
-                const unsigned pixels = tex->layout.width * tex->layout.height;
-                g_autofree char *ppm_path = g_strdup_printf("%s/r%04u-d%u-t%u.ppm", dir,
-                                                            render, draw, n);
-                g_autofree char *pgm_path = g_strdup_printf("%s/r%04u-d%u-t%u-a.pgm", dir,
-                                                            render, draw, n);
-                g_autoptr(GString) ppm = g_string_new(NULL);
-                g_autoptr(GString) pgm = g_string_new(NULL);
-
-                g_string_append_printf(ppm, "P6\n%u %u\n255\n", tex->layout.width,
-                                       tex->layout.height);
-                g_string_append_printf(pgm, "P5\n%u %u\n255\n", tex->layout.width,
-                                       tex->layout.height);
-                for (unsigned p = 0; p < pixels; p++) {
-                    g_string_append_len(ppm, (const char *)tex->texels + p * 4, 3);
-                    g_string_append_len(pgm, (const char *)tex->texels + p * 4 + 3, 1);
-                }
-                g_file_set_contents(ppm_path, ppm->str, ppm->len, NULL);
-                g_file_set_contents(pgm_path, pgm->str, pgm->len, NULL);
-            }
-        }
-        if (run.emitted) {
-            const unsigned cbase = run.pixel.doutu[0] & 0xf;
-            const uint32_t pc = (run.pixel.doutu[0] >> 4) & 0xfffff;
-            const uint32_t base =
-                (isp->s->regs[(SGX_USE_CODE_BASE0 + cbase * 4) / 4] & 0x03ffffff) << 6;
-            g_autofree char *code_path = g_strdup_printf("%s/r%04u-d%u-code.bin", dir, render,
-                                                         draw);
-            FILE *code = fopen(code_path, "wb");
-
-            fprintf(f, "\n    DOUTU %08x %08x %08x: code base %u pc 0x%x at %08x",
-                    run.pixel.doutu[0], run.pixel.doutu[1], run.pixel.doutu[2], cbase, pc,
-                    base + pc * 8);
-            for (unsigned n = 0; code && n < 64; n++) {
-                uint64_t insn;
-
-                if (!sgx_vread_insn(isp->s, base + (pc + n) * 8, &insn)) {
-                    break;
-                }
-                fwrite(&insn, 8, 1, code);
-            }
-            if (code) {
-                fclose(code);
-            }
-        }
-        fprintf(f, "\n");
-    }
-    fclose(f);
-}
-
-/*
- * Debugging: PSP2_SGX_ISP_TRACE=X,Y logs on stderr each primitive the ISP takes over the
- * part of the tile holding pixel (X, Y), with its bounding box, ISPA word, sample range and
- * the sample's edge, clip and depth values, and each shading of the pixel: the instance's
- * first PA words and o0 as it starts, and o0 as it ends.
- */
-static int isp_trace_x = -2, isp_trace_y = -1;     /* X is -1 for none */
-
-/* Once, before the first render's workers start. */
-static void isp_trace_init(void)
-{
-    if (isp_trace_x == -2) {
-        const char *env = g_getenv("PSP2_SGX_ISP_TRACE");
-        int x = -1, y = -1;
-
-        if (!env || sscanf(env, "%d,%d", &x, &y) != 2) {
-            x = -1;
-        }
-        isp_trace_y = y;
-        isp_trace_x = x;
-    }
-}
-
-static inline bool isp_traced(const Isp *isp, unsigned px, unsigned py, unsigned k)
-{
-    return unlikely(isp_trace_x >= 0) &&
-           isp->tx * (ISP_TILE / isp->sx) + px + (k & 1) == (unsigned)isp_trace_x &&
-           isp->ty * (ISP_TILE / isp->sy) + py + (k >> 1) == (unsigned)isp_trace_y;
 }
 
 /*
@@ -1859,7 +1783,8 @@ static void isp_prim_tile(Isp *isp, uint32_t index)
          * depth to [0, 1]; a float compare of the unclamped plane is taken.
          */
         z = p->zc + p->zx * x + p->zy * y;
-        if (!sgx_isp_test(ispa, ispc, z, isp->depth[n], &isp->stencil[n], !punch)) {
+        if (!isp->mask[n] ||
+            !sgx_isp_test(ispa, ispc, z, isp->depth[n], &isp->stencil[n], !punch)) {
             continue;
         }
         if (!punch && depth_write) {
@@ -1941,9 +1866,12 @@ static void isp_prim_tile(Isp *isp, uint32_t index)
  * trunc(z * 2^24) or trunc(z * 2^16), clamped to the top value, so 1.0 goes back as it came.
  * The separate stencil buffer (libgxm's DF32_S8, S8, DF32M_S8) is a byte a sample in the
  * depth buffer's layout, and loads or stores only with its base register's ENABLE (bit 0).
- * Not modelled: DF32M's mask (MLOADEN/MSTOREEN, bit 31
- * of the F32 word; a sample with mask 0 rejects fragments, an unloaded one has mask 1) and
- * F32ZI8S, which hung the DevKit in every bare-metal run and which libgxm never selects.
+ * Every sample has a mask bit: it starts as ISP_BGOBJ's
+ * MASK (bit 8, as the stencil starts as its bits 7:0), MLOADEN loads it from bit 31 of an
+ * F32 word and MSTOREEN stores it there (libgxm's DF32M), and a sample whose mask is 0
+ * rejects every object but the background, whatever the ZLS format. Not
+ * modelled: F32ZI8S, which hung the DevKit every time and which libgxm never
+ * selects, and the mask update pass (SCE_GXM_PASS_TYPE_MASK_UPDATE).
  * Open: the sample order of a multisampled buffer.
  */
 static void isp_zls(Isp *isp, uint32_t header, bool store)
@@ -1954,6 +1882,7 @@ static void isp_zls(Isp *isp, uint32_t header, bool store)
     const bool tiled = zls & (store ? ZLS_STORETILED : ZLS_LOADTILED);
     const bool depth = zls & (store ? ZLS_ZSTOREEN : ZLS_ZLOADEN);
     const bool stencil = zls & (store ? ZLS_SSTOREEN : ZLS_SLOADEN);
+    const bool mask = format == 0 && (zls & (store ? ZLS_MSTOREEN : ZLS_MLOADEN));
     const bool enabled = (zls & (store ? ZLS_FORCEZSTORE : ZLS_FORCEZLOAD)) ||
                          (header & (store ? RGN_ZSTOREENABLE : RGN_ZLOADENABLE));
     const unsigned extent = ((zls >> 3) & 0xff) + 1;
@@ -1965,7 +1894,7 @@ static void isp_zls(Isp *isp, uint32_t header, bool store)
     const unsigned size = format == 2 ? 2 : 4;
     static bool warned[2][8];
 
-    if (!enabled || (!depth && !stencil) || (format == 2 && !depth)) {
+    if (!enabled || (!depth && !stencil && !mask) || (format == 2 && !depth)) {
         return;
     }
     if (format > 2) {
@@ -2012,6 +1941,9 @@ static void isp_zls(Isp *isp, uint32_t header, bool store)
                     if (depth) {
                         memcpy(&isp->depth[n], &magnitude, sizeof(magnitude));
                     }
+                    if (mask) {
+                        isp->mask[n] = w >> 31;
+                    }
                     if (separate) {
                         isp->stencil[n] = bytes[c];
                     }
@@ -2031,7 +1963,7 @@ static void isp_zls(Isp *isp, uint32_t header, bool store)
                                        (uint32_t)isp->stencil[n] << 24);
             } else {
                 memcpy(&w, &isp->depth[n], sizeof(w));
-                stl_le_p(data + c * 4, w);
+                stl_le_p(data + c * 4, mask ? (w & 0x7fffffff) | (uint32_t)isp->mask[n] << 31 : w);
                 bytes[c] = isp->stencil[n];
             }
         }
@@ -2261,6 +2193,7 @@ static bool isp_tile(Isp *isp, unsigned tx, unsigned ty, unsigned pipe)
     ISP_FOR_SAMPLES(isp, n) {
         isp->depth[n] = isp->bg_depth;
         isp->stencil[n] = isp->bg_stencil;
+        isp->mask[n] = isp->bg_mask;
         isp->tag[n] = ISP_TAG_NONE;
         memset(isp->o[n], 0, sizeof(isp->o[n]));
     }
@@ -2302,11 +2235,16 @@ static bool isp_tile(Isp *isp, unsigned tx, unsigned ty, unsigned pipe)
      * 2x2-tile render reads back cores 0 to 3 for tiles (0,0), (1,0), (0,1) and (1,1).
      * Open: when in the tile the ISP writes it, and whether through the SLC. Pipe 0's
      * quarter writes it here; the other quarters read only the Z load and store bits.
+     *
+     * DPM_PARTIAL_RENDER (0x0658 bit 0) also marks the tile EMPTY, so the scene's next render
+     * skips it and draws only what a later TA bins there: A's headers went from 0x00020000
+     * to 0x01020400.
      */
     if (pipe) {
         return true;
     }
-    header = cpu_to_le32((header & ~0x03000000u) | owner << 24);
+    header = cpu_to_le32((header & ~0x03000000u) | owner << 24 |
+                         (s->regs[0x658 / 4] & 1 ? RGN_EMPTY : 0));
     return isp_write(isp, isp->regions[owner] + sgx_region_index(&isp->l, tx, ty) * 12,
                      (const uint8_t *)&header, 4, "ISP region header");
 }
@@ -2408,6 +2346,17 @@ static void isp_publish(Isp *isp)
     }
 }
 
+/* A tile's macrotile: macrotiles in mx * count + my order (sgx_region_index). */
+static unsigned isp_macrotile(const Isp *isp, unsigned tx, unsigned ty)
+{
+    return tx / isp->l.width * isp->l.count + ty / isp->l.height;
+}
+
+static bool isp_tile_rendered(const Isp *isp, unsigned tx, unsigned ty)
+{
+    return isp_macrotile(isp, tx, ty) - isp->first_macrotile < isp->macrotiles;
+}
+
 /* The tile of a core's the n-th in raster order. */
 static void isp_stream_tile(const Isp *isp, unsigned core, unsigned n, unsigned *tx,
                             unsigned *ty)
@@ -2446,10 +2395,14 @@ static void isp_streams(IspWorker *w, Isp *isp, IspRender *r)
                 unsigned tx, ty;
 
                 isp_stream_tile(isp, core, next, &tx, &ty);
+                if (!isp_tile_rendered(isp, tx, ty)) {
+                    continue;
+                }
                 if (!isp_tile(isp, tx, ty, pipe)) {
                     isp->failed = true;
                     qatomic_set(&r->failed, true);
-                } else if (tx == 0 && ty == 0 && pipe == SGX_NPIPES - 1 && !isp->empty) {
+                } else if (tx == isp->packet_tx && ty == isp->packet_ty &&
+                           pipe == SGX_NPIPES - 1 && !isp->empty) {
                     /* the tile's last partition's packet, as one thread left it */
                     memcpy(isp->packet, w->exec->pbe_words, sizeof(isp->packet));
                     isp->packet_sideband = w->exec->pbe_sideband;
@@ -2582,6 +2535,7 @@ static bool isp_render_tiles(Isp *isp)
         if (w->packet_set) {
             memcpy(isp->packet, w->packet, sizeof(isp->packet));
             isp->packet_sideband = w->packet_sideband;
+            isp->packet_set = true;
         }
         sgx_exec_textures(isp_pool.worker[n].exec, NULL);
     }
@@ -2595,7 +2549,6 @@ void sgx_isp_soft_tick(Psp2Sgx *s)
 {
     const uint32_t directory = (s->regs[SGX_BIF_BANK0 / 4] >> 12) & 15;
     Isp *isp;
-    uint32_t word = 0;
     const char *failure = NULL;
     bool ok = false;
 
@@ -2621,24 +2574,17 @@ void sgx_isp_soft_tick(Psp2Sgx *s)
     s->exec.isp_executing = true;
 
     failure = "region layout";
-    if (!sgx_isp_regions(s, &isp->l, isp->regions)) {
+    if (!sgx_isp_regions(s, &isp->l, isp->regions, &isp->first_macrotile, &isp->macrotiles)) {
         goto done;
     }
     /*
-     * An on-screen region header's second word points to the control stream to render,
-     * which names one of the waiting scenes.
+     * A MACROTILE_SYNC kick's first tile, the first macrotile's origin, gives the PBE packet
+     * that tile (0,0) gives a whole render. The microkernel kicks on-screen macrotiles only.
      */
+    isp->packet_tx = isp->first_macrotile / isp->l.count * isp->l.width;
+    isp->packet_ty = isp->first_macrotile % isp->l.count * isp->l.height;
     failure = "retained scene";
-    if (!sgx_vread(s, isp->regions[0] + sgx_region_index(&isp->l, 0, 0) * 12 + 4, 4, &word,
-                   "ISP control")) {
-        goto done;
-    }
-    for (unsigned n = 0; n < SGX_MAX_SCENES && !isp->scene; n++) {
-        if (s->scene[n].owned &&
-            word == s->scene[n].pages[0] * 4096 + sgx_scene_control(&s->scene[n])) {
-            isp->scene = &s->scene[n];
-        }
-    }
+    isp->scene = sgx_scene_rendered(s, &isp->l, isp->regions, s->exec.isp_directory);
     if (!isp->scene) {
         goto done;
     }
@@ -2680,9 +2626,16 @@ void sgx_isp_soft_tick(Psp2Sgx *s)
     if (!isp_render_tiles(isp)) {
         goto done;
     }
+    /* The end of render at the last tile rendered: the screen's, or its macrotile's. */
     failure = "end-of-render event";
-    if (!isp_pixel_event(isp, isp->l.xmax, isp->l.ymax, 0, true) || s->exec.pbe_words[0]) {
-        goto done;
+    {
+        const unsigned last = isp->first_macrotile + isp->macrotiles - 1;
+        const unsigned ex = MIN(isp->l.xmax, (last / isp->l.count + 1) * isp->l.width - 1);
+        const unsigned ey = MIN(isp->l.ymax, (last % isp->l.count + 1) * isp->l.height - 1);
+
+        if (!isp_pixel_event(isp, ex, ey, 0, true) || s->exec.pbe_words[0]) {
+            goto done;
+        }
     }
     s->exec.pbe_pending = 0;
     s->isp_status = 3;
@@ -2701,8 +2654,11 @@ done:
         bool reclaimed;
 
         s->exec.isp_executing = true;
-        isp_diagnostics(isp, isp->packet[0], isp->packet[1] & ~3u,
-                        ((isp->packet[2] & 0x3fff) + 1) * 2, width, height);
+        /* Not when the packet's tile was EMPTY and skipped: no packet names the target. */
+        if (isp->packet_set) {
+            isp_frame_record(isp, isp->packet[0], isp->packet[1] & ~3u,
+                            ((isp->packet[2] & 0x3fff) + 1) * 2, width, height);
+        }
         failure = s->pds_count == SGX_MAX_PDS ? "PDS queue full" :
                   (s->regs[0x4a58 / 4] & 0x40001) != 0x40001 ? "event enable" : NULL;
         /*
@@ -2714,11 +2670,21 @@ done:
          * no TA running, the reclaim translated through the EDM's directory 7, read the
          * free head's link as 0 and withheld the render's completion.
          */
-        reclaimed = !failure && sgx_scene_reclaim(s, isp->scene, &failure);
+        /*
+         * A MACROTILE_SYNC kick with DPM_3D_DEALLOCATE's GLOBAL clear (2) leaves the scene for
+         * the next kick. Every macrotile ends in LASTREGION (sgx_isp_regions), so that does not
+         * tell the last kick. The DPM frees each macrotile's pages as it finishes on hardware
+         * (DPM_TSP_MTILEFREE); this model returns the scene's pages with the last kick.
+         */
+        if (!failure && isp->macrotiles < isp->l.count * isp->l.count &&
+            !(s->regs[SGX_DPM_3D_DEALLOCATE / 4] & 1)) {
+            reclaimed = true;
+        } else {
+            reclaimed = !failure && sgx_scene_reclaim(s, isp->scene, &failure);
+        }
         s->exec.isp_executing = false;
         if (reclaimed) {
-            s->regs[SGX_EVENT_STATUS / 4] |= 0x40001;
-            s->regs[(0x4000 + SGX_EVENT_STATUS) / 4] |= 0x40001;
+            sgx_event_render_end(s);
             sgx_queue_pds(s, s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_EXEC) / 4] & ~15u,
                           s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_DATA) / 4] & 31,
                           0xc, 0, 1, sgx_event_sideband(s, SGX_CORE_BANK(0)));

@@ -788,8 +788,8 @@ static void sgx_end_phase(Psp2Sgx *s, SgxThread *t)
         uint32_t *count = &s->regs[(SGX_CORE_BANK(0) + 0x0B40 + t->monitor * 4) / 4];
 
         *count = (*count & ~0xffu) | ((*count + 1) & 0xff);
-        if (t->monitor < 4) {
-            s->globcom_wide[0][t->monitor] = 0;
+        if (t->monitor < 4 && (s->globcom_latch[0] >> 16 & 3) == t->monitor) {
+            s->globcom_latch[0] = 0;    /* a count is not a latched write; not measured */
         }
     }
 }
@@ -1041,6 +1041,15 @@ static bool sgx_vtst(Psp2Sgx *s, SgxThread *t, uint64_t i)
 }
 
 /*
+ * Memory load/store. The offset, source 1, is an immediate in
+ * data-size units, or a register holding an offset (bits 15..0) and a stride (bits 31..16) whose
+ * product is the byte offset (base + dynamic offset * stride). Both uses on the console fit
+ * it: the microkernel's power-off state save (A 0x6a5..0x6ac) stores sa[n] at sa[0] + register
+ * n | 0x40000 for n = 0..42 (stride 4: word n, the 43 TA3D words its resume loader DMAs back
+ * into the same attributes), and psp2cgc's uniform loads
+ * read row n of a float4 array at 16n | 0x10000 (stride 1: byte 16n; such programs run on
+ * the console under libgxm). Scaling the whole register by the data size, as this did,
+ * kept the microkernel's save right and sent every psp2cgc register load 256 KiB away.
  * IMODE (bits 40..41): 0 addresses base + offset,
  * 1 (pre) and 2 (post) add the offset to the base register before or after the access and write
  * the base back; INCSGN (bit 35) subtracts the offset instead. Fetch post-increment differs:
@@ -1078,7 +1087,7 @@ static bool sgx_vldst(Psp2Sgx *s, SgxThread *t, uint64_t i)
     } else if (!sgx_get(s, t, s1bank, s1n, &step)) {
         return sgx_stop(s, t, "vldst offset", i);
     } else {
-        step = (step & 0x3ffff) * size;
+        step = (step & 0xffff) * (step >> 16);
     }
     if (F(i, 35, 35)) {
         step = -step;
@@ -1120,6 +1129,23 @@ static bool sgx_vldst(Psp2Sgx *s, SgxThread *t, uint64_t i)
     return sgx_stop(s, t, "vldst operation", i);
 }
 
+/* An IMA16 source lane in a byte form; form 0 is the lane. */
+static int32_t ima16_byte_form(int32_t lane, unsigned form, bool upper)
+{
+    uint8_t byte = (uint32_t)lane >> (upper ? 8 : 0);
+
+    switch (form) {
+    case 1:
+        return byte;
+    case 2:
+        return (int8_t)byte;
+    case 3:
+        return byte - 128;
+    default:
+        return lane;
+    }
+}
+
 /* Integer multiply-add: dest = src0 * src1 + src2. */
 static bool sgx_imad(Psp2Sgx *s, SgxThread *t, uint64_t i, unsigned op1)
 {
@@ -1153,8 +1179,22 @@ static bool sgx_imad(Psp2Sgx *s, SgxThread *t, uint64_t i, unsigned op1)
         g1 = b1 == B_IMM && F(i, 43, 43) ? (uint32_t)sext32(g1, 7) : g1;
         g2 = b2 == B_IMM && F(i, 39, 38) != 0 ? (uint32_t)sext32(g2, 7) : g2;
     } else if (op1 == 0x14) {
+        /*
+         * The byte forms (S2FORM, bits 41..40) take source 2's 7-bit immediate zero-extended
+         * in form 1 and sign-extended in form 2, in both lanes: on the DevKit
+         * 1 * 1 + #0x19 gave 0x001a001a and + #0x7f
+         * 0x00800080 in form 1, + #0x7f 0x00000000 in form 2. Vertex programs can address
+         * with the form 1 immediate (`i16mad a0, ..., #n`). Source 1's byte forms with an
+         * immediate, form 3's and form 2's upper byte are unmeasured.
+         */
+        if ((b1 == B_IMM && F(i, 39, 38)) ||
+            (b2 == B_IMM && (F(i, 41, 40) == 3 || (F(i, 41, 40) == 2 && F(i, 37, 37))))) {
+            return sgx_stop(s, t, "i16mad immediate in a byte form", i);
+        }
         g1 = b1 == B_IMM ? ((uint32_t)sext32(g1, 7) & 0xffff) * 0x10001 : g1;
-        g2 = b2 == B_IMM ? ((uint32_t)sext32(g2, 7) & 0xffff) * 0x10001 : g2;
+        g2 = b2 == B_IMM ? ((F(i, 41, 40) == 1 ? g2 & 0x7f : (uint32_t)sext32(g2, 7)) & 0xffff) *
+                               0x10001
+                         : g2;
     }
     switch (op1) {
     case 0x15:                                  /* i32mad: 16 x 16 + 32 */
@@ -1172,7 +1212,8 @@ static bool sgx_imad(Psp2Sgx *s, SgxThread *t, uint64_t i, unsigned op1)
         v = (uint32_t)((int64_t)s0 * s1) + g2;
         break;
     case 0x14:                                  /* i16mad; assumed: src2_neg subtracts */
-        if (F(i, 46, 44) || F(i, 41, 38) || F(i, 56, 56)) {
+        /* The byte forms are measured in the modes that do not saturate only. */
+        if (F(i, 46, 44) || F(i, 56, 56) || (F(i, 41, 38) && (F(i, 43, 42) & 1))) {
             return sgx_stop(s, t, "i16mad variant", i);
         }
         /*
@@ -1186,6 +1227,15 @@ static bool sgx_imad(Psp2Sgx *s, SgxThread *t, uint64_t i, unsigned op1)
             } else {
                 s0 = (g0 >> lane) & 0xffff, s1 = (g1 >> lane) & 0xffff, s2 = (g2 >> lane) & 0xffff;
             }
+            /*
+             * S1FORM (39..38) and S2FORM (41..40): 1 a byte of the lane zero-extended, 2
+             * sign-extended, 3 less 128; SEL1H (52) and SEL2H (37) take its upper byte. On
+             * the DevKit (ima16_forms) r7 = 0x80fe7f03 added as 00ff0004, 00810080 (upper),
+             * ffff0004, ff810080, 007fff84 and 00010000 to 1 * 1, and multiplied as 00fe0003,
+             * 0080007f, fffe0003 and 007eff83.
+             */
+            s1 = ima16_byte_form(s1, F(i, 39, 38), F(i, 52, 52));
+            s2 = ima16_byte_form(s2, F(i, 41, 40), F(i, 37, 37));
             int64_t r = F(i, 53, 53) ? (int64_t)s0 * s1 - s2 : (int64_t)s0 * s1 + s2;
 
             /* Modes 1 and 3 saturate each lane: 0xffff * 0xffff + r6 gave ffffffff on the DevKit. */
@@ -1555,17 +1605,7 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
         if (index * 4 == SGX_MASTER_SLC_EVENT_STATUS) {
             sgx_slc_update(s);
         }
-        v = qatomic_read(&s->regs[index]);
-        if ((index * 4 & 0x3fff) >= 0x0B40 && (index * 4 & 0x3fff) < 0x0B50 &&
-            index * 4 >= SGX_CORE_BANK(0) && index * 4 < SGX_CORE_BANK(SGX_NCORES)) {
-            uint32_t *wide = &s->globcom_wide[(index * 4 - SGX_CORE_BANK(0)) >> 14]
-                                             [((index * 4 & 0x3fff) - 0x0B40) / 4];
-
-            if (*wide) {                /* the first load after a USSE str: sgx_reg_write */
-                v = *wide & 0x3fff;
-                *wide = 0;
-            }
-        }
+        v = sgx_globcom_read(s, index * 4, qatomic_read(&s->regs[index]));
         TRACE2(s, "SGX      REG RD 0x%05x -> 0x%x (usse)\n", index * 4, v);
         if (!sgx_put(s, t, F(hi, 7, 7) ? B_PA : B_R, F(lo, 27, 21), v)) {
             return sgx_stop(s, t, "ldr destination", i);
@@ -1650,7 +1690,7 @@ struct SgxQuadProgram {
 
 static uint32_t sgx_quad_va(Psp2Sgx *s, unsigned cbase, uint32_t pc)
 {
-    return ((s->regs[(SGX_USE_CODE_BASE0 + cbase * 4) / 4] & 0x03ffffff) << 6) + pc * 8;
+    return sgx_code_base(s, 0, cbase) + pc * 8;
 }
 
 /* The words from 0 of r, o or pa an operand reaches: false for a bank the quad cannot take. */
@@ -1955,9 +1995,17 @@ void sgx_quad_run(const SgxQuadProgram *p, SgxQuadRegs *q, uint32_t *sa, const b
     }
 }
 
+/* The OTHER2 phas: op1 0x1F, category 0 with bit 22, operation 2 (sgx_special()). */
+bool sgx_insn_is_phas(uint64_t insn)
+{
+    uint32_t hi = insn >> 32;
+
+    return (insn >> 59) == 0x1f && F(hi, 21, 20) == 0 && F(hi, 22, 22) && F(hi, 26, 24) == 2;
+}
+
 bool sgx_fetch(Psp2Sgx *s, const SgxThread *t, uint64_t *insn)
 {
-    uint32_t base = (s->regs[(SGX_USE_CODE_BASE0 + t->cbase * 4) / 4] & 0x03ffffff) << 6;
+    uint32_t base = sgx_code_base(s, sgx_thread_core(s, t), t->cbase);
 
     return sgx_vread_insn(s, base + t->pc * 8, insn);
 }

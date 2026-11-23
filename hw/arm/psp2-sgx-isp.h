@@ -82,6 +82,28 @@ static inline bool sgx_isp_inside(const SgxIspEdge *e, int64_t x, int64_t y)
     return f > 0 || (f == 0 && e->top_left);
 }
 
+/*
+ * The TE's tile test: a primitive whose bounding box
+ * includes the tile goes there unless one edge has all four closed tile corners strictly
+ * outside. The tile's origin (x, y) and size (w, h) are in 1/16 pixel.
+ */
+static inline bool sgx_isp_tile_touched(const SgxIspEdge *edge, unsigned edges, int64_t x,
+                                        int64_t y, int64_t w, int64_t h)
+{
+    for (unsigned e = 0; e < edges; e++) {
+        const SgxIspEdge *d = &edge[e];
+        bool outside = true;
+
+        for (unsigned c = 0; c < 4 && outside; c++) {
+            outside = d->dx * (y + (c >> 1) * h - d->ay) - d->dy * (x + (c & 1) * w - d->ax) < 0;
+        }
+        if (outside) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* ISPA DCMPMODE and ISPC SCMP: NEVER, LT, EQ, LE, GT, NE, GE, ALWAYS of a to b. */
 static inline bool sgx_isp_compare(unsigned mode, double a, double b)
 {

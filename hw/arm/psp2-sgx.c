@@ -55,6 +55,7 @@
 
 #include "psp2-sgx-internal.h"
 #include "psp2-sgx-tex.h"
+#include "psp2-sgx-reset.h"
 
 /*
  * The tick and event timers only flag work for the worker. On the main loop the
@@ -492,6 +493,20 @@ bool sgx_vread(Psp2Sgx *s, uint32_t va, unsigned n, uint32_t *val, const char *w
         *val = ldl_le_p(direct);
         return true;
     }
+    /*
+     * DOUTD reads from any byte address (DevKit),
+     * so a word may cross into the next GPU page, which maps elsewhere: translate each byte.
+     */
+    if ((va & 4095) > 4096 - n) {
+        for (unsigned i = 0; i < n; i++) {
+            if (!sgx_xlate(s, va + i, &pa, what)) {
+                return false;
+            }
+            sgx_phys_read(pa, &buf[i], 1);
+        }
+        *val = ldl_le_p(buf);
+        return true;
+    }
     if (!sgx_xlate(s, va, &pa, what)) {
         return false;
     }
@@ -587,6 +602,7 @@ static unsigned sgx_thread_slc_dm(Psp2Sgx *s, const SgxThread *t)
 bool sgx_vstore(Psp2Sgx *s, SgxThread *t, uint32_t va, unsigned n, uint32_t val)
 {
     const unsigned dm = sgx_thread_slc_dm(s, t);
+    const SgxExec *e = sgx_exec(s);
     SgxRamPage *page;
     uint8_t buf[4];
     uint32_t pte;
@@ -594,6 +610,16 @@ bool sgx_vstore(Psp2Sgx *s, SgxThread *t, uint32_t va, unsigned n, uint32_t val)
 
     if (!sgx_xlate_pte(s, va, &pa, &pte, "store")) {
         return false;
+    }
+    /*
+     * EMU_MEM_WRITE counts the core's USSE stores: 0x11 for a program's 16 stores and a
+     * marker, 0x50 for four programs' 80 (DevKit). Stores of the software ISP's tile workers, and memory
+     * writes of other requestors, which the DevKit has not separated, are not counted.
+     */
+    if (!e->worker && t >= e->thread && t < e->thread + SGX_MAX_THREADS &&
+        e->thread_core[t - e->thread] && e->thread_core[t - e->thread] <= SGX_NCORES) {
+        qatomic_inc(&s->regs[(SGX_CORE_BANK(e->thread_core[t - e->thread] - 1) +
+                              SGX_EMU_MEM_WRITE) / 4]);
     }
     page = (pa & (SGX_RAM_PAGE_SIZE - 1)) <= SGX_RAM_PAGE_SIZE - n ? sgx_ram_page(pa) : NULL;
     if (!sgx_slc_enabled() || !page || !page->writable ||
@@ -829,6 +855,21 @@ void sgx_service_refresh(Psp2Sgx *s)
     }
 }
 
+/*
+ * A vertex task that never completes (a vertex secondary without a PHAS, sgx_ta_state) holds
+ * USE pipe 0's vertex queue: on the DevKit USE0_SERV_VERTEX read not EMPTY on all four cores,
+ * with COUNT 0x16-0x1d. The queue stays so
+ * until the device is reset. COUNT is left alone: the model does not queue the tasks behind.
+ */
+void sgx_service_vertex_stall(Psp2Sgx *s)
+{
+    for (unsigned core = 0; core <= SGX_NCORES; core++) {
+        uint32_t bank = core ? SGX_CORE_BANK(core - 1) : 0;
+
+        qatomic_and(&s->regs[(bank + sgx_service_vertex_reg[0]) / 4], ~SGX_SERV_EVENT_EMPTY);
+    }
+}
+
 void sgx_service_end(Psp2Sgx *s, SgxThread *t)
 {
     SgxExec *e = sgx_exec(s);
@@ -945,36 +986,65 @@ static void sgx_event_expire(Psp2Sgx *s)
  * requests take time and act on its contents (psp2-sgx-slc.c). The
  * pairs come from the poll loops in program A.
  * Offsets below 0x4000 apply in the bank written.
+ *
+ * A bank-0 request's bit also reads set in the master's copy (0x412C, 0x4118), and those marked
+ * cores in every core bank's: on the DevKit bank 0 and the master read equal at every phase,
+ * and each core bank with TPC_FLUSH, OTPM_INV, DPM_CONTROL_CLEAR, TCU_INVALCOMPLETE,
+ * DCU_INVALCOMPLETE and TE_RGNHDR_INIT_COMPLETE latched, but never DPM_STATE_CLEAR nor the DPM
+ * free-list loads. The unmarked ones were not seen in a core.
  */
 static const struct {
     uint16_t req;
     uint32_t mask;
     uint16_t status;
     uint32_t bits;
+    bool cores;
 } sgx_completions[] = {
-    { 0x0224, 0x40000000, 0x012C, 0x00000400 },     /* TE_TPCCONTROL FLUSH -> TPC_FLUSH */
-    { 0x0224, 0x80000000, 0x012C, 0x00000800 },     /* TE_TPCCONTROL CLEAR -> TPC_CLEAR */
-    { 0x024C, 0x00000001, 0x012C, 0x00100000 },     /* MTE_OTPM_OP CSM_INV -> OTPM_INV */
-    { 0x024C, 0x00000002, 0x012C, 0x00200000 },     /* MTE_OTPM_OP CSM_LOAD -> OTPM_LOADED */
-    { 0x024C, 0x00000004, 0x012C, 0x00080000 },     /* MTE_OTPM_OP CSM_FLUSH -> OTPM_FLUSHED */
-    { 0x0380, 0x00000001, 0x0118, 0x00000020 },     /* TE_RGNHDR_INIT -> TE_RGNHDR_INIT_COMPLETE */
-    { 0x0694, 0x00000001, 0x012C, 0x00000010 },     /* DPM_TASK_STATE STORE -> DPM_STATE_STORE */
-    { 0x0694, 0x00000002, 0x012C, 0x00000040 },     /* DPM_TASK_STATE CLEAR -> DPM_STATE_CLEAR */
-    { 0x0694, 0x00000004, 0x012C, 0x00000020 },     /* DPM_TASK_STATE LOAD -> DPM_STATE_LOAD */
-    { 0x0698, 0x00000001, 0x012C, 0x00000080 },     /* DPM_TASK_CONTROL STORE -> DPM_CONTROL_STORE */
-    { 0x0698, 0x00000002, 0x012C, 0x00000200 },     /* DPM_TASK_CONTROL CLEAR -> DPM_CONTROL_CLEAR */
-    { 0x0698, 0x00000004, 0x012C, 0x00000100 },     /* DPM_TASK_CONTROL LOAD -> DPM_CONTROL_LOAD */
-    { 0x06A0, 0x00000001, 0x012C, 0x01000000 },     /* DPM_FREE_CONTEXT NOW -> DPM_TA_MEM_FREE */
-    { 0x0808, 0x00000001, 0x012C, 0x04000000 },     /* TCU_ICTRL -> TCU_INVALCOMPLETE */
-    { 0x0810, 0x00000001, 0x0118, 0x00000080 },     /* DCU_ICTRL -> DCU_INVALCOMPLETE */
-    { 0x0AD0, 0x00000001, 0x0138, 0x00000002 },     /* PDS_INV0 DSC -> PDS_CACHE_STATUS DSC_INV0 */
-    { 0x0AD4, 0x00000001, 0x0138, 0x00000004 },     /* PDS_INV1 DSC -> DSC_INV1 */
-    { 0x0ADC, 0x00000001, 0x0138, 0x00000010 },     /* PDS_INV3 -> DSC_INV3 */
-    { 0x0AE0, 0x00000001, 0x0138, 0x00000001 },     /* PDS_INV_CSC KICK -> CSC_INV */
-    { 0x435C, 0x00000001, 0x4360, 0x00000001 },     /* MASTER_VDM_PIM CLEAR -> CLEARED */
-    { 0x4368, 0x00000001, 0x436C, 0x00000001 },     /* MASTER_DPM_TASK_DPLIST CLEAR -> CLEARED */
+    { 0x0224, 0x40000000, 0x012C, 0x00000400, true },   /* TE_TPCCONTROL FLUSH -> TPC_FLUSH */
+    { 0x0224, 0x80000000, 0x012C, 0x00000800 },         /* TE_TPCCONTROL CLEAR -> TPC_CLEAR */
+    { 0x024C, 0x00000001, 0x012C, 0x00100000, true },   /* MTE_OTPM_OP CSM_INV -> OTPM_INV */
+    { 0x024C, 0x00000002, 0x012C, 0x00200000 },         /* MTE_OTPM_OP CSM_LOAD -> OTPM_LOADED */
+    { 0x024C, 0x00000004, 0x012C, 0x00080000 },         /* MTE_OTPM_OP CSM_FLUSH -> OTPM_FLUSHED */
+    { 0x0380, 0x00000001, 0x0118, 0x00000020, true },   /* TE_RGNHDR_INIT -> TE_RGNHDR_INIT_COMPLETE */
+    { 0x0694, 0x00000001, 0x012C, 0x00000010 },         /* DPM_TASK_STATE STORE -> DPM_STATE_STORE */
+    { 0x0694, 0x00000002, 0x012C, 0x00000040 },         /* DPM_TASK_STATE CLEAR -> DPM_STATE_CLEAR */
+    { 0x0694, 0x00000004, 0x012C, 0x00000020 },         /* DPM_TASK_STATE LOAD -> DPM_STATE_LOAD */
+    { 0x0698, 0x00000001, 0x012C, 0x00000080 },         /* DPM_TASK_CONTROL STORE -> DPM_CONTROL_STORE */
+    { 0x0698, 0x00000002, 0x012C, 0x00000200, true },   /* DPM_TASK_CONTROL CLEAR -> DPM_CONTROL_CLEAR */
+    { 0x0698, 0x00000004, 0x012C, 0x00000100 },         /* DPM_TASK_CONTROL LOAD -> DPM_CONTROL_LOAD */
+    { 0x06A0, 0x00000001, 0x012C, 0x01000000 },         /* DPM_FREE_CONTEXT NOW -> DPM_TA_MEM_FREE */
+    { 0x0808, 0x00000001, 0x012C, 0x04000000, true },   /* TCU_ICTRL -> TCU_INVALCOMPLETE */
+    { 0x0810, 0x00000001, 0x0118, 0x00000080, true },   /* DCU_ICTRL -> DCU_INVALCOMPLETE */
+    { 0x0AD0, 0x00000001, 0x0138, 0x00000002 },         /* PDS_INV0 DSC -> PDS_CACHE_STATUS DSC_INV0 */
+    { 0x0AD4, 0x00000001, 0x0138, 0x00000004 },         /* PDS_INV1 DSC -> DSC_INV1 */
+    { 0x0ADC, 0x00000001, 0x0138, 0x00000010 },         /* PDS_INV3 -> DSC_INV3 */
+    { 0x0AE0, 0x00000001, 0x0138, 0x00000001 },         /* PDS_INV_CSC KICK -> CSC_INV */
+    { 0x435C, 0x00000001, 0x4360, 0x00000001 },         /* MASTER_VDM_PIM CLEAR -> CLEARED */
+    { 0x4368, 0x00000001, 0x436C, 0x00000001 },         /* MASTER_DPM_TASK_DPLIST CLEAR -> CLEARED */
     /* MASTER_SLC_CTRL_INVAL, _FLUSH and _FLUSH_INV: sgx_slc_request() */
 };
+
+/* The end of a TA and of a render in every bank's EVENT_STATUS (psp2-sgx-internal.h). */
+void sgx_event_ta_end(Psp2Sgx *s)
+{
+    s->regs[SGX_EVENT_STATUS / 4] |= SGX_TA_FINISHED;
+    s->regs[(0x4000 + SGX_EVENT_STATUS) / 4] |= SGX_TA_FINISHED;
+    for (unsigned core = 0; core < SGX_NCORES; core++) {
+        s->regs[(SGX_CORE_BANK(core) + SGX_EVENT_STATUS) / 4] |= SGX_TA_FINISHED;
+    }
+}
+
+void sgx_event_render_end(Psp2Sgx *s)
+{
+    const uint32_t bits = SGX_PIXELBE_END_RENDER |
+                          (s->regs[SGX_DPM_3D_DEALLOCATE / 4] ? SGX_DPM_3D_MEM_FREE : 0);
+
+    s->regs[SGX_EVENT_STATUS / 4] |= bits;
+    s->regs[(0x4000 + SGX_EVENT_STATUS) / 4] |= bits;
+    for (unsigned core = 0; core < SGX_NCORES; core++) {
+        s->regs[(SGX_CORE_BANK(core) + SGX_EVENT_STATUS) / 4] |= SGX_PIXELBE_END_RENDER;
+    }
+}
 
 /* Host-clear registers, as clear -> status (write one to clear). */
 static const struct {
@@ -1040,12 +1110,29 @@ static void sgx_dpm_load_free(Psp2Sgx *s, uint32_t bank, bool ta)
     unsigned status1 = ta ? 0x0700 : 0x070c;
     unsigned status2 = ta ? 0x0710 : 0x071c;
 
+    /*
+     * After a render with both DPM_PARTIAL_RENDER and DPM_3D_DEALLOCATE set, no TA or 3D
+     * free-list load completed on the DevKit: neither the list nor EVENT_STATUS2's load bit
+     * changed, until a power cycle.
+     */
+    if (s->dpm_loads_blocked) {
+        return;
+    }
     if (sgx_dpm_lists_shared(s, bank)) {
         s->regs[(bank + status1) / 4] = s->regs[(bank + (ta ? 0x070c : 0x0700)) / 4];
         s->regs[(bank + status2) / 4] = s->regs[(bank + (ta ? 0x071c : 0x0710)) / 4];
     } else {
         s->regs[(bank + status1) / 4] = s->regs[(bank + config) / 4];
         s->regs[(bank + status2) / 4] = s->regs[(bank + previous) / 4] >> 16;
+    }
+    /*
+     * A TA list load restarts the context's page count, PAGE_STATUS's high half, from
+     * START_OF_CONTEXT_PAGES_ALLOCATED; the low half, the pages allocated now, stays
+     * Sony's grow stores PAGE_STATUS whole into 0x0638, so the high half is taken from the
+     * high half; the DevKit's runs had both halves equal and do not separate them.
+     */
+    if (ta) {
+        s->regs[0x724 / 4] = (s->regs[0x638 / 4] & 0xffff0000) | (s->regs[0x724 / 4] & 0xffff);
     }
     s->regs[(bank + SGX_EVENT_STATUS2) / 4] |= ta ? 1 : 2;
     TRACE(s, "SGX DPM %s free list loaded head=%04x tail=%04x previous=%04x\n",
@@ -1105,20 +1192,44 @@ void sgx_reg_write(Psp2Sgx *s, uint32_t off, uint32_t val, bool host)
      * registers clear them. The microkernel raises SW_EVENT with a plain store while
      * completion bits (DPM, OTPM, TA) are pending, and those stay visible to the host;
      * replacing the register lost them.
+     *
+     * A store to bank 0's latches sets the master's copy too: bank 0's event registers read
+     * as the master's on the hardware. With bank 0 alone set, IRQ 52 stayed high while the
+     * master read 0, and a handler that reads the master and clears bank 0 cleared nothing.
      */
     if (base == SGX_EVENT_STATUS || base == SGX_EVENT_STATUS2) {
         s->regs[off / 4] |= val;
+        if (bank == 0) {
+            s->regs[(0x4000 + base) / 4] |= val;
+        }
     } else {
         s->regs[off / 4] = val;
     }
     /*
+     * The CPU's store to a bank-0 code base sets every core's (sgx_code_base): renders run on the
+     * code bases the CPU set. A USSE store reaches only the bank it names: the microkernel's
+     * supervised ones go to each core's bank, and an event task's own store to bank 0 takes
+     * effect on no core.
+     */
+    if (host && bank == 0 && base >= SGX_USE_CODE_BASE0 && base < SGX_USE_CODE_BASE0 + 16 * 4) {
+        for (unsigned core = 0; core < SGX_NCORES; core++) {
+            s->regs[(SGX_CORE_BANK(core) + base) / 4] = val;
+        }
+    }
+    /*
      * USE_GLOBCOM<n> holds 8 bits: the DevKit's CPU
+     * read 0x89abcdef back as 0xef. But one latch holds the last GLOBCOM write's low 14 bits
+     * and which register it went to, whether a USSE str or a CPU write made it. The first read
+     * of that register, by a USSE ldr or the CPU, returns the 14 bits (0x5678 reads 0x1678) and
+     * empties the latch; later reads return 8 bits. It survives task ends and reads of other
+     * registers; a write to another GLOBCOM register replaces it. Kept per core; the
+     * DevKit measured core 0.
      */
     if (base >= 0x0B40 && base < 0x0B50) {
         for (unsigned core = 0; core < SGX_NCORES; core++) {
             if (bank == 0 || bank == SGX_CORE_BANK(core)) {
-                s->globcom_wide[core][(base - 0x0B40) / 4] =
-                    host ? 0 : 0x80000000u | (val & 0x3fff);
+                qatomic_set(&s->globcom_latch[core],
+                            0x80000000u | (base - 0x0B40) / 4 << 16 | (val & 0x3fff));
             }
         }
     }
@@ -1126,15 +1237,48 @@ void sgx_reg_write(Psp2Sgx *s, uint32_t off, uint32_t val, bool host)
         bank < SGX_CORE_BANK(SGX_NCORES)) {
         s->regs[off / 4] = val & 0xff;
     }
+    /*
+     * A bank-0 write reaches every core's copy; on the
+     * DevKit bank-0 ISP writes read back from cores 0 and 1. Sony writes the
+     * event PDS registers in bank 0 first and then overrides core 0, which this keeps. The
+     * event latches, their clears, the kicks and the event timer keep their own handling.
+     */
+    if (bank == 0 && base != SGX_EVENT_STATUS && base != SGX_EVENT_STATUS2 &&
+        base != 0x0138 && base != 0x0114 && base != 0x0134 && base != 0x0140 &&
+        base != SGX_EVENT_KICK && base != SGX_EVENT_KICK2 && base != SGX_EVENT_TIMER) {
+        for (unsigned core = 0; core < SGX_NCORES; core++) {
+            s->regs[(SGX_CORE_BANK(core) + base) / 4] =
+                base >= 0x0B40 && base < 0x0B50 ? val & 0xff : val;
+        }
+    }
     if (base == SGX_EVENT_TIMER && bank >= SGX_CORE_BANK(0) &&
         bank < SGX_CORE_BANK(SGX_NCORES)) {
         sgx_event_timer_program(s, (bank - SGX_CORE_BANK(0)) >> 14, val);
     }
-    if (off == SGX_TE_RGNHDR_INIT && (val & 1) && !sgx_region_init(s)) {
-        /* Do not acknowledge failed writes as an initialized region array. */
-        s->regs[SGX_EVENT_STATUS2 / 4] &= ~SGX_STATUS2_TE_RGNHDR_INIT_COMPLETE;
-        sgx_update_irq(s);
-        return;
+    /*
+     * BIF_CTRL_INVAL PTE or ALL: the MMU drops what it cached (the model caches nothing past a
+     * job) and BIF_INT_STAT FLUSH_COMPLETE (bit 19) reads set. The DevKit read 0x00080000 in bank
+     * 0, the master and core 0 after an invalidate; nothing seen clears it.
+     */
+    if (base == SGX_BIF_CTRL_INVAL && (val & (SGX_BIF_CTRL_INVAL_PTE | SGX_BIF_CTRL_INVAL_ALL))) {
+        s->regs[(bank + SGX_BIF_INT_STAT) / 4] |= SGX_BIF_INT_STAT_FLUSH_COMPLETE;
+        for (unsigned core = 0; bank == 0 && core < SGX_NCORES; core++) {
+            s->regs[(SGX_CORE_BANK(core) + SGX_BIF_INT_STAT) / 4] |= SGX_BIF_INT_STAT_FLUSH_COMPLETE;
+        }
+    }
+    if (off == SGX_TE_RGNHDR_INIT && (val & 1)) {
+        if (!sgx_region_init(s)) {
+            /* Do not acknowledge failed writes as an initialized region array. */
+            s->regs[SGX_EVENT_STATUS2 / 4] &= ~SGX_STATUS2_TE_RGNHDR_INIT_COMPLETE;
+            sgx_update_irq(s);
+            return;
+        }
+        /*
+         * The completion latches in bank 0, the master and every core (the table below): on the
+         * DevKit a TA's completion set 0x8118, which cores 1-3 read too, and core 0 read 0xb0
+         * with bank 0 cleared. Sony's
+         * program A waits on bank 0 (A 0x0bf2) and clears only bank 0.
+         */
     }
     if (!master && (val & 1) && (base == 0x0680 || base == 0x0684)) {
         sgx_dpm_load_free(s, bank, base == 0x0684);
@@ -1170,6 +1314,12 @@ void sgx_reg_write(Psp2Sgx *s, uint32_t off, uint32_t val, bool host)
             uint32_t status = sgx_completions[n].status;
 
             s->regs[((req >= 0x4000 ? 0 : bank) + status) / 4] |= sgx_completions[n].bits;
+            if (bank == 0 && req < 0x4000 && (status == SGX_EVENT_STATUS || status == SGX_EVENT_STATUS2)) {
+                s->regs[(0x4000 + status) / 4] |= sgx_completions[n].bits;
+                for (unsigned core = 0; sgx_completions[n].cores && core < SGX_NCORES; core++) {
+                    s->regs[(SGX_CORE_BANK(core) + status) / 4] |= sgx_completions[n].bits;
+                }
+            }
         }
     }
     for (unsigned n = 0; n < ARRAY_SIZE(sgx_clears); n++) {
@@ -1179,6 +1329,14 @@ void sgx_reg_write(Psp2Sgx *s, uint32_t off, uint32_t val, bool host)
             /* atomic: an SLC request also completes from the host's register reads */
             qatomic_and(&s->regs[((clear >= 0x4000 ? 0 : bank) + sgx_clears[n].status) / 4],
                         ~val);
+            /*
+             * Bank 0's event clears clear the master's copy too, and leave the cores': on the
+             * DevKit, after DCU_INVALCOMPLETE and TCU_INVALCOMPLETE were cleared in bank 0 alone,
+             * the master read neither and every core both.
+             */
+            if (bank == 0 && (clear == 0x0134 || clear == 0x0114)) {
+                qatomic_and(&s->regs[(0x4000 + sgx_clears[n].status) / 4], ~val);
+            }
         }
     }
     if (off == SGX_MASTER_SLC_CTRL_INVAL || off == SGX_MASTER_SLC_CTRL_FLUSH ||
@@ -1337,7 +1495,7 @@ static uint64_t psp2_sgx_read(void *opaque, hwaddr addr, unsigned size)
     if ((addr & ~3) == SGX_MASTER_SLC_EVENT_STATUS) {
         sgx_slc_update(s);
     }
-    val = qatomic_read(&s->regs[(addr & ~3) / 4]);
+    val = sgx_globcom_read(s, addr & ~3, qatomic_read(&s->regs[(addr & ~3) / 4]));
 
     return val;
 }
@@ -1763,10 +1921,13 @@ static void psp2_sgx_vm_state_change(void *opaque, bool running, RunState state)
     }
 }
 
-static void psp2_sgx_reset(void *opaque)
+/*
+ * A reset of the model. full: the machine's, every register to 0 first. Otherwise the GPU domain's
+ * (psp2_sgx_domain_reset): registers keep their values but for those the DevKit read at other
+ * values after one (psp2-sgx-reset.h). Both end with those values and the work in flight dropped.
+ */
+static void sgx_reset(Psp2Sgx *s, bool full)
 {
-    Psp2Sgx *s = opaque;
-
     sgx_quiesce(s);
     qatomic_set(&s->tick_due, false);
     qatomic_set(&s->event_due, false);
@@ -1801,9 +1962,19 @@ static void psp2_sgx_reset(void *opaque)
     memset(s->ta_vertex_task, 0, sizeof(s->ta_vertex_task));
     memset(s->ta_sa, 0, sizeof(s->ta_sa));
     memset(s->ta_state, 0, sizeof(s->ta_state));
-    memset(s->regs, 0, sizeof(s->regs));
+    if (full) {
+        memset(s->regs, 0, sizeof(s->regs));
+    }
+    /* Counters the DevKit read 0 after a domain reset. */
+    for (unsigned core = 0; core <= SGX_NCORES; core++) {
+        const uint32_t bank = core ? SGX_CORE_BANK(core - 1) : 0;
+
+        s->regs[(bank + SGX_EMU_MEM_WRITE) / 4] = 0;
+        s->regs[(bank + SGX_PDS_EVDM_PC_BASE) / 4] = 0;
+    }
+    s->dpm_loads_blocked = false;
     memset(s->sa, 0, sizeof(s->sa));
-    memset(s->globcom_wide, 0, sizeof(s->globcom_wide));
+    memset(s->globcom_latch, 0, sizeof(s->globcom_latch));
     sgx_slc_reset(s);
     memset(s->exec.thread, 0, sizeof(s->exec.thread));
     memset(s->mutex_owner, 0, sizeof(s->mutex_owner));
@@ -1861,9 +2032,37 @@ static void psp2_sgx_reset(void *opaque)
      */
     s->regs[0x0020 / 4] = 0x01174403;
     s->regs[0x0024 / 4] = 0x00020106;
+    /* The DevKit's values after a domain reset: the IDs in every bank among them. */
+    for (unsigned n = 0; n < ARRAY_SIZE(sgx_reset_master); n++) {
+        s->regs[sgx_reset_master[n].reg / 4] = sgx_reset_master[n].value;
+    }
+    for (unsigned n = 0; n < ARRAY_SIZE(sgx_reset_core); n++) {
+        s->regs[sgx_reset_core[n].reg / 4] = sgx_reset_core[n].value;
+        for (unsigned core = 0; core < SGX_NCORES; core++) {
+            s->regs[(SGX_CORE_BANK(core) + sgx_reset_core[n].reg) / 4] = sgx_reset_core[n].value;
+        }
+    }
     s->irq_level = -1;
     sgx_update_irq(s);
     sgx_unlock(s);
+}
+
+static void psp2_sgx_reset(void *opaque)
+{
+    sgx_reset(opaque, true);
+}
+
+static Psp2Sgx *psp2_sgx_dev;
+
+/*
+ * ScePervasiveReset asserted the GPU's reset (psp2_gpu_in_reset): SceGpu's power-off. After it
+ * the DevKit reads reset values where SceGpu had programmed others, and SceGpu's resume programs them again.
+ */
+void psp2_sgx_domain_reset(void)
+{
+    if (psp2_sgx_dev) {
+        sgx_reset(psp2_sgx_dev, false);
+    }
 }
 
 static const VMStateDescription vmstate_sgx_thread = {
@@ -2179,6 +2378,7 @@ static const VMStateDescription vmstate_psp2_sgx = {
         VMSTATE_BOOL_ARRAY_V(timer_pending, Psp2Sgx, SGX_NCORES, 15),
         /* Version 18: the system-level cache's lines, stores and requests. */
         VMSTATE_VBUFFER_ALLOC_UINT32(slc.blob, Psp2Sgx, 18, NULL, slc.blob_size),
+        VMSTATE_BOOL_V(dpm_loads_blocked, Psp2Sgx, 21),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -2207,6 +2407,7 @@ void psp2_add_sgx(MemoryRegion *sysmem, qemu_irq *pic)
     memory_region_enable_lockless_io(&s->iomem);
     memory_region_add_subregion_overlap(sysmem, SGX_BASE, &s->iomem, 1);
     qemu_register_reset(psp2_sgx_reset, s);
+    psp2_sgx_dev = s;
     vmstate_register(NULL, 0, &vmstate_psp2_sgx, s);
     s->running = runstate_is_running();
     qemu_add_vm_change_state_handler(psp2_sgx_vm_state_change, s);
