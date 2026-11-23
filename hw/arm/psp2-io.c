@@ -215,7 +215,53 @@ typedef struct Psp2Spi {
     bool message_mode;
     uint16_t tx[64];
     int tx_count;
+    uint16_t oled_frame;
+    uint8_t oled_command;
+    bool oled_sleep, oled_on;
+    int64_t oled_ready_ns;
 } Psp2Spi;
+
+static Psp2Spi *psp2_oled_spi;
+
+bool psp2_oled_visible(void)
+{
+    return psp2_oled_spi && !psp2_oled_spi->oled_sleep &&
+           psp2_oled_spi->oled_on &&
+           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= psp2_oled_spi->oled_ready_ns;
+}
+
+static void psp2_oled_input(Psp2Spi *s, unsigned bit)
+{
+    unsigned n = s->bitpos % 9;
+    if (!n) {
+        s->oled_frame = 0;
+    }
+    s->oled_frame |= bit << n;
+    if (n == 8 && !(s->oled_frame & 1)) {
+        uint8_t command = revbit8(s->oled_frame >> 1);
+        /* DDB dummy command frames must not cancel an active read. */
+        if (!command) {
+            return;
+        }
+        s->oled_command = command;
+        switch (command) {
+        case 0x01: s->oled_sleep = true; s->oled_on = false; break;
+        case 0x10: s->oled_sleep = true; break;
+        case 0x11:
+            if (s->oled_sleep) {
+                s->oled_ready_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                   250 * SCALE_MS;
+            }
+            s->oled_sleep = false;
+            break;
+        case 0x28: s->oled_on = false; break;
+        case 0x29: s->oled_on = true; break;
+        default: return;
+        }
+        trace_psp2_oled_power(command, s->oled_sleep, s->oled_on,
+                               s->oled_ready_ns, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
+}
 
 static void psp2_spi_push_rx(Psp2Spi *s, uint16_t word)
 {
@@ -229,7 +275,7 @@ static const uint8_t psp2_oled_ddb[5] = { 0x00, 0x00, 0x00, 0x00, 0xff };
 
 static int psp2_spi_slave_bit(Psp2Spi *s, uint64_t pos)
 {
-    if (s->unit != 2 || pos < 18) {
+    if (s->unit != 2 || s->oled_command != 0xa1 || pos < 18) {
         return 0;
     }
     pos -= 18;
@@ -251,6 +297,9 @@ static void psp2_spi_shift(Psp2Spi *s, uint16_t out)
         return;
     }
     for (i = 0; i < 16; i++) {
+        if (s->unit == 2) {
+            psp2_oled_input(s, (out >> i) & 1);
+        }
         word |= psp2_spi_slave_bit(s, s->bitpos++) << i;
     }
     psp2_spi_push_rx(s, word);
@@ -312,6 +361,8 @@ static void psp2_spi_write(void *opaque, hwaddr addr, uint64_t value, unsigned s
     case 0x10:
         if ((value & 1) && !(s->regs[4] & 1)) {
             s->bitpos = 0;
+            s->oled_frame = 0;
+            s->oled_command = 0;
             /* MotionDev preloads the TX FIFO before enabling SPI1. Shift
              * those words now; starting must not discard received data.
              * OLED instead enables SPI2 before pushing its command frames.
@@ -348,12 +399,23 @@ static void psp2_spi_reset(void *opaque)
     memset(s->regs, 0, sizeof(s->regs));
     s->rx_head = s->rx_count = s->tx_count = 0;
     s->bitpos = 0;
+    s->oled_frame = s->oled_command = 0;
+    s->oled_sleep = true;
+    s->oled_on = false;
+    s->oled_ready_ns = 0;
 }
 
 static int psp2_spi_post_load(void *opaque, int version_id)
 {
     Psp2Spi *s = opaque;
 
+    if (version_id < 2) {
+        /* Old snapshots contain no panel state. Keep it blank until reinit. */
+        s->oled_sleep = true;
+        s->oled_on = false;
+        s->oled_command = s->oled_frame = 0;
+        s->oled_ready_ns = 0;
+    }
     if (s->rx_head < 0 || s->rx_head >= PSP2_SPI_RX_DEPTH ||
         s->rx_count < 0 || s->rx_count > PSP2_SPI_RX_DEPTH ||
         s->tx_count < 0 || s->tx_count > (int)ARRAY_SIZE(s->tx)) {
@@ -364,7 +426,7 @@ static int psp2_spi_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_psp2_spi = {
     .name = "psp2.spi",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = psp2_spi_post_load,
     .fields = (const VMStateField[]) {
@@ -375,6 +437,11 @@ static const VMStateDescription vmstate_psp2_spi = {
         VMSTATE_UINT64(bitpos, Psp2Spi),
         VMSTATE_UINT16_ARRAY(tx, Psp2Spi, 64),
         VMSTATE_INT32(tx_count, Psp2Spi),
+        VMSTATE_UINT16_V(oled_frame, Psp2Spi, 2),
+        VMSTATE_UINT8_V(oled_command, Psp2Spi, 2),
+        VMSTATE_BOOL_V(oled_sleep, Psp2Spi, 2),
+        VMSTATE_BOOL_V(oled_on, Psp2Spi, 2),
+        VMSTATE_INT64_V(oled_ready_ns, Psp2Spi, 2),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -385,6 +452,10 @@ static Psp2Spi *psp2_add_spi(MemoryRegion *sysmem, int unit)
     char name[16];
 
     s->unit = unit;
+    if (unit == 2) {
+        psp2_oled_spi = s;
+        s->oled_sleep = true;
+    }
     s->message_mode = (unit == 0);
     qemu_register_reset(psp2_spi_reset, s);
     vmstate_register(NULL, unit, &vmstate_psp2_spi, s);
@@ -821,6 +892,24 @@ static uint64_t psp2_pervasive2_read(void *opaque, hwaddr addr, unsigned size)
                       HWADDR_PRIx "\n", addr);
         return 0;
     }
+}
+
+/*
+ * Whether DSI head @head has its clocks: the gate (+0x2080 + 4 * head) on in all four bits,
+ * the reset (+0x1080 + 4 * head) released in all three, and the BaseClk PLL (+0x3180 -
+ * 0x80 * head) neither held in reset (+0x04) nor with its output held (+0x08), as SceDsi's
+ * bring-up leaves them and its head teardown undoes.
+ * The PLL's dividers are not checked.
+ */
+bool psp2_pervasive_dsi_clocked(int head)
+{
+    Psp2Pervasive *p = psp2_pervasive;
+    uint32_t pll = 0x3180 - 0x80 * head;
+
+    return p && (p->regs[(0x2080 + 4 * head) / 4] & 0xf) == 0xf &&
+           !(p->regs[(0x1080 + 4 * head) / 4] & 7) &&
+           !qatomic_read(&p->regs[(pll + 0x04) / 4]) &&
+           !qatomic_read(&p->regs[(pll + 0x08) / 4]);
 }
 
 static void psp2_pervasive2_write(void *opaque, hwaddr addr,

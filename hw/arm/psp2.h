@@ -65,6 +65,9 @@
 
 #define TYPE_PSP2_UART      "psp2-uart"
 
+/* The machine's syscon-rtc-lost property: leave the scratch pad's stored date unset. */
+extern bool psp2_syscon_rtc_lost;
+
 /* The secure world: an SMC trampoline at MVBAR into a device that answers in C. */
 void psp2_add_secmon(MemoryRegion *sysmem);
 /* Long-range and word timers; unit 5 of the long-range block is the system time. */
