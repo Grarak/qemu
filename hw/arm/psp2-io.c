@@ -791,6 +791,8 @@ static void psp2_add_syscon(Psp2Spi *spi, Psp2Gpio *gpio)
 #define PSP2_USB_GATE           0x2090
 #define PSP2_USB_PHY_READY      0x0f30
 #define PSP2_USB_PHY_IRQ        0x0f34
+#define PSP2_USB_VBUS_STATE     0x0f50
+#define PSP2_USB_VBUS_IRQ       0x0f54
 /* Kermit 1.0 ES4 development kit. Bit 31 denotes the non-devkit part;
  * SKBL clears the extra-DRAM DIP switch when that bit is set. */
 #define PSP2_PERVASIVE_REVISION 0x00000042
@@ -807,6 +809,9 @@ typedef struct Psp2Pervasive {
     uint32_t usb_ready;
     uint32_t usb_irq_status;
     qemu_irq usb_irq[PSP2_USB_PORTS];
+    uint32_t usb_vbus;
+    uint32_t usb_vbus_irq_status;
+    qemu_irq usb_vbus_irq[PSP2_USB_PORTS];
     qemu_irq mailbox_irq[PSP2_MAILBOX_SLOTS];
     bool mailbox_level;     /* the mailbox interrupt into Venezia */
     uint32_t vnzwin[PSP2_VNZWIN_WORDS];     /* ScePervasive2Reg +0x300..+0x400 */
@@ -835,15 +840,22 @@ static void psp2_usb_phy_update(Psp2Pervasive *p)
         uint32_t gate = p->regs[(PSP2_USB_GATE + port * 4) / 4];
         uint32_t reset = p->regs[(PSP2_USB_RESET + port * 4) / 4];
         uint32_t power = (p->regs[PSP2_USB_POWER / 4] >> (port * 2)) & 3;
+        bool active = !power && mode && (gate & mask) == mask &&
+                      !(reset & mask);
 
         if (!power && (gate & mask) == mask && !(reset & mask)) {
             ready |= 1u << port;
+        }
+        if (port != 0) {
+            psp2_udc_set_reset(port, !active);
         }
     }
     p->usb_irq_status |= ready & ~p->usb_ready;
     p->usb_ready = ready;
     for (unsigned port = 0; port < PSP2_USB_PORTS; port++) {
         qemu_set_irq(p->usb_irq[port], (p->usb_irq_status >> port) & 1);
+        qemu_set_irq(p->usb_vbus_irq[port],
+                     ((p->usb_vbus_irq_status >> (port * 4)) & 3) != 0);
     }
 }
 
@@ -892,6 +904,10 @@ static uint64_t psp2_pervasive2_read(void *opaque, hwaddr addr, unsigned size)
         return p->usb_ready;
     case PSP2_USB_PHY_IRQ:
         return p->usb_irq_status;
+    case PSP2_USB_VBUS_STATE:
+        return p->usb_vbus;
+    case PSP2_USB_VBUS_IRQ:
+        return p->usb_vbus_irq_status;
     default:
         /* Preserve the previous unimplemented behavior for unrelated words,
          * including the disconnected VBUS and absent memory card inputs.
@@ -944,6 +960,9 @@ static void psp2_pervasive2_write(void *opaque, hwaddr addr,
     if (addr == PSP2_USB_PHY_IRQ) {
         p->usb_irq_status &= ~(uint32_t)value;
         psp2_usb_phy_update(p);
+    } else if (addr == PSP2_USB_VBUS_IRQ) {
+        p->usb_vbus_irq_status &= ~(uint32_t)value;
+        psp2_usb_phy_update(p);
     } else if (addr != PSP2_USB_PHY_READY) {
         qemu_log_mask(LOG_UNIMP, "psp2.pervasive2: unimplemented write @0x%03"
                       HWADDR_PRIx " = 0x%08" PRIx64 "\n", addr, value);
@@ -971,6 +990,8 @@ static void psp2_usb_phy_reset(void *opaque)
     p->regs[PSP2_USB_POWER / 4] = 0;
     p->usb_ready = 0;
     p->usb_irq_status = 0;
+    p->usb_vbus = 0;
+    p->usb_vbus_irq_status = 0;
     psp2_usb_phy_update(p);
 }
 
@@ -1178,6 +1199,23 @@ static const VMStateDescription vmstate_psp2_pervasive_vnzwin = {
     }
 };
 
+static bool psp2_usb_vbus_needed(void *opaque)
+{
+    return true;
+}
+
+static const VMStateDescription vmstate_psp2_pervasive_usb_vbus = {
+    .name = "psp2.pervasive/usb-vbus",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = psp2_usb_vbus_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(usb_vbus, Psp2Pervasive),
+        VMSTATE_UINT32(usb_vbus_irq_status, Psp2Pervasive),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_psp2_pervasive = {
     .name = "psp2.pervasive",
     .version_id = 1,
@@ -1191,6 +1229,7 @@ static const VMStateDescription vmstate_psp2_pervasive = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_psp2_pervasive_vnzwin,
+        &vmstate_psp2_pervasive_usb_vbus,
         NULL
     }
 };
@@ -1201,9 +1240,12 @@ static void psp2_add_pervasive(MemoryRegion *sysmem, qemu_irq *pic)
     unsigned i;
     /* udcd!0x81005b0c acknowledges F34 on these exact interrupt IDs. */
     static const unsigned usb_intid[PSP2_USB_PORTS] = { 0xbe, 0xa4, 0xaa };
+    /* udcd!0x81006870 handles VBUS insert/remove from F50/F54. */
+    static const unsigned usb_vbus_intid[PSP2_USB_PORTS] = { 0xbf, 0xa5, 0xab };
 
     for (i = 0; i < PSP2_USB_PORTS; i++) {
         p->usb_irq[i] = PSP2_IRQ(pic, usb_intid[i]);
+        p->usb_vbus_irq[i] = PSP2_IRQ(pic, usb_vbus_intid[i]);
     }
     qemu_register_reset(psp2_usb_phy_reset, p);
     qemu_register_reset(psp2_vnzwin_reset, p);

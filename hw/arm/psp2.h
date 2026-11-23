@@ -77,6 +77,16 @@ void psp2_add_timers(MemoryRegion *sysmem, qemu_irq *pic);
 void psp2_add_debug_sdio(MemoryRegion *sysmem);
 void psp2_add_lpddr(MemoryRegion *sysmem);
 void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic);
+/* Toshiba UDC2 cores at Kermit's two USB device-controller ports. */
+void psp2_add_udcs(MemoryRegion *sysmem, qemu_irq *pic);
+void psp2_udc_set_reset(unsigned bus, bool asserted);
+void psp2_udc_host_bus_reset(unsigned bus, bool asserted, bool high_speed);
+int psp2_udc_host_setup(unsigned bus, const uint8_t setup[8]);
+int psp2_udc_host_out(unsigned bus, unsigned ep, const uint8_t *data,
+                      size_t length);
+int psp2_udc_host_in(unsigned bus, unsigned ep, uint8_t *data,
+                     size_t length);
+void psp2_udc_host_status(unsigned bus);
 /* IFTU0/1 with their control blocks, the IFTU2 blitter and DSI0. */
 void psp2_add_display(MemoryRegion *sysmem, qemu_irq *pic);
 /* DMAC0..DMAC5 and the DMAC5 key ring. */

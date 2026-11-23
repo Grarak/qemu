@@ -204,25 +204,21 @@ static void *psp2_cmep_thread(void *opaque)
         qemu_mutex_unlock(&s->mutex);
 
         for (unsigned i = 0; i < CMEP_QUANTUM; i++) {
-            /* Supply the credential template absent from wrapped Sony modules.
-             * Devkit 3.65 kprx_auth_sm normally accepts only the two debug
-             * authorities before selecting their credential templates. For
-             * a generated fake SELF carrying a preserved Sony system authority
-             * (0x28...), use the standard debug-application template as the
-             * initialized shape, retaining the original authority ID. Native
-             * debug authorities, secure modules and other fake SELFs take
-             * Sony's unmodified rejection path.
-             * Check the instruction too, rather than redirecting any code
-             * that happens to occupy this address. Firmware bytes stay intact.
-             */
-            if (s->synthesize_fself_credentials &&
-                s->cpu.control.pc == 0x0080ec06 &&
-                (int32_t)s->cpu.gpr.r[1] < 0 &&
-                (s->cpu.gpr.r[3] & 0xff000000) == 0x28000000 &&
-                cmep_read(s, 0x0080ec06, 4) == 0x0032e108) {
-                fprintf(stderr, "psp2.cmep: initializing wrapped Sony system "
-                        "credentials at 0080ec06\n");
-                s->cpu.control.pc = 0x0080ec26;
+            if (s->cpu.control.pc == 0x00805048 && s->cpu.gpr.r[5]) {
+                fprintf(stderr, "psp2.cmep: secure load policy rejected request: %08x\n",
+                        s->cpu.gpr.r[5]);
+                if (getenv("PSP2_CMEP_POLICY_TRACE")) {
+                    /* The check's context pointer is at sp+0x10 (secure_kernel 0x804f66). */
+                    uint32_t sp = s->cpu.gpr.r[15];
+                    uint32_t ctx = cmep_read(s, sp + 0x10, 4);
+
+                    fprintf(stderr, "psp2.cmep: policy context %08x:", ctx);
+                    for (unsigned n = 0; n < 0x130; n += 4) {
+                        fprintf(stderr, "%s%08x", n % 32 ? " " : "\n  ",
+                                (uint32_t)cmep_read(s, ctx + n, 4));
+                    }
+                    fputc('\n', stderr);
+                }
             }
             if (s->trace_pc_first &&
                 s->cpu.control.pc >= s->trace_pc_first &&
