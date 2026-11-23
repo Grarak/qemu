@@ -97,11 +97,10 @@ static MemoryListener sgx_ram_listener = {
 };
 
 /* The page holding pa, or NULL unless the whole page is RAM. */
-static SgxRamPage *sgx_ram_page(hwaddr pa)
+static SgxRamPage *sgx_ram_page_miss(hwaddr page, SgxRamPage *entry,
+                                    unsigned generation)
 {
-    const unsigned generation = qatomic_read(&sgx_ram_generation);
-    hwaddr page = pa & ~(hwaddr)(SGX_RAM_PAGE_SIZE - 1), xlat, len = SGX_RAM_PAGE_SIZE;
-    SgxRamPage *entry = &sgx_ram_pages[(page / SGX_RAM_PAGE_SIZE) % SGX_RAM_PAGES];
+    hwaddr xlat, len = SGX_RAM_PAGE_SIZE;
     MemoryRegion *mr;
 
     if (generation != sgx_ram_cached) {
@@ -109,9 +108,6 @@ static SgxRamPage *sgx_ram_page(hwaddr pa)
             sgx_ram_pages[n].page = 1;
         }
         sgx_ram_cached = generation;
-    }
-    if (entry->page == page) {
-        return entry;
     }
     RCU_READ_LOCK_GUARD();
     mr = address_space_translate(&address_space_memory, page, &xlat, &len, false,
@@ -123,6 +119,19 @@ static SgxRamPage *sgx_ram_page(hwaddr pa)
     entry->host = qemu_map_ram_ptr(mr->ram_block, xlat);
     entry->writable = memory_access_is_direct(mr, true, MEMTXATTRS_UNSPECIFIED);
     return entry;
+}
+
+static inline SgxRamPage *sgx_ram_page(hwaddr pa)
+{
+    const unsigned generation = qatomic_read(&sgx_ram_generation);
+    const hwaddr page = pa & ~(hwaddr)(SGX_RAM_PAGE_SIZE - 1);
+    const unsigned index = (page / SGX_RAM_PAGE_SIZE) % SGX_RAM_PAGES;
+    SgxRamPage *entry = &sgx_ram_pages[index];
+
+    if (likely(generation == sgx_ram_cached && entry->page == page)) {
+        return entry;
+    }
+    return sgx_ram_page_miss(page, entry, generation);
 }
 
 /* The one SGX, whose system-level cache every GPU memory access goes through. */
@@ -1702,23 +1711,6 @@ static void *sgx_render_thread(void *opaque)
     SgxRenderJob *job = opaque;
 
     job->ok = psp2_sgx_vulkan_end(job->s->renderer, job->pixels, &job->err);
-    /*
-     * Debugging only, with PSP2_SGX_RENDER_DELAY_MS set: hold one render open for
-     * that long, every PSP2_SGX_RENDER_DELAY_EVERY renders. The TA does not
-     * advance while the ISP renders, so this asks whether a render that outlasts
-     * the firmware's lockup watchdog is what makes it dump the GPU.
-     */
-    if (PSP2_ENV_SET("PSP2_SGX_RENDER_DELAY_MS")) {
-        static guint64 renders;
-        const unsigned ms = atoi(g_getenv("PSP2_SGX_RENDER_DELAY_MS"));
-        const char *every = g_getenv("PSP2_SGX_RENDER_DELAY_EVERY");
-        const unsigned period = every && atoi(every) > 0 ? atoi(every) : 500;
-
-        if (ms && ++renders % period == 0) {
-            warn_report("psp2.sgx: holding render %" PRIu64 " for %u ms", renders, ms);
-            g_usleep(ms * 1000);
-        }
-    }
     qatomic_set(&job->done, true);
     qemu_sem_post(&job->finished);
     qemu_event_set(&job->s->wake);
@@ -1764,12 +1756,6 @@ bool sgx_isp_render(Psp2Sgx *s, uint8_t *pixels, SgxTaContext *ta,
     SgxRenderJob job = { .s = s, .pixels = pixels };
     gint64 moved_us = g_get_monotonic_time(), ta_moved_us = moved_us;
     QemuThread thread;
-    /* Debugging only, with PSP2_SGX_TIMING set: the whole cost of one render,
-     * including the thread this call starts and joins for it.
-     */
-    static gint64 timing_total_us, timing_spawn_us;
-    static guint64 timing_renders;
-    const gint64 timing_entered = g_get_monotonic_time();
 
     qemu_sem_init(&job.finished, 0);
     qemu_thread_create(&thread, "psp2-sgx-render", sgx_render_thread, &job,
@@ -1787,17 +1773,6 @@ bool sgx_isp_render(Psp2Sgx *s, uint8_t *pixels, SgxTaContext *ta,
         const SgxRenderProgressResult did = progress ? progress(opaque) : SGX_PROGRESS_IDLE;
         const bool worked = did == SGX_PROGRESS_WORKED;
         const gint64 now_us = g_get_monotonic_time();
-
-        if (PSP2_ENV_SET("PSP2_SGX_WATCHDOG_TRACE") &&
-            now_us - service_started >= 20000) {
-            fprintf(stderr, "SGX WATCHDOG_SERVICE ns=%" PRId64
-                    " elapsed_us=%" PRId64 " progress=%u done=%u "
-                    "ta=%u isp=%u checksum=%08x/%08x\n",
-                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
-                    now_us - service_started, did, qatomic_read(&job.done),
-                    s->ta_status, s->isp_status, s->regs[0x910 / 4],
-                    s->regs[0x8910 / 4]);
-        }
 
         if (qatomic_read(&job.done)) {
             break;
@@ -1837,20 +1812,6 @@ bool sgx_isp_render(Psp2Sgx *s, uint8_t *pixels, SgxTaContext *ta,
     }
     qemu_thread_join(&thread);
     qemu_sem_destroy(&job.finished);
-
-    if (PSP2_ENV_SET("PSP2_SGX_TIMING")) {
-        timing_total_us += g_get_monotonic_time() - timing_entered;
-        timing_spawn_us += timing_spawned - timing_entered;
-        timing_renders++;
-        qatomic_set(&sgx_last_finish_us, g_get_monotonic_time());
-        if (timing_renders % 200 == 0) {
-            fprintf(stderr, "psp2.sgx timing: %" PRIu64 " renders, %.2f ms each, "
-                    "of which %.3f ms starting the render thread\n", timing_renders,
-                    timing_total_us / 1000.0 / timing_renders,
-                    timing_spawn_us / 1000.0 / timing_renders);
-            fflush(stderr);
-        }
-    }
 
     error_propagate(errp, job.err);
     return job.ok;

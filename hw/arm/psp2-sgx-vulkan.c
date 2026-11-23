@@ -1376,7 +1376,12 @@ bool psp2_sgx_vulkan_draw(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **er
     }
     for (unsigned i = 0; draw->varyings && i < draw->vertices * draw->varying_sets * 4; i++) {
         if (!isfinite(draw->varyings[i])) {
-            error_setg(errp, "nonfinite texture coordinate");
+            uint32_t bits;
+
+            memcpy(&bits, &draw->varyings[i], sizeof(bits));
+            error_setg(errp, "nonfinite texture coordinate at vertex %u set %u "
+                       "lane %u (0x%08x)", i / (draw->varying_sets * 4),
+                       i / 4 % draw->varying_sets, i % 4, bits);
             return false;
         }
     }

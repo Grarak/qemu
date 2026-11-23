@@ -157,6 +157,60 @@ static void check_mask(unsigned samples, bool empty, bool load_depth,
     psp2_sgx_vulkan_free(renderer);
 }
 
+static void test_nonfinite_varying(void)
+{
+    static const uint32_t values[] = { 0x7fc01234, 0x7f800000, 0xff800000 };
+    static const float positions[] = { -1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1 };
+    static const uint32_t indices[] = { 0, 1, 2 };
+    uint8_t source[4] = { 0 }, output[4];
+    uint8_t active[] = { 1 };
+    SgxRegionMask mask = { 1, 1, 32, active };
+    float varyings[24] = { 0 };
+    Psp2SgxDraw draw = {
+        .fragment = red_fragment,
+        .fragment_words = ARRAY_SIZE(red_fragment),
+        .blend.write_mask = 15,
+        .depth_compare = 7,
+        .viewport = { 0, 0, 1, 1, 0, 1 },
+        .scissor = { 0, 0, 1, 1 },
+        .vertices = 3,
+        .positions = positions,
+        .indices = 3,
+        .index = indices,
+        .varyings = varyings,
+        .varying_sets = 2,
+    };
+    Psp2SgxVulkan *renderer;
+    Error *error = NULL;
+
+    if (!g_getenv("PSP2_SGX_VULKAN_TEST")) {
+        g_test_skip("Set PSP2_SGX_VULKAN_TEST=1 with a Vulkan ICD "
+                    "to run the backend");
+        return;
+    }
+    renderer = psp2_sgx_vulkan_new();
+    g_assert_true(psp2_sgx_vulkan_begin(renderer, source, 1, 1,
+                                      PSP2_SGX_TARGET_RGBA8, 1, 1,
+                                      &mask, &error));
+    g_assert_null(error);
+    for (unsigned index = 0; index < ARRAY_SIZE(values); index++) {
+        g_autofree char *expected = g_strdup_printf(
+            "nonfinite texture coordinate at vertex 1 set 1 lane 2 (0x%08x)",
+            values[index]);
+
+        memcpy(&varyings[14], &values[index], sizeof(values[index]));
+        g_assert_false(psp2_sgx_vulkan_draw(renderer, &draw, &error));
+        g_assert_nonnull(error);
+        g_assert_cmpstr(error_get_pretty(error), ==, expected);
+        error_free(error);
+        error = NULL;
+    }
+    g_assert_true(psp2_sgx_vulkan_end(renderer, output, &error));
+    g_assert_null(error);
+    g_assert_cmpmem(output, sizeof(output), source, sizeof(source));
+    psp2_sgx_vulkan_free(renderer);
+}
+
 static void test_sparse(void)
 {
     check_mask(1, false, false, false);
@@ -195,6 +249,155 @@ static void test_spans_loaded(void)
 static void test_spans_msaa(void)
 {
     check_mask(4, false, false, true);
+}
+
+static void check_decoded_fragment(gconstpointer fixture)
+{
+    const unsigned variant = GPOINTER_TO_UINT(fixture) & 3;
+    const bool rectangular = GPOINTER_TO_UINT(fixture) & 16;
+    const bool overlap = GPOINTER_TO_UINT(fixture) & 8;
+    const bool spans = rectangular || overlap ||
+                       (GPOINTER_TO_UINT(fixture) & 4);
+    const unsigned width = spans ? 70 : 17, height = spans ? 65 : 13;
+    const bool colour = variant == 0, packed = variant == 3;
+    const Psp2SgxTargetFormat format = colour || packed ?
+        PSP2_SGX_TARGET_RGBA16F : PSP2_SGX_TARGET_R32F;
+    const size_t pixel_bytes = colour || packed ? 8 : 4;
+    static const float positions[] = { -1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1 };
+    static const uint32_t indices[] = { 0, 1, 2 };
+    static const uint16_t half_colour[] = { 0x3800, 0x3400, 0x3a00, 0x3c00 };
+    static const uint16_t half_texels[] = { 0x3c00, 0, 0x3c00, 0x3c00 };
+    static const uint16_t half_overlap[] = { 0x3c00, 0x3800, 0x3e00, 0x4000 };
+    static const float texels[] = { .25f, .5f, .75f, 1.0f };
+    static const uint8_t rgba[] = { 255, 0, 255, 255 };
+    uint8_t source[70 * 65 * 8] = { 0 }, output[sizeof(source)];
+    uint8_t active[9] = { 1, 1, 0, 1, 1, 1, 0, 1, 1 };
+    SgxRegionMask mask = { 3, 3, 32, active };
+    float varyings[12];
+    uint64_t code[SGX_USSE_WINDOW] = { 0 };
+    SgxFragmentInterface interface = { .issues = 1 };
+    SgxFragmentProgram program;
+    Psp2SgxVulkan *renderer;
+    Error *error = NULL;
+    Psp2SgxDraw draw = {
+        .depth_compare = 7,
+        .stencil = 0x0e000000,
+        .viewport = { 0, 0, width, height, 0, 1 },
+        .scissor = { 0, 0, width, height },
+        .vertices = 3,
+        .positions = positions,
+        .indices = 3,
+        .index = indices,
+        .varyings = varyings,
+        .varying_sets = 1,
+    };
+
+    if (!g_getenv("PSP2_SGX_VULKAN_TEST")) {
+        g_test_skip("Set PSP2_SGX_VULKAN_TEST=1 with a Vulkan ICD "
+                    "to run the backend");
+        return;
+    }
+    if (rectangular) {
+        memcpy(active, ((uint8_t[]){ 1, 1, 0, 1, 1, 0, 0, 0, 0 }),
+               sizeof(active));
+    }
+    if (colour) {
+        code[0] = UINT64_C(0x40040d7da0198002);
+        interface.output_f16 = true;
+        interface.issue[0].use_lanes = 4;
+    } else {
+        interface.issue[0].texture_words = packed ? 2 : 4;
+        interface.output_f32 = !packed;
+        interface.output_one = !packed;
+        interface.output_f16 = packed;
+        code[0] = packed ? UINT64_C(0x3884054183000000) :
+                          UINT64_C(0x50a50009a0000000);
+        draw.textures = 1;
+        draw.texture[0] = (Psp2SgxTexture){
+            .width = packed ? 1 : 2, .height = packed ? 1 : 2,
+            .levels = 1,
+            .format = packed ? PSP2_SGX_TARGET_RGBA8 : PSP2_SGX_TARGET_R32F,
+            .mag_nearest = variant != 2, .min_nearest = variant != 2,
+            .addr_u = 2, .addr_v = 2, .dadjust = 31,
+            .texels = packed ? rgba : (const uint8_t *)texels,
+        };
+    }
+    g_assert_true(sgx_fragment_compile(code, 0, &interface, &program,
+                                       &error_abort));
+    g_assert_null(error);
+    draw.fragment = (const uint32_t *)program.spirv->data;
+    draw.fragment_words = program.spirv->len;
+    draw.blend = program.blend;
+    if (overlap) {
+        draw.blend.enable = true;
+        draw.blend.src_color = draw.blend.dst_color = 1;
+        draw.blend.src_alpha = draw.blend.dst_alpha = 1;
+    }
+    renderer = psp2_sgx_vulkan_new();
+    for (unsigned frame = 0; frame < 4; frame++) {
+        const float coordinate = variant == 2 ? .5f : frame & 1 ? .75f : .25f;
+        const float expected = variant == 2 ? .625f : frame & 1 ? 1.0f : .25f;
+
+        for (unsigned vertex = 0; vertex < 3; vertex++) {
+            memcpy(varyings + vertex * 4,
+                   colour ? (float[]){ .5f, .25f, .75f, 1.0f } :
+                            (float[]){ coordinate, coordinate, 0, 1 },
+                   4 * sizeof(float));
+            if (spans && !colour && !packed) {
+                varyings[vertex * 4] = (vertex == 1 ? 2 : 0) +
+                                       (frame & 1) * .25f;
+                varyings[vertex * 4 + 1] = (vertex == 2 ? 2 : 0) +
+                                           (frame & 1) * .25f;
+            }
+        }
+        memset(output, 0xa5, sizeof(output));
+        g_assert_true(psp2_sgx_vulkan_begin(renderer, source, width, height,
+                                          format, 1, 1, spans ? &mask : NULL,
+                                          &error));
+        g_assert_null(error);
+        g_assert_true(psp2_sgx_vulkan_draw(renderer, &draw, &error));
+        g_assert_null(error);
+        if (overlap) {
+            g_assert_true(psp2_sgx_vulkan_draw(renderer, &draw, &error));
+            g_assert_null(error);
+        }
+        g_assert_true(psp2_sgx_vulkan_end(renderer, output, &error));
+        g_assert_null(error);
+        for (unsigned pixel = 0; pixel < width * height; pixel++) {
+            const unsigned column = pixel % width, row = pixel / width;
+            const bool touched = !spans ||
+                                  active[row / 32 * mask.width + column / 32];
+            const void *wanted = overlap ? (const void *)half_overlap :
+                                 colour ? (const void *)half_colour :
+                                 packed ? (const void *)half_texels :
+                                          (const void *)&expected;
+
+            if (!touched) {
+                wanted = source + pixel * pixel_bytes;
+            } else if (spans && !colour && !packed) {
+                const float xpos = (column + .5f) / width + (frame & 1) * .25f;
+                const float ypos = (row + .5f) / height + (frame & 1) * .25f;
+                const float sampled = variant == 2 ?
+                    .25f + .25f * MIN(MAX(xpos * 2 - .5f, 0), 1) +
+                    .5f * MIN(MAX(ypos * 2 - .5f, 0), 1) :
+                    texels[MIN((unsigned)(ypos * 2), 1u) * 2 +
+                           MIN((unsigned)(xpos * 2), 1u)];
+                float actual;
+
+                memcpy(&actual, output + pixel * pixel_bytes, sizeof(actual));
+                g_assert_cmpfloat_with_epsilon(actual, sampled, .000001f);
+                continue;
+            }
+            g_assert_cmpmem(output + pixel * pixel_bytes, pixel_bytes,
+                            wanted, pixel_bytes);
+        }
+        for (size_t offset = width * height * pixel_bytes;
+             offset < sizeof(output); offset++) {
+            g_assert_cmphex(output[offset], ==, 0xa5);
+        }
+    }
+    psp2_sgx_vulkan_free(renderer);
+    g_array_unref(program.spirv);
 }
 
 static void check_viewport(gconstpointer fixture)
@@ -367,6 +570,16 @@ int main(int argc, char **argv)
     g_test_add_func("/psp2-sgx/vulkan/spans-msaa", test_spans_msaa);
     g_test_add_func("/psp2-sgx/vulkan/empty", test_empty);
     g_test_add_func("/psp2-sgx/vulkan/empty-msaa", test_empty_msaa);
+    g_test_add_func("/psp2-sgx/vulkan/nonfinite-varying",
+                    test_nonfinite_varying);
+    g_test_add_data_func("/psp2-sgx/vulkan/decoded-f16-colour",
+                         GUINT_TO_POINTER(0), check_decoded_fragment);
+    g_test_add_data_func("/psp2-sgx/vulkan/decoded-f32-nearest",
+                         GUINT_TO_POINTER(1), check_decoded_fragment);
+    g_test_add_data_func("/psp2-sgx/vulkan/decoded-f32-linear",
+                         GUINT_TO_POINTER(2), check_decoded_fragment);
+    g_test_add_data_func("/psp2-sgx/vulkan/decoded-f16-texture",
+                         GUINT_TO_POINTER(3), check_decoded_fragment);
     g_test_add_data_func("/psp2-sgx/vulkan/decoded-spans-f16-colour",
                          GUINT_TO_POINTER(4), check_decoded_fragment);
     g_test_add_data_func("/psp2-sgx/vulkan/decoded-spans-f32-nearest",

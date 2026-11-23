@@ -248,12 +248,15 @@ typedef struct SgxVecCached {
     uint32_t moe;                       /* the offsets with bit 31, or 0 for none */
     unsigned count;                     /* 0 for an empty entry */
     SgxVecInsn vec[SGX_VEC_OPS];
+    SgxVecPlan plan;
+    bool planned;
 } SgxVecCached;
 
-static const SgxVecInsn *sgx_vec_cached(uint64_t insn, const uint8_t *offsets,
-                                        unsigned *count, Error **errp)
+static const SgxVecCached *sgx_vec_cached(uint64_t insn,
+                                         const uint8_t *offsets, Error **errp)
 {
     static __thread SgxVecCached *cache;
+    static const unsigned words[4] = { 124, SGX_NREG, SGX_NREG, SGX_NREG };
     const uint32_t moe = offsets ? 1u << 31 | ldl_le_p(offsets) : 0;   /* each at most 63 */
     SgxVecCached *e;
 
@@ -263,30 +266,36 @@ static const SgxVecInsn *sgx_vec_cached(uint64_t insn, const uint8_t *offsets,
     }
     e = &cache[((insn ^ moe) * 0x9e3779b97f4a7c15ull) >> 56];
     if (e->count && e->insn == insn && e->moe == moe) {
-        *count = e->count;
-        return e->vec;
+        return e;
     }
     e->insn = insn;
     e->moe = moe;
     e->count = sgx_vec_decode_moe(insn, offsets, e->vec, errp);
-    *count = e->count;
-    return e->vec;
+    e->planned = e->count && sgx_vec_plan(e->vec, e->count, words, &e->plan);
+    return e;
 }
 
 static bool sgx_vector_once(Psp2Sgx *s, SgxThread *t, uint64_t insn, const uint8_t *offsets)
 {
     SgxVecRegisters regs = sgx_vec_registers(s, t);
     Error *err = NULL;
-    unsigned count;
-    const SgxVecInsn *vec = sgx_vec_cached(insn, offsets, &count, &err);
+    const SgxVecCached *cached = sgx_vec_cached(insn, offsets, &err);
+    const SgxVecInsn *vec = cached->vec;
 
-    if (!count) {
+    if (!cached->count) {
         goto fail;
     }
     if (vec->predicate >= 0 && t->p[vec->predicate] == vec->negate_predicate) {
         return true;
     }
-    if (!sgx_vec_execute(vec, count, &regs, &err)) {
+    if (cached->planned) {
+        uint32_t *const banks[5] = {
+            regs.bank[0], regs.bank[1], regs.bank[2], regs.bank[3],
+            regs.internal,
+        };
+
+        sgx_vec_run(&cached->plan, banks);
+    } else if (!sgx_vec_execute(vec, cached->count, &regs, &err)) {
         goto fail;
     }
     if (vec->end) {
@@ -1656,11 +1665,10 @@ static bool sgx_skipped_end(uint64_t insn)
     switch (insn >> 59) {
     case 0x00 ... 0x08: {
         Error *err = NULL;
-        unsigned count;
-        const SgxVecInsn *vec = sgx_vec_cached(insn, NULL, &count, &err);
+        const SgxVecCached *cached = sgx_vec_cached(insn, NULL, &err);
 
         error_free(err);
-        return count && vec->end;
+        return cached->count && cached->vec->end;
     }
     case 0x0a ... 0x0e:
     case 0x10:

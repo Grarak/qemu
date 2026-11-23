@@ -206,6 +206,69 @@ static void test_vertex_position_texcoord(void)
     g_assert_cmpfloat(out.varying[1], ==, 0.75f);
 }
 
+static void test_vertex_planned_batch(void)
+{
+    static const uint64_t body[] = {
+        0xfa44070000000000, 0xf800094000000000, 0x40c00dbcaf998002,
+        0x40c00dbcffb9860e, 0x28c402c5d0544382, 0x18b18181c0011100,
+        0x18b18181c042d101, 0xfb275000a0200000,
+    };
+    uint64_t code[SGX_USSE_WINDOW];
+    SgxVecInsn vectors[5][SGX_VEC_OPS];
+    unsigned counts[5];
+    SgxVertexProgram program;
+    GRand *random = g_rand_new_with_seed(0x83b701);
+
+    window(code, vertex_prefix, ARRAY_SIZE(vertex_prefix), body,
+           ARRAY_SIZE(body), NULL, 0);
+    g_assert_true(sgx_vertex_decode(code, 0, &program, &error_abort));
+    for (unsigned index = 0; index < ARRAY_SIZE(vectors); index++) {
+        counts[index] = sgx_vec_decode(body[index + 2], vectors[index],
+                                       &error_abort);
+        g_assert_cmpuint(counts[index], >, 0);
+    }
+    for (unsigned batch = 0; batch < 3; batch++) {
+        uint32_t secondary[SGX_USSE_REGISTERS];
+        uint32_t primary[64][SGX_USSE_REGISTERS];
+        uint32_t temp[124] = { 0 }, output[SGX_USSE_REGISTERS];
+        uint32_t attributes[SGX_USSE_REGISTERS], internal[16] = { 0 };
+        SgxVecRegisters registers = {
+            .bank = { temp, output, attributes, secondary },
+            .words = { 124, SGX_USSE_REGISTERS,
+                       SGX_USSE_REGISTERS, SGX_USSE_REGISTERS },
+            .internal = internal,
+        };
+        SgxVertexOutput actual[64], expected[64];
+
+        for (unsigned word = 0; word < SGX_USSE_REGISTERS; word++) {
+            secondary[word] = float_bits(g_rand_double_range(random, -8, 8));
+            for (unsigned vertex = 0; vertex < ARRAY_SIZE(primary); vertex++) {
+                primary[vertex][word] = float_bits(
+                    g_rand_double_range(random, -8, 8));
+            }
+        }
+        g_assert_true(sgx_vertex_run(&program, secondary, primary[0], NULL,
+                                     NULL, ARRAY_SIZE(actual), actual,
+                                     &error_abort));
+        for (unsigned vertex = 0; vertex < ARRAY_SIZE(expected); vertex++) {
+            memcpy(attributes, primary[vertex], sizeof(attributes));
+            memset(output, 0, sizeof(output));
+            for (unsigned index = 0; index < ARRAY_SIZE(vectors); index++) {
+                g_assert_true(sgx_vec_execute(vectors[index], counts[index],
+                                               &registers, &error_abort));
+            }
+            memset(&expected[vertex], 0, sizeof(expected[vertex]));
+            memcpy(expected[vertex].position, output,
+                   sizeof(expected[vertex].position));
+            memcpy(expected[vertex].varying, output + 4,
+                   sizeof(expected[vertex].varying));
+        }
+        g_assert_cmpmem(actual, sizeof(actual), expected, sizeof(expected));
+    }
+    sgx_vertex_free(&program);
+    g_rand_free(random);
+}
+
 static void test_vertex_paf_uv_transform(void)
 {
     /*
@@ -1447,6 +1510,7 @@ static void test_fragment_end_and_blend(void)
 static void test_fragment_texture_interface(void)
 {
     SgxFragmentProgram program;
+    unsigned half_unpacks = 0;
 
     FRAGMENT(&no_issues, &program, "initialized", UINT64_C(0xfa44070000000000),
              UINT64_C(0x10a44786e0040000), UINT64_C(0x40a00a3ea01d8000),
@@ -1455,6 +1519,27 @@ static void test_fragment_texture_interface(void)
              UINT64_C(0x10a44786e0040000), UINT64_C(0x40a00a3ea01d8000),
              UINT64_C(0x80848add90000000));
     g_assert_true(program.blend.enable);
+    {
+        unsigned bound = g_array_index(program.spirv, uint32_t, 3);
+        g_autofree uint8_t *seen = g_new0(uint8_t, bound);
+
+        for (guint offset = 5; offset < program.spirv->len;
+             offset += g_array_index(program.spirv, uint32_t, offset) >> 16) {
+            uint32_t opcode = g_array_index(program.spirv, uint32_t, offset);
+
+            if ((opcode & 0xffff) == 12 && opcode >> 16 == 6 &&
+                g_array_index(program.spirv, uint32_t, offset + 4) == 62) {
+                unsigned source = g_array_index(program.spirv, uint32_t,
+                                               offset + 5);
+
+                g_assert_cmpuint(source, <, bound);
+                g_assert_false(seen[source]);
+                seen[source] = 1;
+                half_unpacks++;
+            }
+        }
+    }
+    g_assert_cmpuint(half_unpacks, >, 0);
     g_array_unref(program.spirv);
 }
 
@@ -3504,7 +3589,7 @@ static bool vec_same(uint32_t a, uint32_t b)
  * sgx_vec_run() against sgx_vec_execute(): random vector instruction words and register
  * contents, with the same words written and the same instructions refused.
  */
-static void test_vec_plan(void)
+static void test_vec_plan_offsets(const uint8_t *offsets)
 {
     static const unsigned words[4] = { 124, 128, 128, 128 };
     GRand *rand = g_rand_new_with_seed(0x5a1ad);
@@ -3526,7 +3611,7 @@ static void test_vec_plan(void)
         unsigned count;
         bool executed, planned;
 
-        count = sgx_vec_decode(insn, vec, &err);
+        count = sgx_vec_decode_moe(insn, offsets, vec, &err);
         error_free(err);
         err = NULL;
         if (!count) {
@@ -3577,6 +3662,18 @@ static void test_vec_plan(void)
     g_assert_cmpuint(decoded, ==, 20000);
     g_test_message("%u of %u decoded instructions ran", ran, decoded);
     g_rand_free(rand);
+}
+
+static void test_vec_plan(void)
+{
+    test_vec_plan_offsets(NULL);
+}
+
+static void test_vec_plan_moe(void)
+{
+    static const uint8_t offsets[SGX_VEC_OPS] = { 0, 7, 3, 63 };
+
+    test_vec_plan_offsets(offsets);
 }
 
 /*
@@ -3823,6 +3920,8 @@ int main(int argc, char **argv)
                     test_vertex_uv_and_uninitialized_position);
     g_test_add_func("/psp2-sgx/vertex/shell-variant", test_vertex_shell_variant);
     g_test_add_func("/psp2-sgx/vertex/position-texcoord", test_vertex_position_texcoord);
+    g_test_add_func("/psp2-sgx/vertex/planned-batch",
+                    test_vertex_planned_batch);
     g_test_add_func("/psp2-sgx/vertex/paf-uv-transform", test_vertex_paf_uv_transform);
     g_test_add_func("/psp2-sgx/vertex/paf-wave", test_vertex_paf_wave);
     g_test_add_func("/psp2-sgx/vertex/colour-program", test_vertex_colour_program);
@@ -3881,6 +3980,7 @@ int main(int argc, char **argv)
     g_test_add_func("/psp2-sgx/texture/u8-000r", test_texture_u8_000r);
     g_test_add_func("/psp2-sgx/vec/f16-mask", test_vec_f16_mask);
     g_test_add_func("/psp2-sgx/vec/plan", test_vec_plan);
+    g_test_add_func("/psp2-sgx/vec/plan-moe", test_vec_plan_moe);
     g_test_add_func("/psp2-sgx/vec/run4", test_vec_run4);
     g_test_add_func("/psp2-sgx/vec/half4", test_half4);
     g_test_add_func("/psp2-sgx/vec/half4-mixed", test_half4_mixed);

@@ -584,6 +584,7 @@ typedef struct FragmentState {
     uint32_t fpi[16];           /* FPINTERNAL lanes as float values, 0 while undefined */
     bool fpi_lost[16];          /* written before a WDF, which the hardware does not keep */
     uint32_t secondary[SGX_FRAGMENT_SECONDARY_WORDS];
+    uint32_t half_unpack_word[64], half_unpack_value[64];
     uint32_t sa_block, sa_word, texture[SGX_FRAGMENT_TEXTURES], texture_type, unit[2];
     uint32_t cube_type;         /* the sampled cube image type, made on first use */
     bool output_one;            /* an F32 target: o0 is the only output word */
@@ -619,7 +620,15 @@ static uint32_t frag_pack_half(FragmentState *f, uint32_t pair)
 
 static uint32_t frag_unpack_half(FragmentState *f, uint32_t word)
 {
-    return SPV_OP(&f->m, SPV_OP_EXT_INST, f->m.type_vec2, f->m.glsl, GLSL_UNPACK_HALF2X16, word);
+    unsigned slot = word % ARRAY_SIZE(f->half_unpack_word);
+
+    if (!f->half_unpack_value[slot] || f->half_unpack_word[slot] != word) {
+        f->half_unpack_word[slot] = word;
+        f->half_unpack_value[slot] =
+            SPV_OP(&f->m, SPV_OP_EXT_INST, f->m.type_vec2, f->m.glsl,
+                   GLSL_UNPACK_HALF2X16, word);
+    }
+    return f->half_unpack_value[slot];
 }
 
 static uint32_t frag_lane(FragmentState *f, uint32_t vector, unsigned lane)
@@ -1847,6 +1856,7 @@ static bool frag_visibility_test(FragmentState *f, uint64_t insn, Error **errp)
     SPV_EMIT(m, SPV_CODE, SPV_OP_LABEL, kill);
     spv_emit(m, SPV_CODE, SPV_OP_KILL, NULL, 0);
     SPV_EMIT(m, SPV_CODE, SPV_OP_LABEL, merge);
+    memset(f->half_unpack_value, 0, sizeof(f->half_unpack_value));
     return true;
 }
 
@@ -4823,13 +4833,14 @@ typedef struct VertexLoad {
 } VertexLoad;
 
 typedef struct VertexOp {
-    bool sample, copy, test, branch, load;
+    bool sample, copy, test, branch, load, planned;
     uint8_t count;              /* vector operations */
     uint8_t texture;            /* a sample's index into the program's textures */
     int8_t predicate;           /* a branch's p0..p3, or -1 */
     bool negate_predicate;
     unsigned target;            /* a branch's operation index */
     SgxVecInsn vec[SGX_VEC_OPS];
+    SgxVecPlan plan;
     SmpInsn smp;
     UsseWordCopy word;
     VertexTest cmp;
@@ -5491,6 +5502,11 @@ bool sgx_vertex_decode(const uint64_t *code, uint32_t entry_pc, SgxVertexProgram
             op.copy = true;
             ok = vertex_copy_decode(d, &op.word, &local);
         } else if ((insn >> 59) <= 0x08) {
+            static const unsigned words[4] = {
+                VERTEX_TEMPS, SGX_USSE_REGISTERS,
+                SGX_USSE_REGISTERS, SGX_USSE_REGISTERS,
+            };
+
             op.count = sgx_vec_decode_moe(insn, moe_swizzle ? moe_offsets : NULL, op.vec,
                                           &local);
             ok = op.count && vertex_predicated(d, &op, offset,
@@ -5498,6 +5514,7 @@ bool sgx_vertex_decode(const uint64_t *code, uint32_t entry_pc, SgxVertexProgram
                                                phase_next : offset + 1,
                                                program, join, &local) &&
                  vertex_vector(d, &op, &local);
+            op.planned = ok && sgx_vec_plan(op.vec, op.count, words, &op.plan);
         } else if ((insn >> 59) == 0x1d) {
             op.load = true;
             ok = vertex_load_decode(d, insn, &op.ld, &local);
@@ -5696,6 +5713,7 @@ bool sgx_vertex_run(const SgxVertexProgram *program, const uint32_t *secondary,
         .words = { VERTEX_TEMPS, SGX_USSE_REGISTERS, SGX_USSE_REGISTERS, SGX_USSE_REGISTERS },
         .internal = internal,
     };
+    uint32_t *const run[5] = { temp, output, pa, sa, internal };
     float position[4];
 
     for (unsigned t = 0; t < SGX_VERTEX_TEXTURES; t++) {
@@ -5742,6 +5760,10 @@ bool sgx_vertex_run(const SgxVertexProgram *program, const uint32_t *secondary,
                 } else {
                     regs.bank[op->word.dest_bank][op->word.dest] = bits;
                 }
+                continue;
+            }
+            if (op->planned) {
+                sgx_vec_run(&op->plan, run);
                 continue;
             }
             if (op->test ? !vertex_test(&op->cmp, &regs, predicate, errp) :
