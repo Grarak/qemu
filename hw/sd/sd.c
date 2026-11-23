@@ -3933,55 +3933,6 @@ static void robin_realize(DeviceState *dev, Error **errp)
     Psp2RobinState *s = PSP2_ROBIN(dev);
     unsigned func;
 
-    s->lle_enabled = getenv("PSP2_ROBIN_LLE") &&
-                     strcmp(getenv("PSP2_ROBIN_LLE"), "0") != 0;
-    /* Mask-ROM service bodies are not present in the downloadable image.
-     * Keep their return-trampoline experiment opt-in until each service's
-     * register and status contract is recovered. */
-    s->rom_hle = s->lle_enabled && getenv("PSP2_ROBIN_ROM_HLE") &&
-                 strcmp(getenv("PSP2_ROBIN_ROM_HLE"), "0") != 0;
-    if (s->lle_enabled) {
-        Error *local_err = NULL;
-
-        memory_region_init(&s->core_space, OBJECT(s), "psp2.robin.space",
-                           UINT64_MAX);
-        memory_region_init_ram(&s->core_code, OBJECT(s), "psp2.robin.code",
-                               0x60000, &local_err);
-        memory_region_init_ram(&s->core_aux, OBJECT(s), "psp2.robin.aux",
-                               0x2000, &local_err);
-        memory_region_init_ram(&s->core_c0, OBJECT(s), "psp2.robin.c0",
-                               0x20000, &local_err);
-        memory_region_init_io(&s->core_mmio, OBJECT(s), &robin_core_mmio_ops,
-                              s, "psp2.robin.mmio", 0x01000000);
-        memory_region_init_io(&s->core_mmio2, OBJECT(s), &robin_core_mmio2_ops,
-                              s, "psp2.robin.mmio2", 0x00200000);
-        memory_region_init_io(&s->core_mmio3, OBJECT(s), &robin_core_mmio3_ops,
-                              s, "psp2.robin.mmio3", 0x00100000);
-        if (local_err) {
-            error_propagate(errp, local_err);
-            return;
-        }
-        memory_region_add_subregion(&s->core_space, 0, &s->core_code);
-        memory_region_add_subregion(&s->core_space, 0x04000000, &s->core_aux);
-        memory_region_add_subregion(&s->core_space, 0xc0000000, &s->core_c0);
-        memory_region_add_subregion(&s->core_space, 0x80000000,
-                                    &s->core_mmio);
-        memory_region_add_subregion(&s->core_space, 0x90000000,
-                                    &s->core_mmio2);
-        memory_region_add_subregion(&s->core_space, 0x03f00000,
-                                    &s->core_mmio3);
-
-        s->core = ARM_CPU(object_new(ARM_CPU_TYPE_NAME("arm926")));
-        CPU(s->core)->memory = &s->core_space;
-        object_property_set_bool(OBJECT(s->core), "start-powered-off", true,
-                                 &error_abort);
-        qdev_realize(DEVICE(s->core), NULL, &local_err);
-        if (local_err) {
-            error_propagate(errp, local_err);
-            return;
-        }
-    }
-
     qemu_mutex_init(&s->chip_lock);
     qemu_cond_init(&s->chip_cond);
     s->chip_thread_quit = false;

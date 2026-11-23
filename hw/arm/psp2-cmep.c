@@ -204,29 +204,6 @@ static void *psp2_cmep_thread(void *opaque)
         qemu_mutex_unlock(&s->mutex);
 
         for (unsigned i = 0; i < CMEP_QUANTUM; i++) {
-            if (s->cpu.control.pc == 0x00805048 && s->cpu.gpr.r[5]) {
-                fprintf(stderr, "psp2.cmep: secure load policy rejected request: %08x\n",
-                        s->cpu.gpr.r[5]);
-                if (getenv("PSP2_CMEP_POLICY_TRACE")) {
-                    /* The check's context pointer is at sp+0x10 (secure_kernel 0x804f66). */
-                    uint32_t sp = s->cpu.gpr.r[15];
-                    uint32_t ctx = cmep_read(s, sp + 0x10, 4);
-
-                    fprintf(stderr, "psp2.cmep: policy context %08x:", ctx);
-                    for (unsigned n = 0; n < 0x130; n += 4) {
-                        fprintf(stderr, "%s%08x", n % 32 ? " " : "\n  ",
-                                (uint32_t)cmep_read(s, ctx + n, 4));
-                    }
-                    fputc('\n', stderr);
-                }
-            }
-            if (s->trace_pc_first &&
-                s->cpu.control.pc >= s->trace_pc_first &&
-                s->cpu.control.pc <= s->trace_pc_last) {
-                fprintf(stderr, "psp2.cmep: register trace at 0x%08x\n",
-                        s->cpu.control.pc);
-                mep_dump_regs(&s->cpu, cmep_trace_out, stderr);
-            }
             mep_step(&s->cpu);
             if (s->cpu.state != MEP_RUNNING) {
                 break;

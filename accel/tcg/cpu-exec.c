@@ -777,6 +777,27 @@ static inline bool icount_exit_request(CPUState *cpu)
     return cpu->neg.icount_decr.u16.low + cpu->icount_extra == 0;
 }
 
+#ifndef CONFIG_USER_ONLY
+/*
+ * Whether every pending request is an interrupt the CPU masks. A level
+ * triggered line can stay raised through a long masked section, such as a
+ * spinlock wait looping on WFE, and each pass through this loop would take the
+ * BQL only to find nothing it can take. The target's test reads only this
+ * vCPU's own state. A request raised after the read stores icount_decr again,
+ * so the CPU comes back here before its next TB.
+ */
+static inline bool cpu_interrupts_masked(CPUState *cpu)
+{
+    const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+    int pending = qatomic_read(&cpu->interrupt_request);
+
+    return tcg_ops->cpu_exec_interrupt_masked &&
+           replay_mode == REPLAY_MODE_NONE &&
+           !(pending & ~CPU_INTERRUPT_SSTEP_MASK) &&
+           tcg_ops->cpu_exec_interrupt_masked(cpu, pending);
+}
+#endif
+
 static inline bool cpu_handle_interrupt(CPUState *cpu,
                                         TranslationBlock **last_tb)
 {
@@ -800,7 +821,7 @@ static inline bool cpu_handle_interrupt(CPUState *cpu,
 #ifdef CONFIG_USER_ONLY
     assert(!cpu_test_interrupt(cpu, ~0));
 #else
-    if (unlikely(cpu_test_interrupt(cpu, ~0))) {
+    if (unlikely(cpu_test_interrupt(cpu, ~0)) && !cpu_interrupts_masked(cpu)) {
         bql_lock();
         if (cpu_test_interrupt(cpu, CPU_INTERRUPT_DEBUG)) {
             cpu_reset_interrupt(cpu, CPU_INTERRUPT_DEBUG);

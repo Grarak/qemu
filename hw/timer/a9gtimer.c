@@ -31,6 +31,7 @@
 #include "qemu/bitops.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/main-loop.h"
 #include "hw/core/cpu.h"
 #include "system/qtest.h"
 
@@ -137,6 +138,8 @@ static void a9_gtimer_update_no_sync(void *opaque)
     a9_gtimer_update(s, false);
 }
 
+static uint64_t a9_gtimer_read_locked(A9GTimerPerCPU *gtb, hwaddr addr);
+
 static uint64_t a9_gtimer_read(void *opaque, hwaddr addr, unsigned size)
 {
     A9GTimerPerCPU *gtb = (A9GTimerPerCPU *)opaque;
@@ -149,10 +152,37 @@ static uint64_t a9_gtimer_read(void *opaque, hwaddr addr, unsigned size)
     case R_COUNTER_HI:
         shift = 32;
         /* fallthrough */
-    case R_COUNTER_LO:
-        update = a9_gtimer_get_update(s);
+    case R_COUNTER_LO: {
+        /*
+         * Linux's clocksource and sched_clock: read without the BQL, which
+         * every guest CPU otherwise queues on.
+         */
+        unsigned start;
+
+        do {
+            start = seqlock_read_begin(&s->seq);
+            update = a9_gtimer_get_update(s);
+        } while (seqlock_read_retry(&s->seq, start));
         ret = extract64(update.new, shift, 32);
         break;
+    }
+    default:
+        return a9_gtimer_read_locked(gtb, addr);
+    }
+
+    DB_PRINT("addr:%#x data:%#08" PRIx64 "\n", (unsigned)addr, ret);
+    return ret;
+}
+
+static uint64_t a9_gtimer_read_locked(A9GTimerPerCPU *gtb, hwaddr addr)
+{
+    A9GTimerState *s = gtb->parent;
+    uint64_t ret = 0;
+    int shift = 0;
+
+    BQL_LOCK_GUARD();
+
+    switch (addr) {
     case R_CONTROL:
         ret = s->control | gtb->control;
         break;
@@ -178,11 +208,25 @@ static uint64_t a9_gtimer_read(void *opaque, hwaddr addr, unsigned size)
     return ret;
 }
 
+static void a9_gtimer_write_locked(A9GTimerPerCPU *gtb, A9GTimerState *s,
+                                   hwaddr addr, uint64_t value);
+
 static void a9_gtimer_write(void *opaque, hwaddr addr, uint64_t value,
                             unsigned size)
 {
     A9GTimerPerCPU *gtb = (A9GTimerPerCPU *)opaque;
     A9GTimerState *s = gtb->parent;
+
+    BQL_LOCK_GUARD();
+
+    seqlock_write_begin(&s->seq);
+    a9_gtimer_write_locked(gtb, s, addr, value);
+    seqlock_write_end(&s->seq);
+}
+
+static void a9_gtimer_write_locked(A9GTimerPerCPU *gtb, A9GTimerState *s,
+                                   hwaddr addr, uint64_t value)
+{
     int shift = 0;
 
     DB_PRINT("addr:%#x data:%#08" PRIx64 "\n", (unsigned)addr, value);
@@ -281,8 +325,10 @@ static void a9_gtimer_reset(DeviceState *dev)
     A9GTimerState *s = A9_GTIMER(dev);
     int i;
 
+    seqlock_write_begin(&s->seq);
     s->counter = 0;
     s->control = 0;
+    seqlock_write_end(&s->seq);
 
     for (i = 0; i < s->num_cpu; i++) {
         A9GTimerPerCPU *gtb = &s->per_cpu[i];
@@ -309,6 +355,8 @@ static void a9_gtimer_realize(DeviceState *dev, Error **errp)
 
     memory_region_init_io(&s->iomem, OBJECT(dev), &a9_gtimer_this_ops, s,
                           "a9gtimer shared", 0x20);
+    memory_region_enable_lockless_io(&s->iomem);
+    seqlock_init(&s->seq);
     sysbus_init_mmio(sbd, &s->iomem);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a9_gtimer_update_no_sync, s);
 
@@ -319,6 +367,7 @@ static void a9_gtimer_realize(DeviceState *dev, Error **errp)
         sysbus_init_irq(sbd, &gtb->irq);
         memory_region_init_io(&gtb->iomem, OBJECT(dev), &a9_gtimer_ops, gtb,
                               "a9gtimer per cpu", 0x20);
+        memory_region_enable_lockless_io(&gtb->iomem);
         sysbus_init_mmio(sbd, &gtb->iomem);
     }
 }

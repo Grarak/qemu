@@ -67,6 +67,9 @@ static void unimp_realize(DeviceState *dev, Error **errp)
 
     memory_region_init_io(&s->iomem, OBJECT(s), &unimp_ops, s,
                           s->name, s->size);
+    /* The accessors only log, so they need no BQL and do not affect the CPU. */
+    memory_region_enable_lockless_io(&s->iomem);
+    memory_region_set_cpu_neutral_io(&s->iomem, true, true);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
 }
 

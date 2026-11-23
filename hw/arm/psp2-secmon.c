@@ -275,11 +275,6 @@ static void psp2_secmon_deliver(CPUState *cs, run_on_cpu_data data)
      * The GIC selects its SGI source and banked registers through current_cpu.
      */
     current_cpu = cs;
-    if (getenv("PSP2_SM_COMPLETE_TRACE")) {
-        fprintf(stderr, "psp2.secmon: completion cpu=%d chan=%u id=%u flags=%u evf=%u res0=%08x res1=%08x slot=%" HWADDR_PRIx "\n",
-                cs->cpu_index, r->chan, r->id, r->flags, r->evf,
-                r->res0, r->res1, rec);
-    }
     secmon_st32(rec + 0x00, r->chan);
     secmon_st32(rec + 0x04, r->id);
     secmon_st32(rec + 0x08, r->flags);
@@ -502,18 +497,6 @@ bool psp2_hle_update_service(hwaddr ctx)
     uint32_t record = secmon_ld32(ctx + 0x44);
     uint8_t decoded[0x20] = { 0 };
 
-    if (command == 0xb0002 && getenv("PSP2_SM_REQUEST_TRACE")) {
-        unsigned i;
-
-        fprintf(stderr, "psp2.secmon: update_service reply ctx=%08" HWADDR_PRIx
-                " size=%08x operation=%u record=%u words=",
-                ctx, size, operation, record);
-        for (i = 0; i < 0x68 / 4; i++) {
-            fprintf(stderr, "%s%08x", i ? "," : "",
-                    secmon_ld32(ctx + i * 4));
-        }
-        fputc('\n', stderr);
-    }
 
     if (command != 0xb0002 || size < 0x68 || (record != 1 && record != 3) ||
         (operation != 0 && operation != 1)) {
@@ -533,10 +516,6 @@ bool psp2_hle_update_service(hwaddr ctx)
         secmon_st32(ctx + 8, 0);
         address_space_write(&address_space_memory, ctx + 0x48,
                             MEMTXATTRS_UNSPECIFIED, decoded, sizeof(decoded));
-        if (getenv("PSP2_SM_REQUEST_TRACE")) {
-            fprintf(stderr, "psp2.secmon: update_service record 3 decode -> "
-                    "SPKG version 0x01000010\n");
-        }
         qemu_log_mask(LOG_UNIMP,
                       "psp2.secmon: update_service record 3 decode -> "
                       "SPKG version 0x01000010\n");
@@ -567,10 +546,6 @@ static uint32_t psp2_secmon_call(Psp2SecmonState *s, int cpu, uint32_t id, uint3
     hwaddr slot;
     uint32_t ep;
 
-    if (getenv("PSP2_SMC_TRACE")) {
-        fprintf(stderr, "psp2.secmon: SMC cpu=%d id=%#x a=%08x,%08x,%08x,%08x mbox=%" HWADDR_PRIx "\n",
-                cpu, id, a[0], a[1], a[2], a[3], s->mbox_pa);
-    }
     qemu_log_mask(LOG_UNIMP, "psp2.secmon: cpu%d SMC 0x%x(0x%08x, 0x%08x, 0x%08x, 0x%08x)\n",
                   cpu, id, a[0], a[1], a[2], a[3]);
 
@@ -592,17 +567,6 @@ static uint32_t psp2_secmon_call(Psp2SecmonState *s, int cpu, uint32_t id, uint3
         if (!slot) {
             return 0x800f0416;
         }
-        if (getenv("PSP2_SM_TRACE")) {
-            unsigned i;
-
-            fprintf(stderr, "SM invoke endpoint=%08x arg1=%08x arg2=%08x slot=%08"
-                    HWADDR_PRIx " words=", a[0], a[1], a[2], slot);
-            for (i = 0; i < 0x48 / 4; i++) {
-                fprintf(stderr, "%s%08x", i ? "," : "",
-                        secmon_ld32(slot + i * 4));
-            }
-            fputc('\n', stderr);
-        }
         ep = s->next_ep++ & 15;
         s->ep_id[ep] = secmon_ld32(slot + 0x10);    /* word 4: the caller's request id */
         secmon_st32(slot + 0x14, 0x100 + ep);       /* word 5: the session handle */
@@ -614,23 +578,6 @@ static uint32_t psp2_secmon_call(Psp2SecmonState *s, int cpu, uint32_t id, uint3
         ep = a[0] - 0x100;
         if (!s->mbox_pa || ep >= 16) {
             return 0x800f0416;
-        }
-        if (getenv("PSP2_SM_TRACE")) {
-            hwaddr ctx = a[2] & ~3u;
-            uint32_t size = secmon_ld32(ctx);
-            unsigned i;
-
-            /* Observe the wire request before the legacy stand-in changes it.
-             * In particular, non-auth services must not be mistaken for
-             * kprx_auth solely because they share this transport. */
-            fprintf(stderr, "SM request handle=%08x channel=%08x ctx=%08"
-                    HWADDR_PRIx " size=%08x command=%08x words=",
-                    a[0], a[1], ctx, size, secmon_ld32(ctx + 4));
-            for (i = 0; i < MIN(size, 0x100u) / 4; i++) {
-                fprintf(stderr, "%s%08x", i ? "," : "",
-                        secmon_ld32(ctx + i * 4));
-            }
-            fputc('\n', stderr);
         }
         if ((secmon_ld32((a[2] & ~3u) + 4) >> 16) == 0xffff) {
             /* session close: the completion is a wake event on the request, not a callback */

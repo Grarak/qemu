@@ -25,6 +25,7 @@
 
 #include "hw/core/sysbus.h"
 #include "qom/object.h"
+#include "qemu/seqlock.h"
 
 #define A9_GTIMER_MAX_CPUS 4
 
@@ -85,6 +86,11 @@ struct A9GTimerState {
     uint64_t ref_counter;
     uint64_t cpu_ref_time; /* the cpu time as of last update of ref_counter */
     uint32_t control; /* only non per cpu banked bits valid */
+    /*
+     * Guards ref_counter, cpu_ref_time and control for the counter reads,
+     * which run without the BQL; writers hold the BQL.
+     */
+    QemuSeqLock seq;
 
     A9GTimerPerCPU per_cpu[A9_GTIMER_MAX_CPUS];
 };

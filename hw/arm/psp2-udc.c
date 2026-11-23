@@ -213,10 +213,6 @@ static void psp2_udc_command(Psp2UdcState *s, uint32_t value)
     unsigned n;
 
     s->regs[UDC2_CMD >> 2] = value & 0x00008fff;
-    if (getenv("PSP2_UDC_TRACE") && command != 0xc && command != 0xd) {
-        fprintf(stderr, "UDC%u command %x ep %u ns=%" PRId64 "\n", s->bus, command, ep,
-                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
-    }
     if (ep >= PSP2_UDC_ENDPOINTS) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "psp2.udc%u: command %x for absent endpoint %u\n",
@@ -764,7 +760,7 @@ void psp2_udc_set_reset(unsigned bus, bool asserted)
         return;
     }
     s = PSP2_UDC(psp2_udc_devices[bus]);
-    if (getenv("PSP2_UDC_TRACE") && asserted != s->held_in_reset) {
+    if (PSP2_ENV_SET("PSP2_UDC_TRACE") && asserted != s->held_in_reset) {
         fprintf(stderr, "UDC%u reset %s ns=%" PRId64 "\n", bus,
                 asserted ? "asserted" : "released", qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     }

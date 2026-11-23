@@ -244,16 +244,6 @@ static bool psp2_maika_bigmac_transfer(Psp2Maika *s, unsigned channel)
      * authentication and UpdateMgr's 0x60002/0x70002 calls.  Keep an opt-in
      * view of that wire command so a missing secure-service response can be
      * diagnosed without tracing every MeP instruction. */
-    if (getenv("PSP2_BIGMAC_TRACE") &&
-        (src == 0x40219300 || src == 0x402194c0) && left <= 0x190) {
-        uint32_t words[4] = { 0 };
-
-        address_space_read(&address_space_memory, src,
-                           MEMTXATTRS_UNSPECIFIED, words, sizeof(words));
-        fprintf(stderr, "psp2.maika: context transfer src=%08x dst=%08x "
-                "len=%x cmd=%08x words=%08x,%08x,%08x,%08x\n",
-                src, dst, left, cmd, words[0], words[1], words[2], words[3]);
-    }
 
     if (!s->cmep) {
         return false;
@@ -509,11 +499,6 @@ static void psp2_maika_set_cmep_reset(Psp2Maika *s, bool assert_reset)
     s->cmep_released = !assert_reset;
     qemu_log_mask(LOG_UNIMP, "psp2.maika: Cmep %s\n",
                   assert_reset ? "held in reset" : "released");
-    if (getenv("PSP2_MAIKA_TRACE")) {
-        fprintf(stderr, "psp2.maika: ns=%" PRId64 " Cmep %s\n",
-                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
-                assert_reset ? "held in reset" : "released");
-    }
     psp2_cmep_set_reset(s->cmep, assert_reset);
 }
 
@@ -594,11 +579,6 @@ static uint64_t psp2_maika_read(void *opaque, hwaddr addr, unsigned size)
          * with a dumped firmware set.  Trace their use, but never disclose
          * their contents: the selected slot establishes where the live
          * verifier expects its root, irrespective of the root's value. */
-        if (getenv("PSP2_AUTH_ROOT_TRACE") && slot >= 0x700 &&
-            slot < 0x800 && byte == 0 && size == 4) {
-            fprintf(stderr, "psp2.maika: %s read SLSK root slot 0x%03x\n",
-                    port->from_cmep ? "CMeP" : "ARM", slot);
-        }
         if (slot < MAIKA_KR_SLOTS) {
             for (unsigned i = 0; i < size; i++) {
                 v |= (uint32_t)s->keyring[slot][byte + i] << (8 * i);
@@ -693,21 +673,6 @@ static void psp2_maika_write(void *opaque, hwaddr addr, uint64_t value, unsigned
     /* Secure-module calls pass a physical request buffer through Arm2Cry1.
      * This opt-in dump makes the service command visible while leaving the
      * normal mailbox path untouched. */
-    if (getenv("PSP2_SM_REQUEST_TRACE") && !port->from_cmep &&
-        off == MAIKA_ARM2CRY + 4 && (v & 1) && (v & ~3u) >= 0x40200000 &&
-        (v & ~3u) < 0x50000000) {
-        uint32_t words[0x68 / 4] = { 0 };
-        hwaddr pa = v & ~3u;
-
-        address_space_read(&address_space_memory, pa,
-                           MEMTXATTRS_UNSPECIFIED, words, sizeof(words));
-        fprintf(stderr, "psp2.maika: secure request pa=%08" HWADDR_PRIx
-                " words=", pa);
-        for (unsigned i = 0; i < ARRAY_SIZE(words); i++) {
-            fprintf(stderr, "%s%08x", i ? "," : "", words[i]);
-        }
-        fputc('\n', stderr);
-    }
 
     if (port->from_cmep && s->cmep) {
         qemu_log_mask(LOG_UNIMP, "psp2.maika: cmep write e%03x+0x%03"
@@ -757,11 +722,6 @@ static void psp2_maika_write(void *opaque, hwaddr addr, uint64_t value, unsigned
         return;
 
     case 2:     /* aio */
-        if (off == MAIKA_AIO_CTRL0 && getenv("PSP2_MAIKA_TRACE")) {
-            fprintf(stderr, "psp2.maika: ns=%" PRId64 " %s write aio control_0 = 0x%08x\n",
-                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
-                    port->from_cmep ? "cmep" : "arm ", v);
-        }
         if (off / 4 < ARRAY_SIZE(s->aio)) {
             s->aio[off / 4] = v;
         }

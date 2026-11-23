@@ -39,6 +39,7 @@
 #include "qemu/error-report.h"
 #include "exec/log.h"
 #include "exec/helper-proto-common.h"
+#include "exec/icount.h"
 #include "exec/tlb-flags.h"
 #include "qemu/atomic.h"
 #include "qemu/atomic128.h"
@@ -1272,15 +1273,24 @@ static inline void cpu_unaligned_access(CPUState *cpu, vaddr addr,
 
 static MemoryRegionSection *
 io_prepare(hwaddr *out_offset, CPUState *cpu, CPUTLBEntryFull *full,
-           vaddr addr, uintptr_t retaddr)
+           vaddr addr, uintptr_t retaddr, bool write)
 {
     MemoryRegionSection *section;
     hwaddr mr_offset;
+    MemoryRegion *mr;
 
     section = full->section;
+    mr = section->mr;
     mr_offset = full->xlat_offset + addr;
     cpu->mem_io_pc = retaddr;
-    if (!cpu->neg.can_do_io) {
+    /*
+     * An access that may change the interrupt state or read the CPU state
+     * must end the translation block. Without icount, accesses a region
+     * declares free of such effects can happen in the middle of one.
+     */
+    if (!cpu->neg.can_do_io &&
+        (icount_enabled() ||
+         !(write ? mr->cpu_neutral_write : mr->cpu_neutral_read))) {
         cpu_io_recompile(cpu, retaddr);
     }
 
@@ -1978,10 +1988,12 @@ static uint64_t do_ld_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
 
     tcg_debug_assert(size > 0 && size <= 8);
 
-    section = io_prepare(&mr_offset, cpu, full, addr, ra);
+    section = io_prepare(&mr_offset, cpu, full, addr, ra, false);
     mr = section->mr;
 
-    BQL_LOCK_GUARD();
+    /* A region marked lockless serves its accessors without the BQL. */
+    g_autoptr(BQLLockAuto) bql_auto __attribute__((unused)) =
+        mr->lockless_io ? NULL : bql_auto_lock(__FILE__, __LINE__);
     return int_ld_mmio_beN(cpu, full, ret_be, addr, size, mmu_idx,
                            type, ra, mr, mr_offset);
 }
@@ -1997,10 +2009,12 @@ static Int128 do_ld16_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
 
     tcg_debug_assert(size > 8 && size <= 16);
 
-    section = io_prepare(&mr_offset, cpu, full, addr, ra);
+    section = io_prepare(&mr_offset, cpu, full, addr, ra, false);
     mr = section->mr;
 
-    BQL_LOCK_GUARD();
+    /* A region marked lockless serves its accessors without the BQL. */
+    g_autoptr(BQLLockAuto) bql_auto __attribute__((unused)) =
+        mr->lockless_io ? NULL : bql_auto_lock(__FILE__, __LINE__);
     a = int_ld_mmio_beN(cpu, full, ret_be, addr, size - 8, mmu_idx,
                         MMU_DATA_LOAD, ra, mr, mr_offset);
     b = int_ld_mmio_beN(cpu, full, ret_be, addr + size - 8, 8, mmu_idx,
@@ -2492,10 +2506,12 @@ static uint64_t do_st_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
 
     tcg_debug_assert(size > 0 && size <= 8);
 
-    section = io_prepare(&mr_offset, cpu, full, addr, ra);
+    section = io_prepare(&mr_offset, cpu, full, addr, ra, true);
     mr = section->mr;
 
-    BQL_LOCK_GUARD();
+    /* A region marked lockless serves its accessors without the BQL. */
+    g_autoptr(BQLLockAuto) bql_auto __attribute__((unused)) =
+        mr->lockless_io ? NULL : bql_auto_lock(__FILE__, __LINE__);
     return int_st_mmio_leN(cpu, full, val_le, addr, size, mmu_idx,
                            ra, mr, mr_offset);
 }
@@ -2510,10 +2526,12 @@ static uint64_t do_st16_mmio_leN(CPUState *cpu, CPUTLBEntryFull *full,
 
     tcg_debug_assert(size > 8 && size <= 16);
 
-    section = io_prepare(&mr_offset, cpu, full, addr, ra);
+    section = io_prepare(&mr_offset, cpu, full, addr, ra, true);
     mr = section->mr;
 
-    BQL_LOCK_GUARD();
+    /* A region marked lockless serves its accessors without the BQL. */
+    g_autoptr(BQLLockAuto) bql_auto __attribute__((unused)) =
+        mr->lockless_io ? NULL : bql_auto_lock(__FILE__, __LINE__);
     int_st_mmio_leN(cpu, full, int128_getlo(val_le), addr, 8,
                     mmu_idx, ra, mr, mr_offset);
     return int_st_mmio_leN(cpu, full, int128_gethi(val_le), addr + 8,

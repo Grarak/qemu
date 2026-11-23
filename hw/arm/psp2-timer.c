@@ -11,6 +11,8 @@
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
+#include "qemu/seqlock.h"
 #include "qapi/error.h"
 #include "chardev/char-fe.h"
 #include "hw/core/boards.h"
@@ -62,6 +64,12 @@ typedef struct Psp2Timer {
     MemoryRegion iomem;
     qemu_irq irq;
     QEMUTimer *qtimer;
+    /*
+     * Register reads run without the BQL: the kernel reads the system time tens of
+     * thousands of times a second. Everything else holds the BQL and changes the
+     * fields below inside this sequence lock, so a concurrent read retries.
+     */
+    QemuSeqLock seq;
     bool wide;
     int unit;
     uint32_t ctrl;
@@ -142,6 +150,7 @@ static void psp2_timer_fire(void *opaque)
     Psp2Timer *t = opaque;
     uint64_t cur = psp2_timer_counter(t);
 
+    seqlock_write_begin(&t->seq);
     if (psp2_timer_compare_armed(t) && !t->compare_fired && cur >= t->compare) {
         t->status |= 2;
         t->compare_fired = true;
@@ -163,45 +172,67 @@ static void psp2_timer_fire(void *opaque)
         }
         psp2_timer_latch(t);
     }
+    seqlock_write_end(&t->seq);
     psp2_timer_update_irq(t);
     psp2_timer_rearm(t);
+}
+
+static bool psp2_timer_read_reg(Psp2Timer *t, hwaddr addr, uint64_t *val)
+{
+    uint64_t cnt = psp2_timer_counter(t);
+
+    if (t->wide) {
+        switch (addr) {
+        case 0x00: *val = (uint32_t)cnt; return true;
+        case 0x04: *val = (uint32_t)(cnt >> 32); return true;
+        case 0x08: *val = (uint32_t)t->compare; return true;
+        case 0x0c: *val = (uint32_t)(t->compare >> 32); return true;
+        case 0x10: *val = (uint32_t)t->capture; return true;
+        case 0x14: *val = (uint32_t)(t->capture >> 32); return true;
+        case 0x18: *val = t->status; return true;
+        case 0x1c: *val = t->ctrl; return true;
+        }
+    } else {
+        switch (addr) {
+        case 0x00: *val = (uint32_t)t->compare; return true;
+        case 0x04: *val = (uint32_t)cnt; return true;
+        case 0x08: *val = t->ctrl; return true;
+        case 0x0c: *val = (uint32_t)t->capture; return true;
+        case 0x14: *val = t->status; return true;
+        }
+    }
+    return false;
 }
 
 static uint64_t psp2_timer_read(void *opaque, hwaddr addr, unsigned size)
 {
     Psp2Timer *t = opaque;
-    uint64_t cnt = psp2_timer_counter(t);
+    uint64_t val = 0;
+    unsigned start;
+    bool known;
 
-    if (t->wide) {
-        switch (addr) {
-        case 0x00: return (uint32_t)cnt;
-        case 0x04: return (uint32_t)(cnt >> 32);
-        case 0x08: return (uint32_t)t->compare;
-        case 0x0c: return (uint32_t)(t->compare >> 32);
-        case 0x10: return (uint32_t)t->capture;
-        case 0x14: return (uint32_t)(t->capture >> 32);
-        case 0x18: return t->status;
-        case 0x1c: return t->ctrl;
-        }
-    } else {
-        switch (addr) {
-        case 0x00: return (uint32_t)t->compare;
-        case 0x04: return (uint32_t)cnt;
-        case 0x08: return t->ctrl;
-        case 0x0c: return (uint32_t)t->capture;
-        case 0x14: return t->status;
-        }
+    do {
+        start = seqlock_read_begin(&t->seq);
+        known = psp2_timer_read_reg(t, addr, &val);
+    } while (seqlock_read_retry(&t->seq, start));
+    if (!known) {
+        qemu_log_mask(LOG_UNIMP, "psp2.timer%c%d: read offset 0x%" HWADDR_PRIx "\n",
+                      t->wide ? 'L' : 'W', t->unit, addr);
+        return 0;
     }
-    qemu_log_mask(LOG_UNIMP, "psp2.timer%c%d: read offset 0x%" HWADDR_PRIx "\n",
-                  t->wide ? 'L' : 'W', t->unit, addr);
-    return 0;
+    return val;
 }
 
-static void psp2_timer_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
-{
-    Psp2Timer *t = opaque;
-    uint32_t v = value;
+/* What a register write leaves to do once its state change is published. */
+typedef enum Psp2TimerWrite {
+    PSP2_TIMER_WRITE_UNIMP,
+    PSP2_TIMER_WRITE_DONE,
+    PSP2_TIMER_WRITE_IRQ,
+    PSP2_TIMER_WRITE_REARM,
+} Psp2TimerWrite;
 
+static Psp2TimerWrite psp2_timer_write_reg(Psp2Timer *t, hwaddr addr, uint32_t v)
+{
     if (t->wide) {
         switch (addr) {
         case 0x00: psp2_timer_latch(t); t->base_ticks = (t->base_ticks & ~0xffffffffull) | v; break;
@@ -216,34 +247,57 @@ static void psp2_timer_write(void *opaque, hwaddr addr, uint64_t value, unsigned
             t->compare_fired = false;
             t->status &= ~2u;
             break;
-        case 0x10: t->capture = (t->capture & ~0xffffffffull) | v; return;
-        case 0x14: t->capture = (t->capture & 0xffffffffull) | ((uint64_t)v << 32); return;
-        case 0x18: t->status &= ~v; psp2_timer_update_irq(t); return;
+        case 0x10: t->capture = (t->capture & ~0xffffffffull) | v; return PSP2_TIMER_WRITE_DONE;
+        case 0x14: t->capture = (t->capture & 0xffffffffull) | ((uint64_t)v << 32); return PSP2_TIMER_WRITE_DONE;
+        case 0x18: t->status &= ~v; return PSP2_TIMER_WRITE_IRQ;
         case 0x1c: psp2_timer_latch(t); t->ctrl = v; break;
-        default: goto unimp;
+        default: return PSP2_TIMER_WRITE_UNIMP;
         }
     } else {
         switch (addr) {
         case 0x00: t->compare = v; t->compare_fired = false; t->status &= ~2u; break;
         case 0x04: psp2_timer_latch(t); t->base_ticks = v; break;
         case 0x08: psp2_timer_latch(t); t->ctrl = v; break;
-        case 0x0c: t->capture = v; return;
-        case 0x14: t->status &= ~v; psp2_timer_update_irq(t); return;
-        default: goto unimp;
+        case 0x0c: t->capture = v; return PSP2_TIMER_WRITE_DONE;
+        case 0x14: t->status &= ~v; return PSP2_TIMER_WRITE_IRQ;
+        default: return PSP2_TIMER_WRITE_UNIMP;
         }
     }
-    /*
-     * Never decide a compare match inside a register write: the guest programs the 64-bit
-     * compare as two stores, and the intermediate value can look long overdue. Re-arm instead,
-     * so a match that is already due is reported from the timer callback a moment later, by
-     * which time both halves have been written.
-     */
-    psp2_timer_update_irq(t);
-    psp2_timer_rearm(t);
-    return;
-unimp:
-    qemu_log_mask(LOG_UNIMP, "psp2.timer%c%d: write offset 0x%" HWADDR_PRIx " value 0x%x\n",
-                  t->wide ? 'L' : 'W', t->unit, addr, v);
+    return PSP2_TIMER_WRITE_REARM;
+}
+
+static void psp2_timer_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    Psp2Timer *t = opaque;
+    uint32_t v = value;
+    BQL_LOCK_GUARD();
+    Psp2TimerWrite next;
+
+    seqlock_write_begin(&t->seq);
+    next = psp2_timer_write_reg(t, addr, v);
+    seqlock_write_end(&t->seq);
+
+    switch (next) {
+    case PSP2_TIMER_WRITE_UNIMP:
+        qemu_log_mask(LOG_UNIMP, "psp2.timer%c%d: write offset 0x%" HWADDR_PRIx " value 0x%x\n",
+                      t->wide ? 'L' : 'W', t->unit, addr, v);
+        break;
+    case PSP2_TIMER_WRITE_DONE:
+        break;
+    case PSP2_TIMER_WRITE_IRQ:
+        psp2_timer_update_irq(t);
+        break;
+    case PSP2_TIMER_WRITE_REARM:
+        /*
+         * Never decide a compare match inside a register write: the guest programs the
+         * 64-bit compare as two stores, and the intermediate value can look long overdue.
+         * Re-arm instead, so a match that is already due is reported from the timer
+         * callback a moment later, by which time both halves have been written.
+         */
+        psp2_timer_update_irq(t);
+        psp2_timer_rearm(t);
+        break;
+    }
 }
 
 static const MemoryRegionOps psp2_timer_ops = {
@@ -260,6 +314,7 @@ static void psp2_timer_reset(void *opaque)
     Psp2Timer *t = opaque;
 
     timer_del(t->qtimer);
+    seqlock_write_begin(&t->seq);
     t->ctrl = PSP2_TIMER_CTRL_RESET;
     t->compare = 0;
     t->capture = 0;
@@ -267,6 +322,7 @@ static void psp2_timer_reset(void *opaque)
     t->base_ticks = 0;
     t->base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     t->compare_fired = false;
+    seqlock_write_end(&t->seq);
     psp2_timer_update_irq(t);
 }
 
@@ -295,9 +351,13 @@ static void psp2_add_timer(MemoryRegion *sysmem, hwaddr base, qemu_irq irq, bool
     t->irq = irq;
     t->wide = wide;
     t->unit = unit;
+    seqlock_init(&t->seq);
     t->qtimer = timer_new_ns(QEMU_CLOCK_VIRTUAL, psp2_timer_fire, t);
     snprintf(name, sizeof(name), "psp2.timer%c%d", wide ? 'L' : 'W', unit);
     memory_region_init_io(&t->iomem, NULL, &psp2_timer_ops, t, name, 0x1000);
+    memory_region_enable_lockless_io(&t->iomem);
+    /* Reads only sample the state; writes can change the interrupt line. */
+    memory_region_set_cpu_neutral_io(&t->iomem, true, false);
     memory_region_add_subregion_overlap(sysmem, base, &t->iomem, 1);
     qemu_register_reset(psp2_timer_reset, t);
     /* Long-range units are instances 0..5, word units follow them. */

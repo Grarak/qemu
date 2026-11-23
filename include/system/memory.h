@@ -571,6 +571,8 @@ struct MemoryRegion {
     bool rom_device;
     bool flush_coalesced_mmio;
     bool lockless_io;
+    bool cpu_neutral_read;
+    bool cpu_neutral_write;
     bool unmergeable;
     uint8_t dirty_log_mask;
     bool is_iommu;
@@ -2036,6 +2038,22 @@ void memory_region_clear_flush_coalesced(MemoryRegion *mr);
  * @mr: the memory region to be updated.
  */
 void memory_region_enable_lockless_io(MemoryRegion *mr);
+
+/**
+ * memory_region_set_cpu_neutral_io: Declare accesses free of CPU effects.
+ *
+ * Declare that reads or writes to the region never raise or lower
+ * interrupts, stop the CPU or depend on its state. TCG then performs them
+ * in the middle of a translation block instead of first ending the block at
+ * the accessing instruction, which makes regions that guests poll or rewrite
+ * in tight loops, such as plain storage registers, much cheaper to access.
+ *
+ * @mr: the memory region to be updated.
+ * @reads: whether reads are free of CPU effects.
+ * @writes: whether writes are free of CPU effects.
+ */
+void memory_region_set_cpu_neutral_io(MemoryRegion *mr, bool reads,
+                                      bool writes);
 
 /**
  * memory_region_add_eventfd: Request an eventfd to be triggered when a word

@@ -2466,6 +2466,13 @@ void memory_region_clear_flush_coalesced(MemoryRegion *mr)
     }
 }
 
+void memory_region_set_cpu_neutral_io(MemoryRegion *mr, bool reads,
+                                      bool writes)
+{
+    mr->cpu_neutral_read = reads;
+    mr->cpu_neutral_write = writes;
+}
+
 void memory_region_enable_lockless_io(MemoryRegion *mr)
 {
     mr->lockless_io = true;

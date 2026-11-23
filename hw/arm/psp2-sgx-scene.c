@@ -920,7 +920,7 @@ void sgx_isp_tick(Psp2Sgx *s)
      * render overwrites its target's files periodically, so what is left behind is a late
      * frame rather than the first, empty one.
      */
-    if (g_getenv("PSP2_SGX_TARGETDUMP")) {
+    if (PSP2_ENV_SET("PSP2_SGX_TARGETDUMP")) {
         static struct { uint32_t address; unsigned renders; } targets[32];
         static unsigned used;
         unsigned t = 0;

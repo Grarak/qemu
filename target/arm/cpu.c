@@ -185,6 +185,9 @@ void arm_register_pre_el_change_hook(ARMCPU *cpu, ARMELChangeHookFn *hook,
     entry->opaque = opaque;
 
     QLIST_INSERT_HEAD(&cpu->pre_el_change_hooks, entry, node);
+    if (hook != pmu_pre_el_change) {
+        cpu->el_change_hooks_other = true;
+    }
 }
 
 void arm_register_el_change_hook(ARMCPU *cpu, ARMELChangeHookFn *hook,
@@ -196,6 +199,9 @@ void arm_register_el_change_hook(ARMCPU *cpu, ARMELChangeHookFn *hook,
     entry->opaque = opaque;
 
     QLIST_INSERT_HEAD(&cpu->el_change_hooks, entry, node);
+    if (hook != pmu_post_el_change) {
+        cpu->el_change_hooks_other = true;
+    }
 }
 
 static ARMCPRegMigTolerance *find_mig_tolerance(ARMCPU *cpu, uint64_t kvmidx)
@@ -849,6 +855,15 @@ static void arm_cpu_set_irq(void *opaque, int irq, int level)
     case ARM_CPU_IRQ:
     case ARM_CPU_FIQ:
     case ARM_CPU_NMI:
+        /*
+         * Interrupt controllers re-drive unchanged levels on every update.
+         * A request that is already pending has already made the CPU look
+         * at it, and the CPU looks again whenever it unmasks, so re-raising
+         * it would only kick the vCPU out of its TB chain.
+         */
+        if (level && cpu_test_interrupt(cs, mask[irq])) {
+            break;
+        }
         if (level) {
             cpu_interrupt(cs, mask[irq]);
         } else {
@@ -2604,6 +2619,7 @@ static const TCGCPUOps arm_tcg_ops = {
     .tlb_fill_align = arm_cpu_tlb_fill_align,
     .pointer_wrap = aprofile_pointer_wrap,
     .cpu_exec_interrupt = arm_cpu_exec_interrupt,
+    .cpu_exec_interrupt_masked = arm_cpu_exec_interrupt_masked,
     .cpu_exec_halt = arm_cpu_exec_halt,
     .cpu_exec_reset = cpu_reset,
     .do_interrupt = arm_cpu_do_interrupt,

@@ -1064,6 +1064,32 @@ void arm_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
                                    MemTxResult response, uintptr_t retaddr);
 #endif
 
+/*
+ * True when the registered EL change hooks have nothing to do: only the PMU's
+ * are registered and no PMU counter is counting.  pmu_op_finish() then does
+ * nothing, and the deltas pmu_op_start() would reset are recomputed by the
+ * PMCR and PMCNTEN write handlers before any counter starts.  Callers use it
+ * to skip taking the BQL for the hooks: an exception return otherwise takes
+ * it twice, which serialises every core's exceptions against all MMIO.  With
+ * EL2 the counters' enables also come from MDCR_EL2, so that case always
+ * runs the hooks.
+ */
+static inline bool arm_el_change_hooks_idle(ARMCPU *cpu)
+{
+    CPUARMState *env = &cpu->env;
+
+    if (cpu->el_change_hooks_other) {
+        return false;
+    }
+    if (!arm_feature(env, ARM_FEATURE_PMU)) {
+        return true;
+    }
+    if (arm_feature(env, ARM_FEATURE_EL2)) {
+        return false;
+    }
+    return !(env->cp15.c9_pmcr & 1 /* PMCRE */) || !env->cp15.c9_pmcnten;
+}
+
 /* Call any registered EL change hooks */
 static inline void arm_call_pre_el_change_hook(ARMCPU *cpu)
 {
@@ -1251,6 +1277,12 @@ static inline const char *aarch32_mode_name(uint32_t psr)
  * arm_cpu_exec_interrupt(): Implementation of the cpu_exec_inrerrupt hook.
  */
 bool arm_cpu_exec_interrupt(CPUState *cs, int interrupt_request);
+
+/**
+ * arm_cpu_exec_interrupt_masked(): Implementation of the
+ * cpu_exec_interrupt_masked hook.
+ */
+bool arm_cpu_exec_interrupt_masked(CPUState *cs, int interrupt_request);
 
 /**
  * arm_cpu_update_virq: Update CPU_INTERRUPT_VIRQ bit in cs->interrupt_request

@@ -752,32 +752,6 @@ static void psp2_venezia_vm_state_change(void *opaque, bool running, RunState st
     psp2_venezia_pause(opaque, !running);
 }
 
-/*
- * PSP2_VNZ_MIGDUMP=1 prints each MPE's state when it is saved and again after it
- * is loaded, so a restore can be checked against its checkpoint by comparing the
- * two blocks: icount is the core's own instruction count, so equal lines mean
- * the same position in the same state.
- */
-static void psp2_venezia_migdump(Psp2VeneziaState *s, const char *when)
-{
-    if (!getenv("PSP2_VNZ_MIGDUMP")) {
-        return;
-    }
-    for (unsigned i = 0; i < VNZ_MAX_CORES; i++) {
-        MepCpu *cpu = &s->cores[i].cpu;
-        uint32_t gpr = 0;
-
-        for (unsigned r = 0; r < 16; r++) {
-            gpr = gpr * 31 + cpu->gpr.r[r];
-        }
-        fprintf(stderr, "VNZMIG %s mpe%u reset=%d state=%d pc=%08x psw=%08x ier=%08x"
-                " isr=%08x raise=%08x rpb_in=%d icount=%" PRIu64 " gpr=%08x\n",
-                when, i, s->held_in_reset, (int)cpu->state, cpu->control.pc,
-                cpu->control.psw, cpu->cbus[MEP_CBUS_IER], cpu->cbus[MEP_CBUS_ISR],
-                cpu->irq_raise, cpu->rpb_in, cpu->icount, gpr);
-    }
-}
-
 static int psp2_venezia_pre_save(void *opaque)
 {
     Psp2VeneziaState *s = opaque;

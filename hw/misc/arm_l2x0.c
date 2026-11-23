@@ -170,6 +170,14 @@ static void l2x0_priv_init(Object *obj)
 
     memory_region_init_io(&s->iomem, obj, &l2x0_mem_ops, s,
                           "l2x0_cc", 0x1000);
+    /*
+     * The registers are plain storage and the cache operations complete at
+     * once, so no access needs the BQL or affects the CPU. Guests issue
+     * cache operations on every mapping change, which made this a busy
+     * acquisition site.
+     */
+    memory_region_enable_lockless_io(&s->iomem);
+    memory_region_set_cpu_neutral_io(&s->iomem, true, true);
     sysbus_init_mmio(dev, &s->iomem);
 }
 

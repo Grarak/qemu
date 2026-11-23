@@ -401,15 +401,6 @@ static void psp2_dmac_update_irq(Psp2DmacChan *c)
     for (i = group * d->chan_per_irq; i < (group + 1) * d->chan_per_irq && i < d->nchan; i++) {
         level |= d->ch[i].intr_status != 0;
     }
-    if (level && getenv("PSP2_DMAC_TRACE")) {
-        fprintf(stderr, "psp2.dmac: assert %s group=%d status=", d->name, group);
-        for (i = group * d->chan_per_irq;
-             i < (group + 1) * d->chan_per_irq && i < d->nchan; i++) {
-            fprintf(stderr, "%x%s", d->ch[i].intr_status,
-                    i + 1 == (group + 1) * d->chan_per_irq ? "" : ",");
-        }
-        fputc('\n', stderr);
-    }
     qemu_set_irq(d->irq[group], level);
 }
 
@@ -420,11 +411,6 @@ static void psp2_dmac_done(void *opaque)
     c->busy = false;
     if (c->want_irq) {
         c->intr_status |= PSP2_DMAC_STAT_COMPLETE;
-        if (getenv("PSP2_DMAC_TRACE")) {
-            fprintf(stderr, "psp2.dmac: complete %s ch%d group=%d status=%x\n",
-                    c->dmac->name, c->index,
-                    c->index / c->dmac->chan_per_irq, c->intr_status);
-        }
         psp2_dmac_update_irq(c);
     }
 }
@@ -432,10 +418,6 @@ static void psp2_dmac_done(void *opaque)
 static void psp2_dmac_fail(Psp2DmacChan *c, uint32_t src, uint32_t dst, uint32_t len,
                            uint32_t cmd, const char *why)
 {
-    if (getenv("PSP2_DMAC_TRACE")) {
-        fprintf(stderr, "psp2.dmac: fail %s ch%d %s src=%08x dst=%08x len=%x cmd=%08x\n",
-                c->dmac->name, c->index, why, src, dst, len, cmd);
-    }
     qemu_log_mask(LOG_GUEST_ERROR, "%s: ch%d %s (cmd 0x%x len 0x%x)\n",
                   c->dmac->name, c->index, why, cmd, len);
     c->regs[0x40 / 4] = src;
@@ -574,21 +556,9 @@ static void psp2_dmac_run_chain(Psp2DmacChan *c, uint32_t ref)
     bool want_irq = false;
     int hops = 0;
 
-    if (getenv("PSP2_DMAC_TRACE")) {
-        fprintf(stderr, "psp2.dmac: chain %s ch%d ref=%08x\n",
-                c->dmac->name, c->index, ref);
-    }
 
     while (ref && ref != PSP2_DMAC_TAG_END && hops++ < 256) {
         hwaddr tag = ref & ~3u;
-        if (getenv("PSP2_DMAC_TRACE")) {
-            fprintf(stderr, "psp2.dmac: tag %08x words:", (uint32_t)tag);
-            for (int wi = 0; wi < 16; wi++) {
-                fprintf(stderr, " %08x", ldl_le_phys(&address_space_memory,
-                                                       tag + wi * 4));
-            }
-            fputc('\n', stderr);
-        }
         uint32_t src = ldl_le_phys(&address_space_memory, tag + 0x00);
         uint32_t dst = ldl_le_phys(&address_space_memory, tag + 0x04);
         uint32_t len = ldl_le_phys(&address_space_memory, tag + 0x08);
@@ -646,11 +616,6 @@ static void psp2_dmac_write(void *opaque, hwaddr addr, uint64_t value, unsigned 
         case 0x1c:                      /* control: bit 0 starts a one-shot transfer */
             c->regs[off / 4] = value;
             if (value & 1) {
-                if (getenv("PSP2_DMAC_TRACE")) {
-                    fprintf(stderr, "psp2.dmac: start %s ch%d src=%08x dst=%08x len=%x cmd=%08x\n",
-                            d->name, c->index, c->regs[0], c->regs[1],
-                            c->regs[2], c->regs[3]);
-                }
                 bool irq = psp2_dmac_exec(c, c->regs[0x00 / 4], c->regs[0x04 / 4],
                                           c->regs[0x08 / 4], c->regs[0x0c / 4],
                                           c->regs[0x10 / 4], c->regs[0x14 / 4]);
@@ -666,10 +631,6 @@ static void psp2_dmac_write(void *opaque, hwaddr addr, uint64_t value, unsigned 
             c->regs[off / 4] &= ~(uint32_t)value;
             return;
         case 0x28:                      /* interrupt status: write the value back to clear */
-            if (getenv("PSP2_DMAC_TRACE")) {
-                fprintf(stderr, "psp2.dmac: clear %s ch%d value=%08x before=%x\n",
-                        d->name, c->index, (uint32_t)value, c->intr_status);
-            }
             c->intr_status &= ~(uint32_t)value;
             psp2_dmac_update_irq(c);
             return;

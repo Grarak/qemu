@@ -34,6 +34,7 @@
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
 #include "psp2.h"
+#include "trace.h"
 
 /* --------------------------------------------------------------------------------------
  * psp2-uart: the Vita UART block (register map from the PS Vita developer wiki, "UART
@@ -682,7 +683,13 @@ static uint32_t psp2_syscon_clock(const Psp2Syscon *sc)
 static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
                              const uint8_t *req, int req_len, uint8_t *data)
 {
-    if (getenv("PSP2_SYSCON_TRACE")) {
+    if ((cmd == 0x0887 || (cmd == 0x088f && req_len >= 2 && req[1] == 2)) &&
+        PSP2_ENV_SET("PSP2_MOTION_SPI_TRACE")) {
+        fprintf(stderr, "MOTION_SYSCON cmd=%04x length=%d value=%02x ns=%" PRId64 "\n",
+                cmd, req_len, req_len > 0 ? req[0] : 0,
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
+    if (PSP2_ENV_SET("PSP2_SYSCON_TRACE")) {
         fprintf(stderr, "SYSCON cmd=%04x len=%d sub=%02x\n", cmd, req_len,
                 req_len ? req[0] : 0);
     }
@@ -731,9 +738,6 @@ static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
          * resetting a DevKit; what Ernie saw differently is unknown, so the
          * model resets for both.
          */
-        if (getenv("PSP2_SYSCON_TRACE")) {
-            fprintf(stderr, "SYSCON cold reset: SoC restart, wakeup=ff14\n");
-        }
         timer_del(sc->reset_timer);
         sc->wakeup_factor = 0xff14;
         sc->soc_off = false;
@@ -746,7 +750,7 @@ static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
         return psp2_syscon_write_store(sc->nvs, sizeof(sc->nvs),
                                        req, req_len);
     case 0x0100:    /* runtime controls: buttons are active low */
-        if (getenv("PSP2_SYSCON_TRACE")) {
+        if (PSP2_ENV_SET("PSP2_SYSCON_TRACE")) {
             fprintf(stderr, "SYSCON controls=%08x now=%" PRId64 "\n",
                     0x74ffbfffu, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
         }
@@ -933,6 +937,7 @@ static void psp2_add_syscon(Psp2Spi *spi, Psp2Gpio *gpio,
 typedef struct Psp2Pervasive {
     MemoryRegion iomem;
     MemoryRegion iomem2;
+    MemoryRegion baseclk;
     uint32_t regs[PSP2_PERVASIVE_SIZE / 4];
     uint32_t usb_ready;
     uint32_t usb_irq_status;
@@ -1084,12 +1089,6 @@ void psp2_io_set_msif_present(bool present)
 static void psp2_pervasive2_write(void *opaque, hwaddr addr,
                                   uint64_t value, unsigned size)
 {
-    if (getenv("PSP2_PERVASIVE_TRACE")) {
-        fprintf(stderr, "PERVASIVE2 write +%04" HWADDR_PRIx " = %08" PRIx64 " ns=%" PRId64 " cpu%d %s\n",
-                addr, value, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
-                current_cpu ? current_cpu->cpu_index : -1,
-                current_cpu && arm_is_secure(&ARM_CPU(current_cpu)->env) ? "S" : "NS");
-    }
     Psp2Pervasive *p = opaque;
 
     if (psp2_vnzwin_reg(addr)) {
@@ -1224,13 +1223,6 @@ static void psp2_pervasive_write(void *opaque, hwaddr addr, uint64_t value, unsi
 {
     Psp2Pervasive *p = opaque;
 
-    /* PSP2_PERVASIVE_TRACE: every write, with the world (S/NS) of the writing CPU. */
-    if (getenv("PSP2_PERVASIVE_TRACE")) {
-        fprintf(stderr, "PERVASIVE write +%04" HWADDR_PRIx " = %08" PRIx64 " (was %08x) ns=%" PRId64 " cpu%d %s\n",
-                addr, value, p->regs[addr / 4], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
-                current_cpu ? current_cpu->cpu_index : -1,
-                current_cpu && arm_is_secure(&ARM_CPU(current_cpu)->env) ? "S" : "NS");
-    }
     /*
      * Sony's secure ARM firmware writes bit 0 to +0x54/+0x58/+0x5c/+0x60,
      * waits for it to clear, then acknowledges +0xc0 bits 1/2/3/4 respectively.
@@ -1334,6 +1326,38 @@ static const MemoryRegionOps psp2_pervasive_ops = {
     .endianness = DEVICE_NATIVE_ENDIAN,
 };
 
+/*
+ * ScePervasiveBaseClk (+0x3000) holds clock multipliers and divisors that
+ * nothing here acts on, so it is plain storage. The kernel rewrites the ARM
+ * multiplier and divisor on every pass of its idle loop, tens of thousands of
+ * times a second while a vCPU spins through WFI, so the page is served without
+ * the BQL.
+ */
+#define PSP2_PERVASIVE_BASECLK  0x3000
+
+static uint64_t psp2_pervasive_baseclk_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Psp2Pervasive *p = opaque;
+
+    return qatomic_read(&p->regs[(PSP2_PERVASIVE_BASECLK + addr) / 4]);
+}
+
+static void psp2_pervasive_baseclk_write(void *opaque, hwaddr addr, uint64_t value,
+                                         unsigned size)
+{
+    Psp2Pervasive *p = opaque;
+
+    qatomic_set(&p->regs[(PSP2_PERVASIVE_BASECLK + addr) / 4], value);
+}
+
+static const MemoryRegionOps psp2_pervasive_baseclk_ops = {
+    .read = psp2_pervasive_baseclk_read,
+    .write = psp2_pervasive_baseclk_write,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+    .endianness = DEVICE_NATIVE_ENDIAN,
+};
+
 /* SceVeneziaMailbox00..15, registered by vnz_wrapper on INTIDs 0x50..0x5F. */
 #define PSP2_IRQ_VENEZIA_MAILBOX0   0x50
 
@@ -1427,6 +1451,12 @@ static void psp2_add_pervasive(MemoryRegion *sysmem, qemu_irq *pic)
     memory_region_init_io(&p->iomem, NULL, &psp2_pervasive_ops, p, "psp2.pervasive",
                           PSP2_PERVASIVE_SIZE);
     memory_region_add_subregion_overlap(sysmem, PSP2_PERVASIVE_BASE, &p->iomem, 1);
+    memory_region_init_io(&p->baseclk, NULL, &psp2_pervasive_baseclk_ops, p,
+                          "psp2.pervasive-baseclk", 0x1000);
+    memory_region_enable_lockless_io(&p->baseclk);
+    memory_region_set_cpu_neutral_io(&p->baseclk, true, true);
+    memory_region_add_subregion_overlap(sysmem, PSP2_PERVASIVE_BASE + PSP2_PERVASIVE_BASECLK,
+                                        &p->baseclk, 2);
     memory_region_init_io(&p->iomem2, NULL, &psp2_pervasive2_ops, p,
                           "psp2.pervasive2", PSP2_PERVASIVE2_SIZE);
     memory_region_add_subregion_overlap(sysmem, PSP2_PERVASIVE2_BASE,

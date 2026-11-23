@@ -109,6 +109,23 @@ void tcg_handle_interrupt(CPUState *cpu, int mask)
     }
 }
 
+/*
+ * With a thread per vCPU the target only has to look at interrupt_request:
+ * ending its TB brings it to cpu_handle_interrupt, which takes the interrupt
+ * and keeps executing. qemu_cpu_kick would also set exit_request and send it
+ * back out to the thread loop and through the BQL with nothing queued there.
+ * A halted target waits on halt_cond under the BQL instead, as the caller holds
+ * it, and rechecks its work before waiting.
+ */
+static void mttcg_handle_interrupt(CPUState *cpu, int mask)
+{
+    cpu_set_interrupt(cpu, mask);
+    qatomic_store_release(&cpu->neg.icount_decr.u16.high, -1);
+    if (!qemu_cpu_is_self(cpu)) {
+        qemu_cond_broadcast(cpu->halt_cond);
+    }
+}
+
 /* Translate GDB watchpoint type to a flags value for cpu_watchpoint_* */
 static inline int xlat_gdb_type(CPUState *cpu, GdbBreakpointType gdbtype)
 {
@@ -203,7 +220,7 @@ static void tcg_accel_ops_init(AccelClass *ac)
     if (qemu_tcg_mttcg_enabled()) {
         ops->create_vcpu_thread = mttcg_start_vcpu_thread;
         ops->kick_vcpu_thread = tcg_kick_vcpu_thread;
-        ops->handle_interrupt = tcg_handle_interrupt;
+        ops->handle_interrupt = mttcg_handle_interrupt;
     } else {
         ops->create_vcpu_thread = rr_start_vcpu_thread;
         ops->kick_vcpu_thread = rr_kick_vcpu_thread;

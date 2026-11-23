@@ -19,6 +19,8 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/lockable.h"
+#include "qemu/main-loop.h"
 #include "qapi/error.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/qdev-properties.h"
@@ -105,6 +107,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(Psp2MsifState, PSP2_MSIF)
 
 struct Psp2MsifState {
     SysBusDevice parent_obj;
+    /*
+     * The register file and the TPC data path.  Status and FIFO reads
+     * run without the BQL (the Linux driver moves data by PIO, 3 reads per
+     * 8 bytes); everything else holds the BQL and then this.
+     */
+    QemuMutex lock;
     MemoryRegion iomem;
     MemoryRegion devnull;
     uint8_t regs[PSP2_MSIF_SIZE];
@@ -469,6 +477,7 @@ void psp2_msif_set_enabled(bool enabled)
     if (!psp2_msif || psp2_msif->enabled == enabled) {
         return;
     }
+    QEMU_LOCK_GUARD(&psp2_msif->lock);
     psp2_msif->enabled = enabled;
     /* Reset assertion clears the controller.  Ungating exposes its idle
      * READY/FIFO_READY state; no transaction is fabricated on transition. */
@@ -484,9 +493,9 @@ void psp2_msif_set_devnull_enabled(bool enabled)
     memory_region_set_enabled(&psp2_msif->devnull, enabled);
 }
 
-static uint64_t psp2_msif_read(void *opaque, hwaddr addr, unsigned size)
+static uint64_t psp2_msif_read_locked(Psp2MsifState *s, hwaddr addr,
+                                      unsigned size)
 {
-    Psp2MsifState *s = opaque;
 
     if (addr + size > PSP2_MSIF_SIZE) {
         return 0;
@@ -503,10 +512,48 @@ static uint64_t psp2_msif_read(void *opaque, hwaddr addr, unsigned size)
     return psp2_msif_load(s->regs + addr, size);
 }
 
+static uint64_t psp2_msif_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Psp2MsifState *s = opaque;
+
+    if (addr + size > PSP2_MSIF_SIZE) {
+        return 0;
+    }
+    WITH_QEMU_LOCK_GUARD(&s->lock) {
+        if (addr != PSP2_MSIF_DATA_FIFO) {
+            return psp2_msif_load(s->regs + addr, size);
+        }
+        /* Mid-TPC FIFO data; the last read ends the TPC and raises an INT. */
+        if (s->tpc_active && psp2_msif_tpc_is_read(s->tpc_code) &&
+            s->tpc_pos + size < s->tpc_len) {
+            uint64_t value = psp2_msif_load(s->tpc_data + s->tpc_pos, size);
+
+            s->tpc_pos += size;
+            return value;
+        }
+    }
+
+    BQL_LOCK_GUARD();
+    QEMU_LOCK_GUARD(&s->lock);
+    return psp2_msif_read_locked(s, addr, size);
+}
+
+static void psp2_msif_write_locked(Psp2MsifState *s, hwaddr addr,
+                                   uint64_t value, unsigned size);
+
 static void psp2_msif_write(void *opaque, hwaddr addr, uint64_t value,
                             unsigned size)
 {
     Psp2MsifState *s = opaque;
+
+    BQL_LOCK_GUARD();
+    QEMU_LOCK_GUARD(&s->lock);
+    psp2_msif_write_locked(s, addr, value, size);
+}
+
+static void psp2_msif_write_locked(Psp2MsifState *s, hwaddr addr,
+                                   uint64_t value, unsigned size)
+{
 
     if (addr + size > PSP2_MSIF_SIZE) {
         return;
@@ -587,6 +634,7 @@ static void psp2_msif_reset(DeviceState *dev)
 {
     Psp2MsifState *s = PSP2_MSIF(dev);
 
+    QEMU_LOCK_GUARD(&s->lock);
     s->enabled = false;
     s->devnull_enabled = false;
     memory_region_set_enabled(&s->devnull, false);
@@ -608,9 +656,11 @@ static void psp2_msif_realize(DeviceState *dev, Error **errp)
     if (ret < 0) {
         return;
     }
+    qemu_mutex_init(&s->lock);
     psp2_msif = s;
     memory_region_init_io(&s->iomem, OBJECT(s), &psp2_msif_ops, s,
                           TYPE_PSP2_MSIF, PSP2_MSIF_SIZE);
+    memory_region_enable_lockless_io(&s->iomem);
     sysbus_init_mmio(sbd, &s->iomem);
     memory_region_init_io(&s->devnull, OBJECT(s), &psp2_msif_devnull_ops, s,
                           "psp2.msif-devnull", PSP2_MSIF_DEVNULL_SIZE);

@@ -173,6 +173,13 @@ struct TCGCPUOps {
     void (*do_interrupt)(CPUState *cpu);
     /** @cpu_exec_interrupt: Callback for processing interrupts in cpu_exec */
     bool (*cpu_exec_interrupt)(CPUState *cpu, int interrupt_request);
+    /**
+     * @cpu_exec_interrupt_masked: Optional. Whether @cpu_exec_interrupt would
+     * leave every one of @interrupt_request pending because the CPU masks
+     * it. Called from the vCPU thread without the BQL, so it may read only
+     * state that thread owns and must not change anything.
+     */
+    bool (*cpu_exec_interrupt_masked)(CPUState *cpu, int interrupt_request);
     /** @cpu_exec_reset: Callback for reset in cpu_exec.  */
     void (*cpu_exec_reset)(CPUState *cpu);
     /**

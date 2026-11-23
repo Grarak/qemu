@@ -169,6 +169,38 @@ static inline bool arm_excp_unmasked(CPUState *cs, unsigned int excp_idx,
     return unmasked || pstate_unmasked;
 }
 
+/*
+ * Whether arm_cpu_exec_interrupt would leave all of @interrupt_request
+ * pending. This reads only the vCPU's own register state, so cpu_exec can
+ * call it without the BQL. Anything other than a plain IRQ or FIQ, and cores
+ * with NMI, take the full path.
+ */
+bool arm_cpu_exec_interrupt_masked(CPUState *cs, int interrupt_request)
+{
+    CPUARMState *env = cpu_env(cs);
+    uint32_t cur_el = arm_current_el(env);
+    bool secure = arm_is_secure(env);
+    uint64_t hcr_el2 = arm_hcr_el2_eff(env);
+
+    if ((interrupt_request & ~(CPU_INTERRUPT_HARD | CPU_INTERRUPT_FIQ)) ||
+        cpu_isar_feature(aa64_nmi, env_archcpu(env))) {
+        return false;
+    }
+    if ((interrupt_request & CPU_INTERRUPT_FIQ) &&
+        arm_excp_unmasked(cs, EXCP_FIQ,
+                          arm_phys_excp_target_el(cs, EXCP_FIQ, cur_el, secure),
+                          cur_el, secure, hcr_el2)) {
+        return false;
+    }
+    if ((interrupt_request & CPU_INTERRUPT_HARD) &&
+        arm_excp_unmasked(cs, EXCP_IRQ,
+                          arm_phys_excp_target_el(cs, EXCP_IRQ, cur_el, secure),
+                          cur_el, secure, hcr_el2)) {
+        return false;
+    }
+    return true;
+}
+
 bool arm_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
 {
     CPUARMState *env = cpu_env(cs);

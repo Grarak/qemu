@@ -53,6 +53,8 @@
 #include "target/arm/cpu-qom.h"
 #include "target/arm/cpregs.h"
 #include "psp2.h"
+#include "psp2-frame-stream.h"
+#include "psp2-sgx-internal.h"
 
 /*
  * Console type, as it lands in kbl_param + 0xa2.  Byte-swapped this is the
@@ -273,16 +275,13 @@ static void psp2_init(MachineState *machine)
     uint8_t kbl_param[0x200];
     int n;
 
-    /* The single-threaded icount scheduler remains the supported deterministic
-     * path.  Keep MTTCG available for experiments, but require an explicit opt-in:
-     * the Vita devices below share state which was originally designed to be
-     * serialized at the guest barrier. */
-    if (tcg_enabled() && qemu_tcg_mttcg_enabled() &&
-        !g_getenv("PSP2_EXPERIMENTAL_MTTCG")) {
-        error_report("psp2: MTTCG requires PSP2_EXPERIMENTAL_MTTCG=1; use "
-                     "-accel tcg,thread=single -icount shift=0,sleep=off for "
-                     "the deterministic path");
-        exit(1);
+    /*
+     * The firmware's core barriers and spinlocks need TCG's psp2 rules (serialized
+     * turns out of the Secure world, waiting WFEs, the SEV progress rule and an
+     * exclusive monitor), before the CPUs exist.
+     */
+    if (tcg_enabled()) {
+        psp2_tcg_rules_enable();
     }
     if (machine->smp.cpus != PSP2_NCPUS) {
         error_report("psp2: this machine has exactly %d CPUs (use -smp %d)", PSP2_NCPUS, PSP2_NCPUS);
