@@ -218,6 +218,20 @@ static uint8_t sdhci_slotint(SDHCIState *s)
 }
 
 /* Return true if IRQ was pending and delivered */
+/*
+ * The SDIO card interrupt is a level: it shows in the status register while the
+ * card asserts it and its status enable is set, and a driver silences it by
+ * clearing that enable while it services the card.
+ */
+static void sdhci_sync_card_irq(SDHCIState *s)
+{
+    if (s->card_irq_level && (s->norintstsen & SDHC_NISEN_CARDINT)) {
+        s->norintsts |= SDHC_NIS_CARDINT;
+    } else {
+        s->norintsts &= ~SDHC_NIS_CARDINT;
+    }
+}
+
 static bool sdhci_update_irq(SDHCIState *s)
 {
     bool pending = sdhci_slotint(s);
@@ -1295,6 +1309,7 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
         } else {
             s->norintsts &= ~SDHC_NIS_ERR;
         }
+        sdhci_sync_card_irq(s);
         sdhci_update_irq(s);
         break;
     case SDHC_NORINTSTSEN:
@@ -1316,6 +1331,7 @@ sdhci_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
             s->norintsts |= SDHC_NIS_INSERT;
             s->pending_insert_state = false;
         }
+        sdhci_sync_card_irq(s);
         sdhci_update_irq(s);
         break;
     case SDHC_NORINTSIGEN:
@@ -1537,11 +1553,21 @@ static const Property sdhci_sysbus_properties[] = {
                      wp_inverted, false),
 };
 
+static void sdhci_card_irq(void *opaque, int n, int level)
+{
+    SDHCIState *s = opaque;
+
+    s->card_irq_level = level;
+    sdhci_sync_card_irq(s);
+    sdhci_update_irq(s);
+}
+
 static void sdhci_sysbus_init(Object *obj)
 {
     SDHCIState *s = SYSBUS_SDHCI(obj);
 
     sdhci_initfn(s);
+    qdev_init_gpio_in_named(DEVICE(obj), sdhci_card_irq, "card-irq", 1);
 }
 
 static void sdhci_sysbus_finalize(Object *obj)

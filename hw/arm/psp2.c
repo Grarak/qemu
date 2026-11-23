@@ -337,6 +337,10 @@ static void psp2_add_sdhci(hwaddr base, qemu_irq irq, DriveInfo *dinfo,
                                     &error_fatal);
         }
         qdev_realize_and_unref(card, qdev_get_child_bus(dev, "sd-bus"), &error_fatal);
+        if (robin) {
+            qdev_connect_gpio_out_named(card, "sdio-irq", 0,
+                                        qdev_get_gpio_in_named(dev, "card-irq", 0));
+        }
     }
 }
 

@@ -48,6 +48,8 @@
 #include "qemu/error-report.h"
 #include "qemu/timer.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
+#include "net/net.h"
 #include "qemu/guest-random.h"
 #include "qemu/module.h"
 #include "qemu/thread.h"
@@ -3371,6 +3373,19 @@ static void emmc_class_init(ObjectClass *klass, const void *data)
 #define ROBIN_WORK_DEPTH         64
 #define ROBIN_WORK_CHUNK         0x800
 
+/* Function registers, as Linux's mwifiex and btmrvl name them for the SD8787. */
+#define ROBIN_REG_INT_RSR        0x01    /* status bits that clear when read */
+#define ROBIN_REG_INT_MASK       0x02
+#define ROBIN_REG_INT_STATUS     0x03
+#define ROBIN_INT_UPLOAD         0x01
+#define ROBIN_INT_DOWNLOAD       0x02
+#define ROBIN_REG_RD_BITMAP      0x04
+#define ROBIN_REG_WR_BITMAP      0x06
+#define ROBIN_REG_RD_LEN_P0      0x08
+#define ROBIN_PKT_DATA           0
+#define ROBIN_PKT_COMMAND        1
+#define ROBIN_PKT_EVENT          3
+
 /* A host transfer is copied into one of these queues before it is serviced.
  * The queues are deliberately per SDIO function: WLAN and Bluetooth can be
  * active at the same time, while the shared chip lock still gives the two
@@ -3379,6 +3394,7 @@ typedef struct RobinWorkItem {
     uint32_t address;
     uint16_t length;
     bool increment;
+    bool start;                 /* the first chunk of a CMD53 */
     uint8_t data[ROBIN_WORK_CHUNK];
 } RobinWorkItem;
 
@@ -3410,6 +3426,7 @@ typedef struct Psp2RobinState {
     bool io_initialized;
     uint32_t fw_bytes;
     uint32_t fw_want;           /* stream offset the last request ends at */
+    uint8_t fw_owner;           /* the function downloading, 0 before one asks */
     bool fw_ready;
 
     uint8_t xfer_func;
@@ -3417,6 +3434,7 @@ typedef struct Psp2RobinState {
     uint32_t xfer_remaining;
     bool xfer_increment;
     bool xfer_write;
+    bool xfer_fresh;
 
     /* The download protocol is serviced by the emulated Robin device
      * thread.  The SD controller thread only owns the transport boundary;
@@ -3434,6 +3452,36 @@ typedef struct Psp2RobinState {
     RobinWorkItem function_queue[ROBIN_NUM_FUNCS + 1][ROBIN_WORK_DEPTH];
     uint64_t mailbox_bytes[ROBIN_NUM_FUNCS + 1];
 
+
+    /* Host-command service: what the chip's firmware would answer.  The
+     * firmware cannot run without the chip's mask ROM. */
+    qemu_irq sdio_irq;
+    QEMUBH *irq_bh;
+    /* The data path: frames between SceWlanBt and a QEMU netdev.  Frames
+     * leave on the main loop (tx_bh), and a received frame waits in QEMU's
+     * queue until the upload port is free (rx_bh flushes it then). */
+    NICConf conf;
+    NICState *nic;
+    QEMUBH *tx_bh;
+    QEMUTimer *bt_inquiry_timer;    /* Inquiry Complete when the inquiry's time is up */
+    QEMUBH *rx_bh;
+    uint8_t tx_frames[ROBIN_TX_DEPTH][ROBIN_FRAME_MAX];
+    unsigned tx_len[ROBIN_TX_DEPTH];
+    unsigned tx_head, tx_count;
+    uint64_t tx_dropped;
+    /* WLAN host packets are assembled from the port's blocks like BT's. */
+    uint8_t wlan_host[ROBIN_WORK_CHUNK];
+    unsigned wlan_host_len;
+    /* A command reply that found the port holding a received frame. */
+    uint8_t wlan_reply[ROBIN_WORK_CHUNK];
+    unsigned wlan_reply_len;
+    char *ssid;
+    uint8_t channel;
+    uint8_t upload[ROBIN_NUM_FUNCS + 1][ROBIN_WORK_CHUNK];
+    uint16_t upload_len[ROBIN_NUM_FUNCS + 1];
+    bool wlan_hs_event_pending;
+    bool wlan_scan_event_pending;   /* an extended scan's report is due */
+    uint32_t xfer_offset;
 } Psp2RobinState;
 
 OBJECT_DECLARE_SIMPLE_TYPE(Psp2RobinState, PSP2_ROBIN)
@@ -3489,6 +3537,8 @@ static void robin_set_fw_ready(Psp2RobinState *s)
     for (func = ROBIN_WLAN_FUNC; func <= ROBIN_BT_FUNC; func++) {
         s->regs[func][0x60] = 0xdc;
         s->regs[func][0x61] = 0xfe;
+        s->regs[func][ROBIN_REG_WR_BITMAP] = 0xff;
+        s->regs[func][ROBIN_REG_WR_BITMAP + 1] = 0xff;
     }
 }
 
@@ -3552,16 +3602,538 @@ static bool robin_validate_firmware(Psp2RobinState *s)
     return false;
 }
 
+static bool robin_irq_level(Psp2RobinState *s)
+{
+    unsigned func;
+
+    if (!(s->int_enable & 1)) {
+        return false;
+    }
+    for (func = ROBIN_WLAN_FUNC; func <= ROBIN_BT_FUNC; func++) {
+        if ((s->int_enable & (1 << func)) &&
+            (s->regs[func][ROBIN_REG_INT_STATUS] &
+             s->regs[func][ROBIN_REG_INT_MASK])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The workers run without the BQL, so the line is always driven from here. */
+static void robin_irq_bh(void *opaque)
+{
+    Psp2RobinState *s = opaque;
+    bool level;
+
+    qemu_mutex_lock(&s->chip_lock);
+    level = robin_irq_level(s);
+    qemu_mutex_unlock(&s->chip_lock);
+    qemu_set_irq(s->sdio_irq, level);
+}
+
+static void robin_upload_locked(Psp2RobinState *s, unsigned func,
+                                unsigned length)
+{
+    s->upload_len[func] = length;
+    s->regs[func][ROBIN_REG_RD_BITMAP] |= 1;
+    s->regs[func][ROBIN_REG_RD_LEN_P0] = length;
+    s->regs[func][ROBIN_REG_RD_LEN_P0 + 1] = length >> 8;
+    s->regs[func][ROBIN_REG_INT_STATUS] |= ROBIN_INT_UPLOAD;
+}
+
+static void robin_wlan_hs_event_locked(Psp2RobinState *s)
+{
+    uint8_t *event = s->upload[ROBIN_WLAN_FUNC];
+
+    memset(event, 0, 8);
+    stw_le_p(event, 8);
+    stw_le_p(event + 2, ROBIN_PKT_EVENT);
+    stl_le_p(event + 4, 0x47); /* host-sleep activation requested */
+    robin_upload_locked(s, ROBIN_WLAN_FUNC, 8);
+}
+
+/*
+ * mwifiex's extended scan (0x0107) is only acknowledged by its reply; the
+ * results come in EVENT_EXT_SCAN_REPORT (0x58): more_event, buf_size and
+ * num_of_set, then per BSS a BSS_SCAN_RSP TLV (0x0156: BSSID, the beacon's
+ * fixed fields and elements) and a BSS_SCAN_INFO TLV (0x0157: RSSI, noise,
+ * CCA, band, channel, TSF).  more_event 0 ends the scan.
+ */
+static void robin_bss_bssid(Psp2RobinState *s, uint8_t *p);
+static uint64_t robin_bss_tsf(void);
+static unsigned robin_bss_beacon(Psp2RobinState *s, uint8_t *out);
+
+static void robin_wlan_ext_scan_event_locked(Psp2RobinState *s)
+{
+    uint8_t *event = s->upload[ROBIN_WLAN_FUNC];
+    uint8_t *p = event + 15;
+    unsigned len;
+
+    memset(event, 0, 15);
+    stw_le_p(event + 2, ROBIN_PKT_EVENT);
+    stl_le_p(event + 4, 0x58);          /* cause, BSS number and type 0 */
+    if (s->ssid && *s->ssid) {
+        len = 6;
+        robin_bss_bssid(s, p + 4);
+        len += robin_bss_beacon(s, p + 4 + 6);
+        stw_le_p(p, 0x0156);
+        stw_le_p(p + 2, len);
+        p += 4 + len;
+        memset(p, 0, 20);
+        stw_le_p(p, 0x0157);
+        stw_le_p(p + 2, 16);
+        stw_le_p(p + 4, (uint16_t)-45); /* RSSI, dBm */
+        stw_le_p(p + 6, (uint16_t)-90); /* noise, dBm */
+        p[10] = s->channel;             /* radio type 0: 2.4 GHz */
+        stq_le_p(p + 12, robin_bss_tsf());
+        p += 20;
+        event[14] = 1;
+    }
+    stw_le_p(event + 12, p - (event + 15));
+    stw_le_p(event, p - event);
+    robin_upload_locked(s, ROBIN_WLAN_FUNC, p - event);
+}
+
+/*
+ * The WLAN upload port holds one packet.  Once it is free, the next one in
+ * order: a command reply, the host-sleep event that follows the host-sleep
+ * configuration's reply, then received frames, which wait in the netdev's
+ * queue until rx_bh flushes it.  The caller raises the interrupt.
+ */
+static void robin_wlan_next_upload_locked(Psp2RobinState *s)
+{
+    if (s->upload_len[ROBIN_WLAN_FUNC]) {
+        return;
+    }
+    if (s->wlan_reply_len) {
+        memcpy(s->upload[ROBIN_WLAN_FUNC], s->wlan_reply, s->wlan_reply_len);
+        robin_upload_locked(s, ROBIN_WLAN_FUNC, s->wlan_reply_len);
+        s->wlan_reply_len = 0;
+    } else if (s->wlan_hs_event_pending) {
+        s->wlan_hs_event_pending = false;
+        robin_wlan_hs_event_locked(s);
+    } else if (s->wlan_scan_event_pending) {
+        s->wlan_scan_event_pending = false;
+        robin_wlan_ext_scan_event_locked(s);
+    } else if (s->nic) {
+        qemu_bh_schedule(s->rx_bh);
+    }
+}
+
+
+/*
+ * A host data packet (type 0): the TxPD SceWlanBt writes at 0x81002354,
+ * mwifiex's layout, with the frame length at +2 and the
+ * frame's offset from the TxPD at +4.  The frame is Ethernet II.
+ */
+static void robin_wlan_data_locked(Psp2RobinState *s, const uint8_t *packet,
+                                   unsigned length)
+{
+    const uint8_t *txpd = packet + 4;
+    unsigned frame_len, offset, slot;
+
+    if (length < 4 + 16) {
+        return;
+    }
+    frame_len = lduw_le_p(txpd + 2);
+    offset = lduw_le_p(txpd + 4);
+    if (!frame_len || frame_len > ROBIN_FRAME_MAX ||
+        4 + offset + frame_len > length) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "psp2.robin: data packet with frame %u at %u of %u\n",
+                      frame_len, offset, length);
+        return;
+    }
+    if (!s->nic || s->tx_count == ROBIN_TX_DEPTH) {
+        s->tx_dropped++;
+        return;
+    }
+    slot = (s->tx_head + s->tx_count) % ROBIN_TX_DEPTH;
+    memcpy(s->tx_frames[slot], txpd + offset, frame_len);
+    s->tx_len[slot] = frame_len;
+    s->tx_count++;
+    qemu_bh_schedule(s->tx_bh);
+}
+
+static void robin_tx_bh(void *opaque)
+{
+    Psp2RobinState *s = opaque;
+    uint8_t frame[ROBIN_FRAME_MAX];
+    unsigned len;
+
+    for (;;) {
+        qemu_mutex_lock(&s->chip_lock);
+        if (!s->tx_count) {
+            qemu_mutex_unlock(&s->chip_lock);
+            return;
+        }
+        len = s->tx_len[s->tx_head];
+        memcpy(frame, s->tx_frames[s->tx_head], len);
+        s->tx_head = (s->tx_head + 1) % ROBIN_TX_DEPTH;
+        s->tx_count--;
+        qemu_mutex_unlock(&s->chip_lock);
+        qemu_send_packet(qemu_get_queue(s->nic), frame, len);
+    }
+}
+
+static bool robin_rx_ready_locked(Psp2RobinState *s)
+{
+    return qatomic_read(&s->fw_ready) && !s->upload_len[ROBIN_WLAN_FUNC] &&
+           !s->wlan_reply_len && !s->wlan_hs_event_pending &&
+           !s->wlan_scan_event_pending;
+}
+
+static bool robin_can_receive(NetClientState *nc)
+{
+    Psp2RobinState *s = qemu_get_nic_opaque(nc);
+    bool ready;
+
+    qemu_mutex_lock(&s->chip_lock);
+    ready = robin_rx_ready_locked(s);
+    qemu_mutex_unlock(&s->chip_lock);
+    return ready;
+}
+
+/*
+ * A received frame as the card uploads it: packet type 0 and the RxPD that
+ * SceWlanBt's upload handler (0x81001cd4) reads, with the frame's length at
+ * +2, its offset from the RxPD at +4 and packet type 2 (a plain frame, not an
+ * A-MSDU) at +6.  SceWlanBt hands the frame to the network stack as it is.
+ */
+static ssize_t robin_receive(NetClientState *nc, const uint8_t *buf,
+                             size_t size)
+{
+    Psp2RobinState *s = qemu_get_nic_opaque(nc);
+    uint8_t *packet = s->upload[ROBIN_WLAN_FUNC];
+    uint8_t *rxpd = packet + 4;
+
+    if (size > ROBIN_FRAME_MAX) {
+        return size;
+    }
+    qemu_mutex_lock(&s->chip_lock);
+    if (!robin_rx_ready_locked(s)) {
+        qemu_mutex_unlock(&s->chip_lock);
+        return 0;
+    }
+    memset(packet, 0, 4 + ROBIN_RXPD_SIZE);
+    stw_le_p(packet, 4 + ROBIN_RXPD_SIZE + size);
+    stw_le_p(packet + 2, ROBIN_PKT_DATA);
+    stw_le_p(rxpd + 2, size);
+    stw_le_p(rxpd + 4, ROBIN_RXPD_SIZE);
+    stw_le_p(rxpd + 6, 2);
+    memcpy(rxpd + ROBIN_RXPD_SIZE, buf, size);
+    robin_upload_locked(s, ROBIN_WLAN_FUNC, 4 + ROBIN_RXPD_SIZE + size);
+    qemu_mutex_unlock(&s->chip_lock);
+    robin_irq_bh(s);
+    return size;
+}
+
+static void robin_rx_bh(void *opaque)
+{
+    Psp2RobinState *s = opaque;
+
+    qemu_flush_queued_packets(qemu_get_queue(s->nic));
+}
+
+static NetClientInfo robin_net_info = {
+    .type = NET_CLIENT_DRIVER_NIC,
+    .size = sizeof(NICState),
+    .can_receive = robin_can_receive,
+    .receive = robin_receive,
+};
+
+/*
+ * The scan reply's payload after its three-byte head, which this fills in too:
+ * one descriptor per access point (length, BSSID, signal strength as a positive
+ * dBm figure, then the beacon's timestamp, interval, capabilities and elements),
+ * followed by the TSF and channel TLVs with one entry per descriptor.  Without
+ * an "ssid" property nothing transmits in the emulated radio environment.
+ */
+/* The access point's BSSID: our address, made a different station's. */
+static void robin_bss_bssid(Psp2RobinState *s, uint8_t *p)
+{
+    memcpy(p, s->conf.macaddr.a, 6);
+    p[0] |= 0x02;
+    p[5] ^= 0x80;
+}
+
+/*
+ * The access point's TSF: microseconds of its uptime, up an hour before
+ * the machine.  Android drops scan results whose TSF is not later than the
+ * scan's start in its own uptime ("Filtering out N scan results").
+ */
+static uint64_t robin_bss_tsf(void)
+{
+    return qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 3600 * 1000000ULL;
+}
+
+/* Its beacon's fixed fields and elements; returns their length. */
+static unsigned robin_bss_beacon(Psp2RobinState *s, uint8_t *out)
+{
+    static const uint8_t rates[] = {
+        0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24,
+    };
+    static const uint8_t more_rates[] = { 0x30, 0x48, 0x60, 0x6c };
+    size_t ssid_len = MIN(strlen(s->ssid), (size_t)32);
+    uint8_t *p = out;
+
+    stq_le_p(p, robin_bss_tsf());       /* timestamp */
+    p += 8;
+    stw_le_p(p, 100);                   /* beacon interval, TU */
+    stw_le_p(p + 2, 0x0421);            /* ESS, short preamble, short slot */
+    p += 4;
+    *p++ = 0;                           /* SSID */
+    *p++ = ssid_len;
+    memcpy(p, s->ssid, ssid_len);
+    p += ssid_len;
+    *p++ = 1;                           /* supported rates */
+    *p++ = sizeof(rates);
+    memcpy(p, rates, sizeof(rates));
+    p += sizeof(rates);
+    *p++ = 3;                           /* DS parameter set */
+    *p++ = 1;
+    *p++ = s->channel;
+    *p++ = 50;                          /* extended supported rates */
+    *p++ = sizeof(more_rates);
+    memcpy(p, more_rates, sizeof(more_rates));
+    p += sizeof(more_rates);
+    return p - out;
+}
+
+static unsigned robin_scan_results(Psp2RobinState *s, uint8_t *out)
+{
+    uint8_t *head = out - 3;
+    uint8_t *p = out;
+    uint8_t *desc;
+
+    stw_le_p(head, 0);
+    head[2] = 0;
+    if (!s->ssid || !*s->ssid) {
+        return 0;
+    }
+    desc = p;
+    p += 2;
+    robin_bss_bssid(s, p);
+    p += 6;
+    *p++ = 45;                          /* -45 dBm */
+    p += robin_bss_beacon(s, p);
+    stw_le_p(desc, p - desc - 2);
+    stw_le_p(head, p - out);
+    head[2] = 1;
+
+    stw_le_p(p, 0x0113);                /* TSF of each descriptor */
+    stw_le_p(p + 2, 8);
+    stq_le_p(p + 4, robin_bss_tsf());
+    p += 12;
+    stw_le_p(p, 0x012a);                /* band and channel of each */
+    stw_le_p(p + 2, 2);
+    p[4] = 0;
+    p[5] = s->channel;
+    p += 6;
+    return p - out;
+}
+
+/*
+ * One host command of the WLAN function: a four-byte SDIO header (length,
+ * packet type), then command, size, sequence number and result, then the body.
+ * The reply repeats the header with bit 15 set in the command.  Commands that
+ * are not modelled get no reply and are reported, so that the next one the
+ * driver depends on shows up by name.
+ */
+static void robin_wlan_command_locked(Psp2RobinState *s, const uint8_t *packet,
+                                      unsigned length)
+{
+    uint8_t *reply = s->wlan_reply;
+    unsigned command, size;
+
+    if (length >= 4 && lduw_le_p(packet + 2) == ROBIN_PKT_DATA) {
+        robin_wlan_data_locked(s, packet, length);
+        return;
+    }
+    if (length < 12 || lduw_le_p(packet + 2) != ROBIN_PKT_COMMAND) {
+        return;
+    }
+    command = lduw_le_p(packet + 4);
+    size = lduw_le_p(packet + 6);
+    if (size < 8 || size > length - 4 || size > ROBIN_WORK_CHUNK - 4) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "psp2.robin: host command %04x has bad size %u\n",
+                      command, size);
+        return;
+    }
+    memcpy(reply + 4, packet + 4, size);
+    stw_le_p(reply + 2, ROBIN_PKT_COMMAND);
+    stw_le_p(reply + 4, command | 0x8000);
+    stw_le_p(reply + 10, 0);
+
+    switch (command) {
+    case 0x004d: /* MAC address: action, address */
+        if (size < 16) {
+            return;
+        }
+        if (lduw_le_p(packet + 12) == 0) {
+            memcpy(reply + 14, s->conf.macaddr.a, 6);
+        } else {
+            memcpy(s->conf.macaddr.a, packet + 14, 6);
+        }
+        break;
+    case 0x00a9: /* function init: no body, acknowledged */
+    case 0x00aa: /* function shutdown: no body, acknowledged */
+    case 0x0093: /* SDIO pull control: the setting is echoed */
+    case 0x00e4: /* enhanced power save: the setting is echoed */
+    case 0x0083: /* IBSS coalescing status: echoed */
+    case 0x0010: /* multicast address list: echoed */
+    case 0x00d6: /* transmit rate configuration: echoed */
+    case 0x0024: /* deauthenticate: station and reason, echoed */
+    case 0x00f7: /* BSS mode (infrastructure or ad hoc): echoed */
+    case 0x00e0: /* unidentified: a set action with TLV 0x0160; echoed */
+    case 0x0075: /* event subscription: echoed */
+    case 0x008a: /* inactivity timeouts: echoed */
+    case 0x0028: /* MAC control: the packet filter is echoed */
+        break;
+    case 0x00e5: /* host sleep configuration */
+        if (size < 16) {
+            return;
+        }
+        s->wlan_hs_event_pending = lduw_le_p(packet + 12) == 1;
+        break;
+    case 0x00d9: /* transmit buffer size: action, size, last data port */
+        if (size < 16) {
+            return;
+        }
+        stw_le_p(reply + 16, 16);
+        break;
+    case 0x00df: /* A-MSDU aggregation: action, enable, current buffer size */
+        if (size < 14) {
+            return;
+        }
+        stw_le_p(reply + 16, 0x800);
+        break;
+    case 0x0107: /* extended scan: acknowledged, the results follow as an event */
+        s->wlan_scan_event_pending = true;
+        break;
+    case 0x0006: /* scan: descriptor bytes, number of sets, descriptors */
+        size = 8 + 3 + robin_scan_results(s, reply + 15);
+        stw_le_p(reply + 6, size);
+        break;
+    case 0x0012: { /* associate: the access point's association response */
+        static const uint8_t rates[] = {
+            1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24,
+            50, 4, 0x30, 0x48, 0x60, 0x6c,
+        };
+
+        if (!s->ssid) {
+            return;
+        }
+        stw_le_p(reply + 12, 0x0421);           /* capabilities */
+        stw_le_p(reply + 14, 0);                /* status: success */
+        stw_le_p(reply + 16, 0xc001);           /* association ID 1 */
+        memcpy(reply + 18, rates, sizeof(rates));
+        size = 8 + 6 + sizeof(rates);
+        stw_le_p(reply + 6, size);
+        break;
+    }
+    case 0x00a4: { /* signal: action, averaging factors, then RSSI and noise
+                    * floor, last and average, for data and for beacons, and
+                    * the last beacon's TSF.  The reply body is always those
+                    * 30 bytes; SceWlanBt (0x81004838) rejects any other
+                    * length and then deauthenticates. */
+        unsigned i;
+
+        if (size < 8 + 6) {
+            return;
+        }
+        memset(reply + 18, 0, 24);
+        for (i = 0; i < 4; i++) {
+            stw_le_p(reply + 18 + i * 4, (uint16_t)-45);
+            stw_le_p(reply + 20 + i * 4, (uint16_t)-90);
+        }
+        size = 8 + 30;
+        stw_le_p(reply + 6, size);
+        break;
+    }
+    case 0x0003: /* hardware specification */
+        if (size < 8 + 47) {
+            return;
+        }
+        memset(reply + 12, 0, size - 8);
+        stw_le_p(reply + 12, 2);                /* interface version */
+        stw_le_p(reply + 18, 32);               /* multicast addresses */
+        memcpy(reply + 20, s->conf.macaddr.a, 6);        /* permanent address */
+        stw_le_p(reply + 26, 0x10);             /* region code */
+        stw_le_p(reply + 28, 1);                /* antennas */
+        /* 14.65.9.p223, the downloaded image's own version string */
+        stl_le_p(reply + 30, 0xdf0e4109);
+        /* WPA and the 2.4 GHz b, g and n bands; one spatial stream with a
+         * short guard interval at 20 MHz: the console's radio as sold. */
+        stl_le_p(reply + 46, 0x00000b03);
+        stl_le_p(reply + 50, 1u << 23);
+        reply[54] = 0x11;
+        stw_le_p(reply + 55, 16);               /* last data port */
+        break;
+    default:
+        /*
+         * Anything else is acknowledged as the firmware acknowledges a set:
+         * the command echoed with result 0.  mwifiex's init sequence (region
+         * code, TX power, SNMP MIB, 11n and antenna settings ...) waits for a
+         * reply to each command and gives up on the card after a timeout.
+         */
+        qemu_log_mask(LOG_UNIMP,
+                      "psp2.robin: host command %04x (%u bytes) is not "
+                      "modelled; echoed\n", command, size);
+        break;
+    }
+    stw_le_p(reply, size + 4);
+    s->wlan_reply_len = size + 4;
+    robin_wlan_next_upload_locked(s);
+}
+
 static void robin_service_work_locked(Psp2RobinState *s, unsigned func,
                                       const RobinWorkItem *item)
 {
     unsigned i;
 
-    if (item->address == ROBIN_IO_PORT) {
+    /* The port window: ports 0-15, and mwifiex's multi-port aggregation
+     * addresses (0x1000 | port bitmap << 4 | first port) above them. */
+    if (item->address >= ROBIN_IO_PORT && item->address < 2 * ROBIN_IO_PORT) {
         /* The firmware owns the mailbox framing.  Keep this operation on the
          * function worker and account for it without fabricating a response
          * or an interrupt before the mailbox protocol is recovered. */
         s->mailbox_bytes[func] += item->length;
+        if (func == ROBIN_WLAN_FUNC) {
+            /* Assembled the way the BT packets below are, to the length in
+             * the packet's first two bytes.  A packet never spans two CMD53s:
+             * one that ended short is dropped rather than left to swallow
+             * the next packet. */
+            unsigned take;
+            unsigned hdr_len;
+
+            if (item->start && s->wlan_host_len) {
+                qemu_log_mask(LOG_GUEST_ERROR,
+                              "psp2.robin: wlan host packet of %u bytes dropped "
+                              "after %u\n", lduw_le_p(s->wlan_host), s->wlan_host_len);
+                s->wlan_host_len = 0;
+            }
+            take = MIN(item->length,
+                       (unsigned)sizeof(s->wlan_host) - s->wlan_host_len);
+
+            memcpy(s->wlan_host + s->wlan_host_len, item->data, take);
+            s->wlan_host_len += take;
+            if (s->wlan_host_len >= 4) {
+                hdr_len = lduw_le_p(s->wlan_host);
+                if (hdr_len < 4 || hdr_len > sizeof(s->wlan_host)) {
+                    qemu_log_mask(LOG_GUEST_ERROR,
+                                  "psp2.robin: wlan host packet length %u\n", hdr_len);
+                    s->wlan_host_len = 0;
+                } else if (s->wlan_host_len >= hdr_len) {
+                    robin_wlan_command_locked(s, s->wlan_host, hdr_len);
+                    s->wlan_host_len = 0;
+                }
+            }
+        }
+        /* The packet is taken: the port is free for the next one. */
+        s->regs[func][ROBIN_REG_INT_STATUS] |= ROBIN_INT_DOWNLOAD;
+        qemu_bh_schedule(s->irq_bh);
         return;
     }
 
@@ -3607,21 +4179,14 @@ static void *robin_function_thread(void *opaque)
 }
 
 static bool robin_queue_work_locked(Psp2RobinState *s, unsigned func,
-                                    uint32_t address, bool increment,
-                                    const uint8_t *data, size_t length)
+                                    const RobinWorkItem *item)
 {
     RobinFunctionWorker *worker = &s->function_worker[func];
-    RobinWorkItem *item;
 
-    if (!worker->started || length > ROBIN_WORK_CHUNK ||
-        worker->count >= ROBIN_WORK_DEPTH) {
+    if (!worker->started || worker->count >= ROBIN_WORK_DEPTH) {
         return false;
     }
-    item = &s->function_queue[func][worker->tail];
-    item->address = address;
-    item->length = length;
-    item->increment = increment;
-    memcpy(item->data, data, length);
+    s->function_queue[func][worker->tail] = *item;
     worker->tail = (worker->tail + 1) % ROBIN_WORK_DEPTH;
     worker->count++;
     worker->submitted++;
@@ -3666,6 +4231,18 @@ static uint8_t robin_read_reg(Psp2RobinState *s, unsigned func,
                 return s->io_enable;
             case 0x04: /* IENx */
                 return s->int_enable;
+            case 0x05: { /* INTx: functions with an unmasked status bit */
+                uint8_t pending = 0;
+                unsigned f;
+
+                for (f = ROBIN_WLAN_FUNC; f <= ROBIN_BT_FUNC; f++) {
+                    if (s->regs[f][ROBIN_REG_INT_STATUS] &
+                        s->regs[f][ROBIN_REG_INT_MASK]) {
+                        pending |= 1 << f;
+                    }
+                }
+                return pending;
+            }
             default:
                 return s->cccr_cis[addr];
             }
@@ -3676,12 +4253,33 @@ static uint8_t robin_read_reg(Psp2RobinState *s, unsigned func,
         return 0xff;
     }
     if (addr < ROBIN_FUNC_REGS) {
-        if (func == ROBIN_WLAN_FUNC && (addr == 0x40 || addr == 0x41) &&
-            !qatomic_read(&s->fw_ready)) {
-            unsigned request = robin_fw_request(s);
+        /*
+         * Either function can download the combined image (SceWlanBt and
+         * mwifiex use WLAN, btmrvl BT): the first to ask for data owns the
+         * download, and the other one's status register 0x60 reads nonzero
+         * meanwhile, which both Linux drivers take for "not the winner".
+         */
+        if ((addr == 0x40 || addr == 0x41) && !qatomic_read(&s->fw_ready)) {
+            unsigned request;
 
+            if (s->fw_owner && s->fw_owner != func) {
+                return 0;
+            }
+            s->fw_owner = func;
+            request = robin_fw_request(s);
             s->fw_want = s->fw_bytes + request;
             return addr == 0x40 ? request : request >> 8;
+        }
+        if (addr == 0x60 && !qatomic_read(&s->fw_ready) &&
+            s->fw_owner && s->fw_owner != func) {
+            return 0x01;
+        }
+        if (addr == ROBIN_REG_INT_STATUS) {
+            uint8_t value = s->regs[func][addr];
+
+            s->regs[func][addr] &= ~s->regs[func][ROBIN_REG_INT_RSR];
+            qemu_bh_schedule(s->irq_bh);
+            return value;
         }
         return s->regs[func][addr];
     }
@@ -3698,11 +4296,13 @@ static void robin_write_reg(Psp2RobinState *s, unsigned func,
             break;
         case 0x04: /* IENx */
             s->int_enable = value & 0x07;
+            qemu_bh_schedule(s->irq_bh);
             break;
         case 0x06: /* abort/reset */
             if (value & 0x08) {
                 s->fw_bytes = 0;
     s->fw_want = 0;
+    s->fw_owner = 0;
                 qatomic_set(&s->fw_ready, false);
                 s->firmware_pending = false;
                 s->firmware_valid = false;
@@ -3733,7 +4333,16 @@ static void robin_write_reg(Psp2RobinState *s, unsigned func,
         return;
     }
     if (func <= ROBIN_NUM_FUNCS && addr < ROBIN_FUNC_REGS) {
-        s->regs[func][addr] = value;
+        if (addr == ROBIN_REG_INT_STATUS) {
+            /* Written zeroes clear; the driver acknowledges this way when the
+             * bits are not set to clear on read. */
+            s->regs[func][addr] &= value;
+        } else {
+            s->regs[func][addr] = value;
+        }
+        if (addr == ROBIN_REG_INT_STATUS || addr == ROBIN_REG_INT_MASK) {
+            qemu_bh_schedule(s->irq_bh);
+        }
     }
 }
 
@@ -3793,11 +4402,19 @@ static size_t robin_do_command(SDState *sd, SDRequest *req,
         } else {
             count = count ? count : 512;
         }
+        if (s->xfer_write && s->xfer_remaining && s->xfer_func == ROBIN_WLAN_FUNC &&
+            s->xfer_addr >= ROBIN_IO_PORT) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "psp2.robin: CMD53 while %u bytes of a write to %05x "
+                          "were still to come\n", s->xfer_remaining, s->xfer_addr);
+        }
         s->xfer_func = func;
         s->xfer_addr = addr;
         s->xfer_remaining = count;
+        s->xfer_fresh = true;
         s->xfer_increment = arg & (1 << 26);
         s->xfer_write = arg >> 31;
+        s->xfer_offset = 0;
         robin_put_response(resp, respsz, 0);
         return 4;
     default:
@@ -3813,11 +4430,14 @@ static size_t robin_write_data(SDState *sd, const void *buf, size_t len)
     size_t offset;
 
     if (!consume) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "psp2.robin: %zu bytes written past the CMD53's count\n", len);
         return len;
     }
     qemu_mutex_lock(&s->chip_lock);
-    if (s->xfer_func == ROBIN_WLAN_FUNC &&
-        s->xfer_addr == ROBIN_IO_PORT && !qatomic_read(&s->fw_ready)) {
+    if (s->xfer_addr == ROBIN_IO_PORT && !qatomic_read(&s->fw_ready) &&
+        (s->xfer_func == s->fw_owner ||
+         (!s->fw_owner && s->xfer_func == ROBIN_WLAN_FUNC))) {
         /* What the last request asked for; the rest is block padding. */
         unsigned wanted = MIN((unsigned)consume,
                               s->fw_want > s->fw_bytes ? s->fw_want - s->fw_bytes : 0);
@@ -3840,15 +4460,18 @@ static size_t robin_write_data(SDState *sd, const void *buf, size_t len)
                 .address = address,
                 .length = chunk,
                 .increment = s->xfer_increment,
+                .start = s->xfer_fresh,
             };
 
+            s->xfer_fresh = false;
+
             memcpy(item.data, data + offset, chunk);
-            if (s->xfer_increment) {
+            /* The data ports are FIFOs: an incrementing CMD53 (SceWlanBt
+             * sets the OP bit) stays on its port for every block. */
+            if (s->xfer_increment && s->xfer_addr < ROBIN_IO_PORT) {
                 s->xfer_addr += chunk;
             }
-            if (!robin_queue_work_locked(s, s->xfer_func, address,
-                                         s->xfer_increment, item.data,
-                                         chunk)) {
+            if (!robin_queue_work_locked(s, s->xfer_func, &item)) {
                 robin_service_work_locked(s, s->xfer_func, &item);
             }
             offset += chunk;
@@ -3878,10 +4501,36 @@ static size_t robin_read_data(SDState *sd, void *buf, size_t len)
         return len;
     }
     qemu_mutex_lock(&s->chip_lock);
-    for (i = 0; i < consume; i++) {
-        data[i] = robin_read_reg(s, s->xfer_func, s->xfer_addr);
-        if (s->xfer_increment) {
-            s->xfer_addr++;
+    if (s->xfer_addr >= ROBIN_IO_PORT && s->xfer_func >= ROBIN_WLAN_FUNC &&
+        s->xfer_func <= ROBIN_BT_FUNC) {
+        /* The packet waiting on the port, padded to the blocks asked for. */
+        unsigned func = s->xfer_func;
+
+        for (i = 0; i < consume; i++, s->xfer_offset++) {
+            data[i] = s->xfer_offset < s->upload_len[func] ?
+                      s->upload[func][s->xfer_offset] : 0;
+        }
+        if (consume == s->xfer_remaining) {
+            s->upload_len[func] = 0;
+            s->regs[func][ROBIN_REG_RD_BITMAP] &= ~1;
+            if (func == ROBIN_WLAN_FUNC) {
+                robin_wlan_next_upload_locked(s);
+                qemu_bh_schedule(s->irq_bh);
+            }
+        }
+    } else {
+        /*
+         * SceWlanBt, like Linux's mwifiex, fetches a function's register file
+         * with one fixed-address read at register 0 and expects the registers
+         * in sequence, so a function's registers always advance.
+         */
+        bool advance = s->xfer_increment || s->xfer_func != 0;
+
+        for (i = 0; i < consume; i++) {
+            data[i] = robin_read_reg(s, s->xfer_func, s->xfer_addr);
+            if (advance) {
+                s->xfer_addr++;
+            }
         }
     }
     s->xfer_remaining -= consume;
@@ -3928,11 +4577,17 @@ static void robin_reset(DeviceState *dev)
     s->io_initialized = false;
     s->fw_bytes = 0;
     s->fw_want = 0;
+    s->fw_owner = 0;
     s->fw_ready = false;
     s->firmware_pending = false;
     s->firmware_valid = false;
     memset(s->firmware_stream, 0, sizeof(s->firmware_stream));
+    memset(s->upload_len, 0, sizeof(s->upload_len));
     s->wlan_hs_event_pending = false;
+    s->wlan_scan_event_pending = false;
+    s->wlan_host_len = 0;
+    s->wlan_reply_len = 0;
+    s->tx_count = 0;
     s->xfer_remaining = 0;
     memset(s->mailbox_bytes, 0, sizeof(s->mailbox_bytes));
     for (func = ROBIN_WLAN_FUNC; func <= ROBIN_BT_FUNC; func++) {
@@ -3978,6 +4633,7 @@ static void robin_reset(DeviceState *dev)
         s->regs[func][0x7a] = (ROBIN_IO_PORT >> 16) & 0xff;
     }
     s->regs[ROBIN_WLAN_FUNC][0x30] = 0x09; /* I/O and download ready */
+    s->regs[ROBIN_BT_FUNC][0x30] = 0x09;   /* btmrvl can download too */
     robin_make_cis(s, ROBIN_WLAN_FUNC, 0x1100, 0x9119);
     robin_make_cis(s, ROBIN_BT_FUNC, 0x1200, 0x911a);
     qemu_mutex_unlock(&s->chip_lock);
@@ -3991,6 +4647,16 @@ static void robin_realize(DeviceState *dev, Error **errp)
     qemu_mutex_init(&s->chip_lock);
     qemu_cond_init(&s->chip_cond);
     s->chip_thread_quit = false;
+    s->irq_bh = qemu_bh_new(robin_irq_bh, s);
+    s->tx_bh = qemu_bh_new(robin_tx_bh, s);
+    s->rx_bh = qemu_bh_new(robin_rx_bh, s);
+    s->bt_inquiry_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, robin_bt_inquiry_done, s);
+    qemu_macaddr_default_if_unset(&s->conf.macaddr);
+    if (s->conf.peers.ncs[0]) {
+        s->nic = qemu_new_nic(&robin_net_info, &s->conf,
+                              object_get_typename(OBJECT(dev)), dev->id,
+                              &dev->mem_reentrancy_guard, s);
+    }
 
     for (func = ROBIN_WLAN_FUNC; func <= ROBIN_BT_FUNC; func++) {
         RobinWorkerArg *worker_arg = g_new0(RobinWorkerArg, 1);
@@ -4031,6 +4697,14 @@ static void robin_unrealize(DeviceState *dev)
         s->function_worker[func].started = false;
     }
     qemu_thread_join(&s->chip_thread);
+    qemu_bh_delete(s->irq_bh);
+    qemu_bh_delete(s->tx_bh);
+    qemu_bh_delete(s->rx_bh);
+    timer_free(s->bt_inquiry_timer);
+    if (s->nic) {
+        qemu_del_nic(s->nic);
+        s->nic = NULL;
+    }
     qemu_cond_destroy(&s->chip_cond);
     qemu_mutex_destroy(&s->chip_lock);
     s->chip_thread_started = false;
@@ -4067,6 +4741,7 @@ static const VMStateDescription vmstate_robin = {
         VMSTATE_BOOL(io_initialized, Psp2RobinState),
         VMSTATE_UINT32(fw_bytes, Psp2RobinState),
         VMSTATE_UINT32(fw_want, Psp2RobinState),
+        VMSTATE_UINT8(fw_owner, Psp2RobinState),
         VMSTATE_BOOL(fw_ready, Psp2RobinState),
         VMSTATE_BOOL(firmware_pending, Psp2RobinState),
         VMSTATE_BOOL(firmware_valid, Psp2RobinState),
@@ -4081,6 +4756,20 @@ static const VMStateDescription vmstate_robin = {
         VMSTATE_END_OF_LIST()
     }
 };
+
+static const Property robin_properties[] = {
+    DEFINE_NIC_PROPERTIES(Psp2RobinState, conf),
+    /* An open access point for scans to find; none when unset. */
+    DEFINE_PROP_STRING("ssid", Psp2RobinState, ssid),
+    DEFINE_PROP_UINT8("channel", Psp2RobinState, channel, 6),
+};
+
+static void robin_instance_init(Object *obj)
+{
+    Psp2RobinState *s = PSP2_ROBIN(obj);
+
+    qdev_init_gpio_out_named(DEVICE(obj), &s->sdio_irq, "sdio-irq", 1);
+}
 
 /* Idle lines are pulled high; low DAT0 is busy to Linux's sdhci_card_busy. */
 static uint8_t robin_get_dat_lines(SDState *sd)
@@ -4100,6 +4789,7 @@ static void robin_class_init(ObjectClass *klass, const void *data)
 
     dc->desc = "PSP2 Marvell 88W8787 WLAN/Bluetooth SDIO card";
     dc->vmsd = &vmstate_robin;
+    device_class_set_props(dc, robin_properties);
     dc->realize = robin_realize;
     dc->unrealize = robin_unrealize;
     device_class_set_legacy_reset(dc, robin_reset);
@@ -4524,6 +5214,7 @@ static const TypeInfo sd_types[] = {
         .name           = TYPE_PSP2_ROBIN,
         .parent         = TYPE_SDMMC_COMMON,
         .instance_size  = sizeof(Psp2RobinState),
+        .instance_init  = robin_instance_init,
         .class_init     = robin_class_init,
     },
     {
