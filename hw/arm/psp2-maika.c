@@ -1125,12 +1125,13 @@ void psp2_maika_arm_write(Psp2Maika *s, hwaddr mailbox_offset,
 
 void psp2_maika_apply_first_loader_handoff(Psp2Maika *s,
                                             uint16_t device_type,
-                                            const uint8_t *qa_flags)
+                                            const uint8_t *qa_flags,
+                                            uint32_t ram_size)
 {
     const uint32_t high_security_slots = 0x1cffee;
     const uint32_t boot_configuration = cpu_to_le32(4);
     const uint32_t secure_system_version = cpu_to_le32(0x03650000);
-    const uint32_t dram_size = cpu_to_le32(PSP2_DRAM_SIZE);
+    const uint32_t dram_size = cpu_to_le32(ram_size);
 
     /*
      * The injected secure_kernel.bin normally inherits these key slots from

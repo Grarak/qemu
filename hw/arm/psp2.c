@@ -74,6 +74,13 @@ static const struct { const char *name; uint16_t dtype; } psp2_kits[] = {
     { "test",    0x0001 },      /* ksceSblAimgrIsTest                        */
 };
 static uint16_t psp2_dtype = 0x0101;    /* the firmware booted is the DevKit build */
+static bool psp2_pch1000;
+
+uint32_t psp2_hardware_info(void)
+{
+    return psp2_pch1000 ? PSP2_PCH1000_HARDWARE_INFO :
+                         PSP2_DEVKIT_HARDWARE_INFO;
+}
 /*
  * Optional full ARM secure boot.  This names the common prefix of the four
  * files produced when kernel_boot_loader.self is decrypted, for example
@@ -151,8 +158,8 @@ static void psp2_derive_qa_flags(void)
         exit(EXIT_FAILURE);
     }
     /* What the handoff leaves in slot 0x509, and the DIP switches Second Loader consults. */
-    console_id[4] = psp2_dtype >> 8;
-    console_id[5] = psp2_dtype;
+    console_id[4] = psp2_dtype;
+    console_id[5] = psp2_dtype >> 8;
     if (psp2_dtype == 0x0101) {
         psp2_cp_dipsw(dipsw);
     }
@@ -201,9 +208,12 @@ static void psp2_build_kbl_param(uint8_t *b)
     b[0x40 + (0xc4 >> 3)] |= 1 << (0xc4 & 7); /* dip switch 0xc4: UART debug output on */
     /* NSKBL selects 0x3fe00000 rather than 0x1fe00000 usable DRAM
      * through SCE_DIPSW_ENABLE_TOOL_PHYMEMPART, independently of +0x64. */
-    b[0x40 + (0xd2 >> 3)] |= 1 << (0xd2 & 7);
+    if (!psp2_pch1000) {
+        b[0x40 + (0xd2 >> 3)] |= 1 << (0xd2 & 7);
+    }
     stl_le_p(b + 0x60, 0x40200000);        /* dram_base */
-    stl_le_p(b + 0x64, PSP2_DRAM_SIZE - 2 * MiB); /* non-secure DRAM */
+    stl_le_p(b + 0x64, (psp2_pch1000 ? PSP2_RETAIL_DRAM_SIZE :
+                        PSP2_DRAM_SIZE) - 2 * MiB);
     stl_le_p(b + 0x80, 0x40000000);        /* secure_kernel_enp_addr (handed to F00D, unused) */
     stl_le_p(b + 0x84, 0x8400);
     stl_le_p(b + 0x90, 0x40010000);        /* kprx_auth_sm_self_addr */
@@ -251,7 +261,7 @@ static void psp2_build_kbl_param(uint8_t *b)
     stl_le_p(b + 0xc4, 0x0000ff14);        /* wakeup factor: cold boot */
     stl_le_p(b + 0xc8, 0x00000040);        /* USB info */
     stl_le_p(b + 0xcc, 0x74ffbfff);        /* controls: no button held */
-    stl_le_p(b + 0xd4, PSP2_HARDWARE_INFO);
+    stl_le_p(b + 0xd4, psp2_hardware_info());
     stl_le_p(b + 0xd8, 0x00000004);        /* power info: started by the power button, no charger */
     stl_le_p(b + 0xfc, 0xcbac03aa);        /* magic */
 }
@@ -280,7 +290,8 @@ static void psp2_second_loader_reset(void *opaque)
     /* The Vita OS boots again after a reset from Linux: its barrier needs the rule. */
     psp2_tb_progress_set(true);
     if (psp2_maika_dev && cmep_firmware) {
-        psp2_maika_apply_first_loader_handoff(psp2_maika_dev, psp2_dtype, psp2_qa_flags);
+        psp2_maika_apply_first_loader_handoff(psp2_maika_dev,
+            bswap16(psp2_dtype), psp2_qa_flags, MACHINE(opaque)->ram_size);
     }
     /*
      * Second Loader (3.65 at 0x00801c36, wiki "Second Loader" 4.6 and
@@ -565,8 +576,19 @@ static void psp2_init(MachineState *machine)
     }
 
     /* Memory */
-    if (machine->ram_size != PSP2_DRAM_SIZE) {
-        error_report("psp2: the devkit memory model requires 1 GiB RAM");
+    uint64_t expected_ram = psp2_pch1000 ? PSP2_RETAIL_DRAM_SIZE :
+                                         PSP2_DRAM_SIZE;
+
+    if (machine->ram_size != expected_ram) {
+        error_report("psp2: %s requires %" PRIu64 " MiB RAM",
+                     psp2_pch1000 ? "PCH-1000" : "DevKit",
+                     expected_ram / MiB);
+        exit(1);
+    }
+    if (psp2_pch1000 && (psp2_dtype != 0x0301 || drive_get(IF_SD, 0, 3) ||
+                        cp_usb || (usb_host && usb_bus != 2))) {
+        error_report("psp2: PCH-1000 requires retail identity and has no "
+                     "CP board or mini-USB port; use usb-bus=2");
         exit(1);
     }
     memory_region_add_subregion(sysmem, PSP2_DRAM_BASE, machine->ram);
@@ -661,7 +683,7 @@ static void psp2_init(MachineState *machine)
             psp2_add_usb_host(usb_ip ? ip_bus : usb_bus, chr, usb_ip);
         }
     }
-    psp2_add_lpddr(sysmem);
+    psp2_add_lpddr(sysmem, !psp2_pch1000);
     /* With the CP board below, the board hosts the debug SDIO cards. */
     psp2_add_debug_sdio(sysmem, pic, drive_get(IF_SD, 0, 3) != NULL, debug_sdio);
     psp2_add_dmacs(sysmem, pic);
@@ -683,7 +705,8 @@ static void psp2_init(MachineState *machine)
     if (cmep_firmware) {
         /* HLE the state left by the unavailable on-chip MeP boot ROM before
          * entering the injected plaintext secure kernel. */
-        psp2_maika_apply_first_loader_handoff(maika, psp2_dtype, psp2_qa_flags);
+        psp2_maika_apply_first_loader_handoff(maika, bswap16(psp2_dtype),
+                                            psp2_qa_flags, machine->ram_size);
     }
     if (!skbl_prefix) {
         psp2_secmon_connect_maika(maika);
@@ -783,7 +806,7 @@ static void psp2_init(MachineState *machine)
          * psp2_second_loader_reset, after rom_reset has restored the segments. */
         memcpy(psp2_kbl_param_template, kbl_param, sizeof(kbl_param));
         psp2_genuine_boot_chain = true;
-        qemu_register_reset(psp2_second_loader_reset, NULL);
+        qemu_register_reset(psp2_second_loader_reset, machine);
     } else {
         if (load_image_targphys(machine->firmware, PSP2_NSBL_BASE,
                                 PSP2_NSBL_MAX, NULL) < 0) {
@@ -1502,9 +1525,32 @@ static const TypeInfo psp2_machine_type = {
     .interfaces = arm_machine_interfaces,
 };
 
+static void psp2_pch1000_instance_init(Object *obj)
+{
+    psp2_pch1000 = true;
+    psp2_dtype = 0x0301;
+    usb_bus = 2;
+}
+
+static void psp2_pch1000_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "PlayStation Vita PCH-1000 OLED (retail)";
+    mc->default_ram_size = PSP2_RETAIL_DRAM_SIZE;
+}
+
+static const TypeInfo psp2_pch1000_machine_type = {
+    .name = MACHINE_TYPE_NAME("psp2-pch1000"),
+    .parent = MACHINE_TYPE_NAME("psp2"),
+    .instance_init = psp2_pch1000_instance_init,
+    .class_init = psp2_pch1000_class_init,
+};
+
 static void psp2_register_types(void)
 {
     type_register_static(&psp2_machine_type);
+    type_register_static(&psp2_pch1000_machine_type);
 }
 
 type_init(psp2_register_types)

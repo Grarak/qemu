@@ -16,6 +16,9 @@
  * modeled. Unsupported commands do not produce a successful status.
  * CH0 is the main DRAM interface; its model reports status only and never
  * gates the DRAM region, which the SoC keeps in self refresh across a suspend.
+ * A retail PCH-1000 has no sub memory behind CH1, but the SKBL routine still
+ * commands its banks (on a ScePower cold reset or standby too): there CH1 is
+ * the same status-only block, without which the routine spins on 0x44 forever.
  */
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -31,6 +34,7 @@ typedef struct Psp2Lpddr {
     MemoryRegion ram;
     uint32_t regs[0x10000 / 4];
     int banks;                  /* 2 on CH1 (LPDDR2SUB), 4 on CH0 */
+    bool gates_ram;             /* CH1 with sub memory: ram follows the bank state */
 } Psp2Lpddr;
 
 static unsigned lpddr_bank_state(uint32_t command)
@@ -83,7 +87,7 @@ static void lpddr_write(void *opaque, hwaddr addr, uint64_t value,
         }
         /* The host RAM needs no training delay. Make command completion
          * independent of host scheduling; do not advance guest time here. */
-        if (s->banks == 2) {
+        if (s->gates_ram) {
             memory_region_set_enabled(&s->ram, lpddr_ready(s));
         }
     }
@@ -120,7 +124,7 @@ static void lpddr_reset(void *opaque)
 {
     Psp2Lpddr *s = opaque;
     memset(s->regs, 0, sizeof(s->regs));
-    if (s->banks == 2) {
+    if (s->gates_ram) {
         memory_region_set_enabled(&s->ram, false);
     }
 }
@@ -128,7 +132,7 @@ static void lpddr_reset(void *opaque)
 static int lpddr_post_load(void *opaque, int version_id)
 {
     Psp2Lpddr *s = opaque;
-    if (s->banks == 2) {
+    if (s->gates_ram) {
         memory_region_set_enabled(&s->ram, lpddr_ready(s));
     }
     return 0;
@@ -145,20 +149,26 @@ static const VMStateDescription vmstate_lpddr = {
     },
 };
 
-void psp2_add_lpddr(MemoryRegion *sysmem)
+void psp2_add_lpddr(MemoryRegion *sysmem, bool sub_memory)
 {
-    Psp2Lpddr *s = g_new0(Psp2Lpddr, 1);
     Psp2Lpddr *ch0 = g_new0(Psp2Lpddr, 1);
+    Psp2Lpddr *s = g_new0(Psp2Lpddr, 1);
 
     s->banks = 2;
-    /* Separate performance RAM, not an alias of main DRAM. Physical Memory
-     * documents LPDDR2SUB at 80000000..9fffffff; SKBL probes it at 40021918. */
-    memory_region_init_ram(&s->ram, NULL, "psp2.lpddr-sub-ram", 512 * MiB,
-                           &error_fatal);
-    memory_region_add_subregion(sysmem, 0x80000000, &s->ram);
-    memory_region_init_io(&s->iomem, NULL, &lpddr_ops, s,
-                          "psp2.lpddr-sub", 0x10000);
-    memory_region_add_subregion_overlap(sysmem, 0xe5880000, &s->iomem, 1);
+    if (sub_memory) {
+        s->gates_ram = true;
+        memory_region_init_ram(&s->ram, NULL, "psp2.lpddr-sub-ram", 512 * MiB,
+                               &error_fatal);
+        memory_region_add_subregion(sysmem, 0x80000000, &s->ram);
+        memory_region_init_io(&s->iomem, NULL, &lpddr_ops, s,
+                              "psp2.lpddr-sub", 0x10000);
+        memory_region_add_subregion_overlap(sysmem, 0xe5880000, &s->iomem, 1);
+    } else {
+        /* Only the bank command block, as on CH0. */
+        memory_region_init_io(&s->iomem, NULL, &lpddr_ch0_ops, s,
+                              "psp2.lpddr-ch1", 0x40);
+        memory_region_add_subregion_overlap(sysmem, 0xe5888000, &s->iomem, 1);
+    }
     vmstate_register(NULL, 0, &vmstate_lpddr, s);
     qemu_register_reset(lpddr_reset, s);
     lpddr_reset(s);

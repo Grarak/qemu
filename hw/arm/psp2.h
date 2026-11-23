@@ -24,6 +24,7 @@ typedef struct DriveInfo DriveInfo;
 #define PSP2_NSBL_MAX       0x00100000
 #define PSP2_DRAM_BASE      0x40000000
 #define PSP2_DRAM_SIZE      (1 * GiB) /* Devkit: 40000000..7fffffff. */
+#define PSP2_RETAIL_DRAM_SIZE (512 * MiB)
 #define PSP2_LOWRAM_SIZE    (16 * MiB)
 #define PSP2_VRAM_BASE      0x20000000
 #define PSP2_VRAM_SIZE      (128 * MiB)
@@ -42,7 +43,9 @@ typedef struct DriveInfo DriveInfo;
  * PDEL DevKit capture in hardware.bin reports 0x00416000; advertise that identity consistently
  * instead of the former retail PCH-1000 value 0x00406000.
  */
-#define PSP2_HARDWARE_INFO  0x00416000
+#define PSP2_DEVKIT_HARDWARE_INFO 0x00416000
+#define PSP2_PCH1000_HARDWARE_INFO 0x00406000
+uint32_t psp2_hardware_info(void);
 #define PSP2_UART_BASE      0xE2030000
 #define PSP2_UART_STRIDE    0x10000
 #define PSP2_NUARTS         7
@@ -105,7 +108,7 @@ void psp2_add_timers(MemoryRegion *sysmem, qemu_irq *pic);
  */
 void psp2_add_debug_sdio(MemoryRegion *sysmem, qemu_irq *pic, bool cp_link,
                          DeviceState **units);
-void psp2_add_lpddr(MemoryRegion *sysmem);
+void psp2_add_lpddr(MemoryRegion *sysmem, bool sub_memory);
 /*
  * SPI0..2 with the Syscon MCU and the OLED panel, GPIO0/1, and the pervasive registers.
  * has_cp:a DevKit Communication Processor left psp2_cp_dipsw() in the Syscon scratch pad.
@@ -248,7 +251,8 @@ void psp2_maika_arm_write(Psp2Maika *s, hwaddr mailbox_offset,
 #define PSP2_QA_FLAGS_SIZE 0x10
 void psp2_maika_apply_first_loader_handoff(Psp2Maika *s,
                                             uint16_t device_type,
-                                            const uint8_t *qa_flags);
+                                            const uint8_t *qa_flags,
+                                            uint32_t dram_size);
 bool psp2_modexp(uint32_t *result, const uint32_t *base, uint32_t exponent,
                  const uint32_t *mod, unsigned n);
 /* Second Loader's QA flag derivation under our own root key (psp2-qaf.c). */

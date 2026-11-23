@@ -97,6 +97,10 @@
 #define PSP2_DMAC5_KR_SLOT_SIZE 0x20
 #define PSP2_DMAC5_EXTKEY(ch)   (0x200 + (ch) * 0x80)
 #define PSP2_DMAC_BUSY_NS       (10 * SCALE_US)
+/* Guards a looping chain only: SceDisplay's frame capture (ksceDisplayCaptureFrameBufDMAC)
+ * is one tag per scanline, 544 for a 960x544 frame, and the driver's ISR treats a chain that
+ * stops before its end tag as still running. */
+#define PSP2_DMAC_MAX_HOPS      0x10000
 
 /* DMAC4/6 put the source and destination modulo selectors in the top byte of
  * len.  The low 24 bits are the transfer count; selector 1..6 means a
@@ -762,7 +766,12 @@ static void psp2_dmac_cancel(Psp2DmacChan *channel)
 static void psp2_dmac_run_chain(Psp2DmacChan *c, uint32_t ref)
 {
 
-    while (ref && ref != PSP2_DMAC_TAG_END && c->chain_hops++ < 256) {
+    while (ref && ref != PSP2_DMAC_TAG_END) {
+        if (c->chain_hops++ >= PSP2_DMAC_MAX_HOPS) {
+            qemu_log_mask(LOG_GUEST_ERROR, "%s: ch%d chain longer than %d tags at %08x\n",
+                          c->dmac->name, c->index, PSP2_DMAC_MAX_HOPS, ref);
+            break;
+        }
         hwaddr tag = ref & ~3u;
         uint32_t src = ldl_le_phys(&address_space_memory, tag + 0x00);
         uint32_t dst = ldl_le_phys(&address_space_memory, tag + 0x04);

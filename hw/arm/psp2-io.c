@@ -1268,7 +1268,7 @@ static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
         stl_le_p(data, 0x00000010);
         return 4;
     case 0x0005:    /* hardware info: captured PDEL DevKit, see kbl_param above */
-        stl_le_p(data, PSP2_HARDWARE_INFO);
+        stl_le_p(data, psp2_hardware_info());
         return 4;
     case 0x0010:    /* wakeup factor: 0xff14 cold boot, 0xff80 resume */
         stw_le_p(data, sc->wakeup_factor);
@@ -1714,7 +1714,7 @@ static unsigned psp2_syscon_cp_command(Psp2Syscon *sc, uint16_t cmd, const uint8
 {
     switch (cmd) {
     case 0x201:     /* hardware info, and a word dfcpm does not use */
-        stl_le_p(out, PSP2_HARDWARE_INFO);
+        stl_le_p(out, psp2_hardware_info());
         stl_le_p(out + 4, 0);
         return 8;
     case 0x203:     /* ahead of 0x210 and 0x211 */
