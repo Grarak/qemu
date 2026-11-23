@@ -2,12 +2,13 @@
  * PlayStation Vita ("psp2") machine: the SGX543MP4+ GPU, as far as its firmware needs it
  *
  * The SGX microkernel is Sony-shipped firmware: gpuinit_es4.skprx uploads two USSE programs and
- * the event PDS programs that start them. So it runs
- * here as shipped. A host kick raises an event, the event PDS program in EVENT_OTHER_PDS_EXEC
- * runs and starts USSE tasks, the USSE interpreter below executes them, and USSE code reaches
- * memory through the SGX MMU and the SGX registers through ldr/str. Drawing hardware (tiler, ISP,
- * texturing, pixel back end) is not modelled; the first shell draw now reaches VDM_START
- * and remains pending because that execution path is absent.
+ * the event PDS programs that start them, so it runs here as shipped. A host kick raises an
+ * event, the event PDS program in EVENT_OTHER_PDS_EXEC runs and starts USSE tasks, the USSE
+ * interpreter executes them, and USSE code reaches memory through the SGX MMU and the SGX
+ * registers through ldr/str. The TA's input is assembled in psp2-sgx-pds.c and its scenes kept in
+ * psp2-sgx-scene.c; the 3D renders them in software (psp2-sgx-isp.c, pixel tasks on the USSE
+ * interpreter) or on the host's GPU (psp2-sgx-raster.c, psp2-sgx-vulkan.c). The system-level
+ * cache is psp2-sgx-slc.c.
  *
  * The data-processing instructions draw on Vita3K's USSE translator and the firmware's
  * own use. What had to be assumed is marked.
@@ -20,9 +21,12 @@
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "qemu/bswap.h"
+#include "qemu/sockets.h"
+#include "qemu/cutils.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
 #include "system/reset.h"
@@ -59,6 +63,7 @@
 #define SGX_MAX_THREADS         16
 #define SGX_MAX_PDS             32
 #define SGX_NREG                128
+#define SGX_MAX_VERTICES         128
 #define SGX_THREAD_QUANTUM      500         /* USSE instructions before the next thread */
 #define SGX_SLICE               4096        /* USSE instructions per tick */
 #define SGX_TICK_NS             (100 * SCALE_US)
@@ -105,6 +110,18 @@ typedef struct Psp2Sgx {
     uint32_t pds_count;
     uint32_t next_id;
     uint32_t rr;
+    uint32_t ta_pc, ta_directory, ta_status;
+    uint32_t ta_sa[SGX_NREG], ta_state[SGX_NREG], ta_state_count;
+    /* Synchronous control-task execution context; never live across a tick. */
+    bool ta_executing, ta_failed;
+    uint32_t ta_export_words;
+    uint32_t ta_vertex_count;
+    uint32_t ta_next_pc, ta_clip_count, ta_draw_state_count;
+    uint32_t ta_clip[SGX_MAX_VERTICES * 4], ta_draw_state[SGX_NREG];
+    uint32_t ta_vertex_pa[SGX_MAX_VERTICES * SGX_NREG];
+    uint32_t ta_vertex_task[SGX_MAX_VERTICES * 3];
+    uint32_t pbe_pending, pbe_words[6], pbe_sideband, pbe_flags;
+    uint32_t scene_owned, scene_page, scene_context, scene_directory;
     int trace;
     int64_t next_trace_ns;      /* diagnostic only, not guest state */
 } Psp2Sgx;
@@ -140,10 +157,20 @@ static uint32_t sgx_phys_ldl(hwaddr pa)
 static bool sgx_xlate(Psp2Sgx *s, uint32_t va, hwaddr *pa, const char *what)
 {
     uint32_t idx = s->regs[SGX_BIF_BANK0 / 4] & 0xf;
-    uint32_t dir = idx ? s->regs[(SGX_BIF_DIR_LIST_BASE1 + (idx - 1) * 4) / 4]
-                       : s->regs[SGX_BIF_DIR_LIST_BASE0 / 4];
-    uint32_t pde = sgx_phys_ldl((dir & 0xfffff000) + (va >> 22) * 4);
-    uint32_t pte;
+    uint32_t dir, pde, pte;
+
+    if (s->ta_executing) {
+        dir = s->ta_directory;
+    } else {
+        if (idx > 7) {
+            qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: %s: invalid EDM directory index %u\n",
+                          what, idx);
+            return false;
+        }
+        dir = idx ? s->regs[(SGX_BIF_DIR_LIST_BASE1 + (idx - 1) * 4) / 4]
+                  : s->regs[SGX_BIF_DIR_LIST_BASE0 / 4];
+    }
+    pde = sgx_phys_ldl((dir & 0xfffff000) + (va >> 22) * 4);
 
     if (!(pde & 1) || (pde & 0xe)) {
         qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: %s: MMU fault at 0x%08x, PDE 0x%08x\n",
@@ -402,6 +429,8 @@ static void sgx_update_irq(Psp2Sgx *s)
     qemu_set_irq(s->irq, level);
 }
 
+static void sgx_ta_tick(Psp2Sgx *s);
+
 /* The free-list task latches programmed pointers into the DPM's live list.
  * STATUS1 contains head/tail; STATUS2 contains the previous pointer in its low
  * half (unlike the configuration register). Merely programming a new list does
@@ -421,6 +450,92 @@ static void sgx_dpm_load_free(Psp2Sgx *s, uint32_t bank, bool ta)
           s->regs[(bank + status1) / 4] >> 16, s->regs[(bank + status2) / 4]);
 }
 
+static bool sgx_region_init(Psp2Sgx *s)
+{
+    uint32_t x = s->regs[0x208 / 4], y = s->regs[0x20c / 4];
+    unsigned count = x >> 31 ? 4 : 2;
+    unsigned width = count == 4 ? (x >> 22) & 255 : (x >> 12) & 255;
+    unsigned height = count == 4 ? (y >> 22) & 255 : (y >> 12) & 255;
+    unsigned xmax = s->regs[0x210 / 4] & 255;
+    unsigned ymax = (s->regs[0x210 / 4] >> 12) & 255;
+    unsigned idx = (s->regs[SGX_BIF_BANK0 / 4] >> 4) & 15;
+    uint32_t saved_dir = s->ta_directory;
+    bool saved_executing = s->ta_executing, ok = false;
+    unsigned bytes;
+    g_autofree uint8_t *headers = NULL;
+    hwaddr pages[4][48];
+
+    if (!width || !height || width % 4 || height % 4 ||
+        width * height > 1024 || count * width > 64 || count * height > 64 ||
+        xmax >= count * width || ymax >= count * height || idx > 7 ||
+        (count == 4 && (((x >> 12) & 255) != width * 2 || (x & 255) != width * 3 ||
+                        ((y >> 12) & 255) != height * 2 || (y & 255) != height * 3)) ||
+        (s->regs[0x214 / 4] & 0x3ffff) != width * height) {
+        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: unsupported region-init layout\n");
+        return false;
+    }
+    bytes = count * count * width * height * 12;
+    headers = g_malloc0(bytes);
+    s->ta_executing = true;
+    s->ta_directory = s->regs[(idx ? SGX_BIF_DIR_LIST_BASE1 + (idx - 1) * 4 :
+                              SGX_BIF_DIR_LIST_BASE0) / 4];
+    /* Preflight every target page before writing any core's array. The observed
+     * arrays are page aligned and shared dimensions apply to all four cores. */
+    for (unsigned core = 0; core < 4; core++) {
+        uint32_t base = s->regs[(0x821c + core * 0x4000) / 4];
+        if (base & 4095 || (uint64_t)base + bytes > (1ULL << 32)) {
+            goto out;
+        }
+        for (unsigned page = 0; page < (bytes + 4095) / 4096; page++) {
+            if (!sgx_xlate(s, base + page * 4096, &pages[core][page], "region init")) {
+                goto out;
+            }
+        }
+    }
+    for (unsigned mx = 0; mx < count; mx++) {
+        for (unsigned my = 0; my < count; my++) {
+            unsigned macro = mx * count + my;
+            for (unsigned ly = 0; ly < height; ly++) {
+                for (unsigned lx = 0; lx < width; lx++) {
+                    unsigned tx = mx * width + lx, ty = my * height + ly;
+                    unsigned local = ((ly / 4) * (width / 4) + lx / 4) * 16 +
+                                     (ly % 4) * 4 + lx % 4;
+                    unsigned offset = (macro * width * height + local) * 12;
+                    uint32_t word = (tx * 4 << 16) | (ty * 4) | (macro << 12) | 0x400;
+                    if (tx > xmax || ty > ymax) {
+                        word |= 0x200;
+                    } else {
+                        if (tx == MIN(xmax, (mx + 1) * width - 1) &&
+                            ty == MIN(ymax, (my + 1) * height - 1)) {
+                            word |= 0x10000000;
+                        }
+                        if (tx == xmax && ty == ymax) {
+                            word |= 0x80000000;
+                        }
+                    }
+                    stl_le_p(headers + offset, word);
+                }
+            }
+        }
+    }
+    for (unsigned core = 0; core < 4; core++) {
+        for (unsigned offset = 0; offset < bytes; offset += 4096) {
+            if (address_space_write(&address_space_memory, pages[core][offset / 4096],
+                                    MEMTXATTRS_UNSPECIFIED, headers + offset,
+                                    MIN(4096, bytes - offset)) != MEMTX_OK) {
+                goto out;
+            }
+        }
+    }
+    TRACE(s, "SGX experimental region init: %ux%u tiles, %ux%u macrotiles, %u bytes/core\n",
+          xmax + 1, ymax + 1, count, count, bytes);
+    ok = true;
+out:
+    s->ta_directory = saved_dir;
+    s->ta_executing = saved_executing;
+    return ok;
+}
+
 static void sgx_reg_write(Psp2Sgx *s, uint32_t off, uint32_t val, bool host)
 {
     uint32_t base = off & 0x3fff, bank = off & ~0x3fffu;
@@ -432,8 +547,32 @@ static void sgx_reg_write(Psp2Sgx *s, uint32_t off, uint32_t val, bool host)
         bank < SGX_CORE_BANK(SGX_NCORES)) {
         sgx_event_timer_program(s, (bank - SGX_CORE_BANK(0)) >> 14, val);
     }
+    if (off == SGX_TE_RGNHDR_INIT && (val & 1) &&
+        getenv("PSP2_SGX_REGION_INIT") && !sgx_region_init(s)) {
+        /* Do not acknowledge failed writes as an initialized region array. */
+        s->regs[SGX_EVENT_STATUS2 / 4] &= ~SGX_STATUS2_TE_RGNHDR_INIT_COMPLETE;
+        sgx_update_irq(s);
+        return;
+    }
     if (!master && (val & 1) && (base == 0x0680 || base == 0x0684)) {
         sgx_dpm_load_free(s, bank, base == 0x0684);
+    }
+    if (base == 0x0200 && (val & 1)) {
+        if (s->ta_status == 1 || s->ta_status == 2 || s->ta_status == 4) {
+            qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: TA kick while job pending\n");
+        } else {
+            uint32_t idx = (s->regs[SGX_BIF_BANK0 / 4] >> 4) & 0xf;
+            if (idx > 7) {
+                s->ta_status = 3;
+            } else {
+                s->ta_directory = s->regs[(idx ? SGX_BIF_DIR_LIST_BASE1 +
+                                                   (idx - 1) * 4 : SGX_BIF_DIR_LIST_BASE0) / 4];
+                s->ta_pc = s->regs[(bank + 0x0238) / 4] & ~3u;
+                s->ta_status = 1;
+                s->ta_clip_count = 0;
+                sgx_schedule(s);
+            }
+        }
     }
     for (unsigned n = 0; n < ARRAY_SIZE(sgx_completions); n++) {
         uint32_t req = sgx_completions[n].req;
@@ -516,6 +655,9 @@ static bool sgx_stop(Psp2Sgx *s, SgxThread *t, const char *why, uint64_t insn)
     qemu_log_mask(LOG_UNIMP, "psp2.sgx: thread %u stopped at %u:0x%05x (%016" PRIx64 "): %s\n",
                   t->id, t->cbase, t->pc - 1, insn, why);
     t->active = 0;
+    if (s->ta_executing) {
+        s->ta_failed = true;
+    }
     return false;
 }
 
@@ -537,7 +679,7 @@ static bool sgx_get(Psp2Sgx *s, SgxThread *t, unsigned bank, unsigned num, uint3
         *v = t->pa[num & 127];
         return true;
     case B_SA:
-        *v = s->sa[num & 127];
+        *v = (s->ta_executing ? s->ta_sa : s->sa)[num & 127];
         return true;
     case B_IMM:
         *v = num;
@@ -572,7 +714,7 @@ static bool sgx_put(Psp2Sgx *s, SgxThread *t, unsigned bank, unsigned num, uint3
         t->pa[num & 127] = v;
         break;
     case B_SA:
-        s->sa[num & 127] = v;
+        (s->ta_executing ? s->ta_sa : s->sa)[num & 127] = v;
         break;
     case B_IDX1:
     case B_IDX2:
@@ -646,7 +788,31 @@ static bool sgx_vbw(Psp2Sgx *s, SgxThread *t, uint64_t i)
         return take == 0 || sgx_stop(s, t, "predicate pn", i);
     }
     if (F(i, 47, 44)) {
-        return sgx_stop(s, t, "vbw repeat", i);
+        unsigned count = F(i, 47, 44) + 1;
+        unsigned dest = F(i, 27, 21), src1 = F(i, 13, 7), src2 = F(i, 6, 0);
+        unsigned db = dest_banks[F(i, 51, 51)][F(i, 33, 32)];
+        unsigned b1 = src12_banks[F(i, 49, 49)][F(i, 31, 30)];
+        unsigned b2 = src12_banks[F(i, 48, 48)][F(i, 29, 28)];
+        uint64_t scalar = i & ~((15ULL << 44) | (1ULL << 50));
+        if (!F(i, 53, 53) || db > B_SA || b1 > B_SA ||
+            (b2 > B_SA && b2 != B_IMM) || dest + count > SGX_NREG ||
+            src1 + count > SGX_NREG || (b2 != B_IMM && src2 + count > SGX_NREG)) {
+            return sgx_stop(s, t, "vbw indexed/MOE repeat", i);
+        }
+        for (unsigned n = 0; n < count; n++) {
+            uint64_t op = (scalar & ~((127ULL << 21) | (127ULL << 7))) |
+                          ((uint64_t)(dest + n) << 21) | ((uint64_t)(src1 + n) << 7);
+            if (b2 != B_IMM) {
+                op = (op & ~127ULL) | (src2 + n);
+            }
+            if (!sgx_vbw(s, t, op)) {
+                return false;
+            }
+        }
+        if (F(i, 50, 50)) {
+            sgx_end_phase(s, t);
+        }
+        return true;
     }
     if (!sgx_get(s, t, src12_banks[F(i, 49, 49)][F(i, 31, 30)], F(i, 13, 7), &a)) {
         return sgx_stop(s, t, "vbw source 1", i);
@@ -974,6 +1140,62 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
         }
         return true;
     case 3:                             /* emit */
+        if (F(hi, 15, 14) == 0) {       /* SGX543 unified-store EMITPIX */
+            unsigned banks[3] = {
+                src0_banks[F(hi, 19, 19)][F(hi, 2, 2)],
+                src12_banks[F(hi, 17, 17)][F(lo, 31, 30)],
+                src12_banks[F(hi, 16, 16)][F(lo, 29, 28)]
+            };
+            unsigned numbers[3] = { F(lo, 20, 14), F(lo, 13, 7), F(lo, 6, 0) };
+            uint32_t words[6];
+
+            if (s->pbe_pending) {
+                return sgx_stop(s, t, "PBE command awaits pixel writeback", i);
+            }
+            for (unsigned k = 0; k < 3; k++) {
+                if (banks[k] == B_IMM) {
+                    /* Only zero immediate pairs are established by the EOR
+                     * program. Do not guess extension rules for other values. */
+                    if (numbers[k]) {
+                        return sgx_stop(s, t, "nonzero immediate PBE pair", i);
+                    }
+                    words[k * 2] = words[k * 2 + 1] = 0;
+                } else if (numbers[k] >= SGX_NREG / 2 ||
+                           !sgx_get(s, t, banks[k], numbers[k] * 2, &words[k * 2]) ||
+                           !sgx_get(s, t, banks[k], numbers[k] * 2 + 1, &words[k * 2 + 1])) {
+                    return sgx_stop(s, t, "PBE source pair", i);
+                }
+            }
+            memcpy(s->pbe_words, words, sizeof(words));
+            s->pbe_sideband = (F(hi, 23, 22) << 12) | (F(hi, 8, 3) << 6) | F(lo, 27, 22);
+            s->pbe_flags = F(lo, 21, 21) | (F(hi, 1, 0) << 1);
+            s->pbe_pending = 1;
+            TRACE(s, "SGX PBE pending words=%08x/%08x/%08x/%08x/%08x/%08x sideband=%x flags=%x\n",
+                  words[0], words[1], words[2], words[3], words[4], words[5],
+                  s->pbe_sideband, s->pbe_flags);
+            /* FREEP releases a pixel partition, not the USSE task. END is
+             * independent and ends the phase only when explicitly encoded. */
+            if (F(hi, 18, 18)) {
+                sgx_end_phase(s, t);
+            }
+            return true;
+        }
+        if (s->ta_executing && F(hi, 15, 14) == 1 && !F(hi, 12, 12)) {
+            if (!s->ta_export_words || s->ta_export_words > SGX_NREG) {
+                return sgx_stop(s, t, "invalid MTE state export size", i);
+            }
+            s->ta_state_count = s->ta_export_words;
+            memcpy(s->ta_state, t->o, s->ta_state_count * sizeof(uint32_t));
+            TRACE(s, "SGX TA EMITST words=%u header=%08x\n",
+                  s->ta_state_count, s->ta_state[0]);
+            for (unsigned n = 0; n < s->ta_state_count; n++) {
+                TRACE(s, "SGX TA state[%u]=%08x\n", n, s->ta_state[n]);
+            }
+            if (F(hi, 16, 16)) {
+                sgx_end_phase(s, t);
+            }
+            return true;
+        }
         if (F(hi, 15, 14) != 2) {
             return sgx_stop(s, t, "emit to a target other than the PDS", i);
         }
@@ -1171,7 +1393,8 @@ static void sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0,
             } else if (dest == 6) {                                 /* DOUTA */
                 pa[((out[1] >> 8) & 0xfff) % SGX_NREG] = out[0];
             } else if (dest == 3) {                                 /* DOUTD */
-                unsigned burst = out[1] & 0xff, ao = (out[1] >> 8) & 0xfff;
+                /* DMA burst size is encoded as word count minus one. */
+                unsigned burst = (out[1] & 0xff) + 1, ao = (out[1] >> 8) & 0xfff;
 
                 for (unsigned n = 0; n < burst && ao + n < SGX_NREG; n++) {
                     if (!sgx_vread(s, out[0] + 4 * n, 4, &s->sa[ao + n], "DOUTD")) {
@@ -1231,6 +1454,437 @@ static void sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0,
         }
     }
     qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: PDS program at 0x%x did not halt\n", exec);
+}
+
+/* Live TA state frontend. Vertex shader work remains pending for the host backend.
+ * A bounded state task executes real PDS/USSE control instructions. No completion
+ * event is manufactured at stream decode or when a vertex job is encountered.
+ */
+static bool sgx_ta_state(Psp2Sgx *s, uint32_t exec, uint32_t info,
+                         bool vertex, uint32_t vertex_index)
+{
+    uint32_t ds[2][64] = { { 0 } }, pa[SGX_NREG] = { 0 };
+    unsigned units = info >> 27;
+    bool secondary = !vertex && (info & (1u << 8));
+    uint32_t code = exec + units * 16;
+
+    if (units > 32) {
+        return false;
+    }
+    s->ta_export_words = (info & 0xff) * 4;
+    if (s->ta_export_words > SGX_NREG) {
+        return false;
+    }
+    for (unsigned n = 0; n < units * 4; n++) {
+        if (!sgx_vread(s, exec + n * 4, 4,
+                      &ds[(n % 4) / 2][(n / 4) * 2 + n % 2], "TA PDS data")) {
+            return false;
+        }
+    }
+    for (unsigned pc = 0; pc < 256; pc++) {
+        uint32_t w, src[4], out[4];
+        if (!sgx_vread(s, code + pc * 4, 4, &w, "TA PDS code")) {
+            return false;
+        }
+        if (w == 0xaf000000) {
+            return true;
+        }
+        unsigned inst = w >> 30, typ = (w >> 27) & 7, cc = (w >> 24) & 7;
+        if (cc != 7 && !(cc == 3 && vertex)) {
+            return false;
+        }
+        if (inst == 1 && typ == 4 && vertex) {
+            uint32_t operands[2];
+            unsigned si[2] = { (w >> 16) & 127, (w >> 8) & 127 };
+            bool reg[2] = { (w >> 23) & 1, (w >> 15) & 1 };
+            for (unsigned n = 0; n < 2; n++) {
+                if (reg[n] && si[n] / 2 != 0) {
+                    return false;
+                }
+                uint32_t value = reg[n] ? vertex_index : ds[n][si[n] / 2];
+                operands[n] = (value >> ((si[n] & 1) * 16)) & 65535;
+            }
+            ds[(w >> 6) & 1][w & 63] = operands[0] * operands[1];
+            continue;
+        }
+        /* MOVS/MOVSA datastore operands, with an explicit vertex input flag. */
+        if (inst != 0 || (typ != 0 && !(typ == 5 && vertex)) ||
+            (w & 0x00820000)) {
+            TRACE(s, "SGX TA unsupported PDS %08x at %08x\n", w, code + pc * 4);
+            return false;
+        }
+        unsigned i0 = ((w >> 18) & 31) * 2;
+        unsigned i1 = ((w >> 12) & 31) * 2;
+        src[0] = ds[0][i0]; src[1] = ds[0][i0 + 1];
+        src[2] = ds[1][i1]; src[3] = ds[1][i1 + 1];
+        for (unsigned n = 0; n < 4; n++) {
+            out[n] = src[(w >> (10 - n * 2)) & 3];
+        }
+        if (typ == 5) {
+            if ((w & 15) != 3) {
+                return false;
+            }
+            out[0] += out[2];
+        }
+        switch (w & 15) {
+        case 3: {
+            unsigned count = (out[1] & 255) + 1, offset = (out[1] >> 8) & 4095;
+            uint32_t *attrs = secondary ? s->ta_sa : pa;
+            if ((out[1] & ~0xfffffu) || offset + count > SGX_NREG) {
+                return false;
+            }
+            for (unsigned n = 0; n < count; n++) {
+                if (!sgx_vread(s, out[0] + n * 4, 4, &attrs[offset + n], "TA DMA")) {
+                    return false;
+                }
+            }
+            TRACE(s, "SGX TA DMA %s offset=%u words=%u va=%08x\n",
+                  secondary ? "SA" : "PA", offset, count, out[0]);
+            break;
+        }
+        case 6: {
+            unsigned offset = (out[1] >> 8) & 4095;
+            if (offset >= SGX_NREG) {
+                return false;
+            }
+            pa[offset] = out[0];
+            break;
+        }
+        case 5: {
+            if (vertex) {
+                if (s->ta_vertex_count == SGX_MAX_VERTICES) {
+                    return false;
+                }
+                unsigned index = s->ta_vertex_count++;
+                memcpy(s->ta_vertex_pa + index * SGX_NREG, pa, sizeof(pa));
+                memcpy(s->ta_vertex_task + index * 3, out, 3 * sizeof(uint32_t));
+                TRACE(s, "SGX TA vertex[%u] index=%u task=%08x/%08x/%08x "
+                      "pa0=%08x pa1=%08x pa2=%08x\n", index, vertex_index,
+                      out[0], out[1], out[2], pa[0], pa[1], pa[2]);
+                break;
+            }
+            SgxThread t = { .active = 1, .next_phase = -1,
+                            .cbase = out[0] & 15, .pc = (out[0] >> 4) & 0xfffff };
+            memcpy(t.pa, pa, sizeof(pa));
+            TRACE(s, "SGX TA control task base=%u pc=%x secondary=%d\n",
+                  t.cbase, t.pc, secondary);
+            for (unsigned n = 0; n < 4096 && t.active && !s->ta_failed; n++) {
+                sgx_step(s, &t);
+            }
+            if (t.active || s->ta_failed) {
+                return false;
+            }
+            break;
+        }
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
+/* Host shader RPC is synchronous: host load delays execution, not guest GPU
+ * time. Requests contain complete immutable inputs; the server only caches host
+ * shader programs and returns positions. It never writes guest memory/events.
+ */
+static bool sgx_render_io(int fd, void *buffer, size_t length, bool writing)
+{
+    uint8_t *p = buffer;
+    while (length) {
+        ssize_t n = writing ? send(fd, p, length, MSG_NOSIGNAL) : recv(fd, p, length, 0);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            return false;
+        }
+        p += n;
+        length -= n;
+    }
+    return true;
+}
+
+static bool sgx_host_vertices(Psp2Sgx *s, const char *path)
+{
+    struct sockaddr_un address = { .sun_family = AF_UNIX };
+    uint32_t task = s->ta_vertex_task[0];
+    uint32_t entry = ((s->regs[(SGX_USE_CODE_BASE0 + (task & 15) * 4) / 4] &
+                       0x3ffffff) << 6) + ((task >> 4) & 0xfffff) * 8;
+    size_t size = 20 + 1024 + s->ta_vertex_count * SGX_NREG * 4;
+    g_autofree uint8_t *request = g_malloc0(size);
+    uint8_t reply[12], positions[SGX_MAX_VERTICES * 16];
+    int fd;
+    bool ok = false;
+
+    if (strlen(path) >= sizeof(address.sun_path) || !s->ta_vertex_count) {
+        return false;
+    }
+    for (unsigned n = 1; n < s->ta_vertex_count; n++) {
+        if (memcmp(s->ta_vertex_task, s->ta_vertex_task + n * 3, 12)) {
+            return false;
+        }
+    }
+    stl_le_p(request, 0x31565853); /* SXV1 */
+    stl_le_p(request + 4, s->ta_vertex_count);
+    stl_le_p(request + 8, SGX_NREG);
+    stl_le_p(request + 12, 512);
+    stl_le_p(request + 16, 512);
+    for (unsigned n = 0; n < 128; n++) {
+        uint32_t word;
+        if (!sgx_vread(s, entry + n * 4, 4, &word, "host vertex shader")) {
+            return false;
+        }
+        stl_le_p(request + 20 + n * 4, word);
+        stl_le_p(request + 532 + n * 4, s->ta_sa[n]);
+    }
+    for (unsigned n = 0; n < s->ta_vertex_count * SGX_NREG; n++) {
+        stl_le_p(request + 1044 + n * 4, s->ta_vertex_pa[n]);
+    }
+    pstrcpy(address.sun_path, sizeof(address.sun_path), path);
+    fd = qemu_socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) < 0 ||
+        !sgx_render_io(fd, request, size, true) ||
+        !sgx_render_io(fd, reply, sizeof(reply), false) ||
+        ldl_le_p(reply) != 0x31565853) {
+        goto done;
+    }
+    if (ldl_le_p(reply + 4)) {
+        uint32_t length = ldl_le_p(reply + 8);
+        char detail[4097];
+        if (length <= 4096 && sgx_render_io(fd, detail, length, false)) {
+            detail[length] = 0;
+            qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: host shader: %s\n", detail);
+        }
+        goto done;
+    }
+    if (ldl_le_p(reply + 8) != s->ta_vertex_count * 16 ||
+        !sgx_render_io(fd, positions, s->ta_vertex_count * 16, false)) {
+        goto done;
+    }
+    for (unsigned n = 0; n < s->ta_vertex_count * 4; n++) {
+        s->ta_clip[n] = ldl_le_p(positions + n * 4);
+    }
+    s->ta_clip_count = s->ta_vertex_count;
+    TRACE(s, "SGX TA host vertex execution complete count=%u\n", s->ta_clip_count);
+    for (unsigned n = 0; n < s->ta_clip_count; n++) {
+        TRACE(s, "SGX TA clip[%u]=%08x/%08x/%08x/%08x\n", n,
+              s->ta_clip[n * 4], s->ta_clip[n * 4 + 1],
+              s->ta_clip[n * 4 + 2], s->ta_clip[n * 4 + 3]);
+    }
+    ok = true;
+done:
+    close(fd);
+    return ok;
+}
+
+static bool sgx_ta_vertices(Psp2Sgx *s, uint32_t head)
+{
+    uint32_t words[8] = { head }, va = s->ta_pc + 4;
+    unsigned count = head & 0x3fffff;
+    bool present[8] = { true, true, head & (1u << 22), head & (1u << 23),
+                       head & (1u << 24), head & (1u << 24),
+                       head & (1u << 25), head & (1u << 25) };
+    if (!count || count > SGX_MAX_VERTICES || !present[4] || present[6] ||
+        ((head >> 26) & 15) >= 8) {
+        return false;
+    }
+    for (unsigned n = 1; n < 8; n++) {
+        if (present[n]) {
+            if (!sgx_vread(s, va, 4, &words[n], "TA index descriptor")) {
+                return false;
+            }
+            va += 4;
+        }
+    }
+    s->ta_next_pc = va;
+    unsigned index_bytes = words[2] & (1u << 24) ? 4 : 2;
+    uint32_t indices = words[1] & ~(index_bytes - 1);
+    uint32_t exec = (words[4] & 0xfffffff) << 4;
+    uint32_t info = (words[5] & 31) << 27;
+    s->ta_vertex_count = 0;
+    for (unsigned n = 0; n < count; n++) {
+        uint32_t index;
+        if (!sgx_vread(s, indices + n * index_bytes, index_bytes, &index, "TA index") ||
+            !sgx_ta_state(s, exec, info, true, index)) {
+            return false;
+        }
+    }
+    return s->ta_vertex_count == count;
+}
+
+/* Reserve one global parameter page for the retained position payload. This
+ * is an opt-in allocation stage, not a complete scene or a TA completion. */
+static bool sgx_scene_allocate(Psp2Sgx *s)
+{
+    uint32_t status = s->regs[0x700 / 4], page = status & 65535;
+    uint32_t table = s->regs[0x618 / 4] & ~15u, link, next_link, next;
+    uint32_t base = s->regs[0xc90 / 4] & 0xfff00000;
+    uint8_t payload[8 + 16 * 8] = { 0 };
+    float viewport[6];
+    hwaddr pa, link_pa, next_pa;
+    unsigned length = 8 + s->ta_clip_count * 8;
+
+    if (s->scene_owned || s->ta_clip_count != 4 ||
+        s->ta_draw_state_count != 24 || s->ta_draw_state[0] != 0xdfff ||
+        page == 65535 || page == (status >> 16) ||
+        table > 0xfffc0000 ||
+        (s->regs[0x724 / 4] & 65535) == 65535 || (s->regs[0x724 / 4] >> 16) == 65535 ||
+        (s->regs[0x72c / 4] & 65535) == 65535 || (s->regs[0x72c / 4] >> 16) == 65535 ||
+        (uint64_t)base + ((uint64_t)page + 1) * 4096 > (1ULL << 32)) {
+        return false;
+    }
+    for (unsigned n = 0; n < 6; n++) {
+        memcpy(&viewport[n], &s->ta_draw_state[12 + n], 4);
+        if (!isfinite(viewport[n])) {
+            return false;
+        }
+    }
+    for (unsigned n = 0; n < s->ta_clip_count; n++) {
+        float clip[4], depth;
+        uint32_t xy[2];
+        memcpy(clip, &s->ta_clip[n * 4], sizeof(clip));
+        if (!isfinite(clip[3]) || clip[3] <= 0) {
+            return false;
+        }
+        for (unsigned k = 0; k < 3; k++) {
+            if (!isfinite(clip[k]) || fabs(clip[k]) > clip[3]) {
+                return false;
+            }
+        }
+        for (unsigned k = 0; k < 2; k++) {
+            double value = viewport[k * 2] + viewport[k * 2 + 1] *
+                           ((double)clip[k] / clip[3]);
+            double fixed = (value + 1024) * 16;
+            if (value < -1024 || value > 3071 || fixed != (uint32_t)fixed) {
+                return false;
+            }
+            xy[k] = fixed;
+        }
+        depth = viewport[4] + viewport[5] * ((double)clip[2] / clip[3]);
+        if (!isfinite(depth)) {
+            return false;
+        }
+        stl_le_p(payload + 8 + n * 8, xy[0] << 16 | xy[1]);
+        uint32_t depth_bits;
+        memcpy(&depth_bits, &depth, 4);
+        stl_le_p(payload + 12 + n * 8, depth_bits);
+    }
+    if (!sgx_vread(s, table + page * 4, 4, &link, "scene free head") ||
+        (link >> 16) != 65535) {
+        return false;
+    }
+    next = link & 65535;
+    /* Leave at least the two reserved free pages. */
+    if (next == 65535 || next == page || next == (status >> 16) ||
+        !sgx_vread(s, table + next * 4, 4, &next_link, "scene next page") ||
+        (next_link >> 16) != page || (next_link & 65535) == 65535 ||
+        (next_link & 65535) == page || (next_link & 65535) == next ||
+        !sgx_xlate(s, base + page * 4096, &pa, "scene payload") ||
+        !sgx_xlate(s, table + page * 4, &link_pa, "scene head link") ||
+        !sgx_xlate(s, table + next * 4, &next_pa, "scene next link")) {
+        return false;
+    }
+    if ((pa >> 12) == (link_pa >> 12) || (pa >> 12) == (next_pa >> 12)) {
+        return false;
+    }
+    if (address_space_write(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+                            payload, length) != MEMTX_OK) {
+        return false;
+    }
+    uint8_t detached[4], remaining[4];
+    stl_le_p(detached, 0xffffffff);
+    stl_le_p(remaining, next_link | 0xffff0000);
+    if (address_space_write(&address_space_memory, next_pa, MEMTXATTRS_UNSPECIFIED,
+                            remaining, 4) != MEMTX_OK ||
+        address_space_write(&address_space_memory, link_pa, MEMTXATTRS_UNSPECIFIED,
+                            detached, 4) != MEMTX_OK) {
+        /* Restore both links if a physical transaction failed. */
+        stl_le_p(remaining, next_link);
+        stl_le_p(detached, link);
+        address_space_write(&address_space_memory, next_pa, MEMTXATTRS_UNSPECIFIED, remaining, 4);
+        address_space_write(&address_space_memory, link_pa, MEMTXATTRS_UNSPECIFIED, detached, 4);
+        return false;
+    }
+    s->regs[0x700 / 4] = (status & 0xffff0000) | next;
+    s->regs[0x724 / 4] += 0x10001;
+    s->regs[0x72c / 4] += 0x10001;
+    s->scene_owned = 1;
+    s->scene_page = page;
+    s->scene_context = (s->regs[0x630 / 4] >> 2) & 1;
+    s->scene_directory = s->ta_directory;
+    TRACE(s, "SGX scene owns page=%04x context=%u va=%08x bytes=%u free_head=%04x; primitive stream pending\n",
+          page, s->scene_context, base + page * 4096, length, next);
+    return true;
+}
+
+static void sgx_ta_tick(Psp2Sgx *s)
+{
+    if (s->ta_status != 1) {
+        return;
+    }
+    s->ta_executing = true;
+    s->ta_failed = false;
+    for (unsigned n = 0; n < 256; n++) {
+        uint32_t head, info;
+        if (!sgx_vread(s, s->ta_pc, 4, &head, "TA stream")) {
+            break;
+        }
+        if ((head >> 30) == 0) {
+            s->ta_pc = (head & 0x3fffffff) << 2;
+            continue;
+        }
+        if ((head >> 30) == 2) {
+            /* The current scene storage holds one draw. Do not silently replace
+             * completed geometry when a stream contains another index block. */
+            if (s->ta_clip_count) {
+                TRACE(s, "SGX TA multiple draws require scene accumulation\n");
+                break;
+            }
+            if (!sgx_ta_vertices(s, head)) {
+                break;
+            }
+            const char *backend = getenv("PSP2_SGX_RENDER_SOCKET");
+            s->ta_draw_state_count = s->ta_state_count;
+            memcpy(s->ta_draw_state, s->ta_state, sizeof(s->ta_state));
+            if (backend) {
+                if (!sgx_host_vertices(s, backend)) {
+                    break;
+                }
+                s->ta_pc = s->ta_next_pc;
+                continue;
+            }
+            s->ta_status = 2;
+            TRACE(s, "SGX TA vertex pending at %08x state_words=%u\n",
+                  s->ta_pc, s->ta_state_count);
+            goto done;
+        }
+        if ((head >> 30) == 3 && s->ta_clip_count) {
+            if (getenv("PSP2_SGX_SCENE_ALLOC") && !sgx_scene_allocate(s)) {
+                TRACE(s, "SGX scene allocation rejected; no completion generated\n");
+                break;
+            }
+            s->ta_status = 4;
+            TRACE(s, "SGX TA geometry ready vertices=%u; DPM completion pending\n",
+                  s->ta_clip_count);
+            for (unsigned r = 0; r < SGX_NREG; r++) {
+                TRACE2(s, "SGX TA EDM sa[%u]=%08x\n", r, s->sa[r]);
+            }
+            goto done;
+        }
+        if ((head >> 30) != 1 || (head & (1u << 28)) ||
+            !sgx_vread(s, s->ta_pc + 4, 4, &info, "TA state") ||
+            !sgx_ta_state(s, (head & 0xfffffff) << 4, info, false, 0)) {
+            break;
+        }
+        s->ta_pc += 8;
+    }
+    s->ta_status = 3;
+    TRACE(s, "SGX TA stopped at %08x; no completion generated\n", s->ta_pc);
+done:
+    s->ta_executing = false;
 }
 
 /* ------------------------------------------------------------------ *
@@ -1294,6 +1948,7 @@ static void sgx_tick(void *opaque)
     if (s->pds_count) {
         sgx_schedule(s);
     }
+    sgx_ta_tick(s);
 }
 
 static void psp2_sgx_reset(void *opaque)
@@ -1302,6 +1957,19 @@ static void psp2_sgx_reset(void *opaque)
 
     timer_del(s->timer);
     timer_del(s->event_timer);
+    s->scene_owned = s->scene_page = s->scene_context = s->scene_directory = 0;
+    s->pbe_pending = s->pbe_sideband = s->pbe_flags = 0;
+    memset(s->pbe_words, 0, sizeof(s->pbe_words));
+    s->ta_pc = s->ta_directory = s->ta_status = s->ta_state_count = 0;
+    s->ta_executing = s->ta_failed = false;
+    s->ta_vertex_count = 0;
+    s->ta_next_pc = s->ta_clip_count = s->ta_draw_state_count = 0;
+    memset(s->ta_clip, 0, sizeof(s->ta_clip));
+    memset(s->ta_draw_state, 0, sizeof(s->ta_draw_state));
+    memset(s->ta_vertex_pa, 0, sizeof(s->ta_vertex_pa));
+    memset(s->ta_vertex_task, 0, sizeof(s->ta_vertex_task));
+    memset(s->ta_sa, 0, sizeof(s->ta_sa));
+    memset(s->ta_state, 0, sizeof(s->ta_state));
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->sa, 0, sizeof(s->sa));
     memset(s->thread, 0, sizeof(s->thread));
@@ -1365,6 +2033,39 @@ static int psp2_sgx_post_load(void *opaque, int version_id)
 {
     Psp2Sgx *s = opaque;
 
+    s->ta_executing = s->ta_failed = false;
+    if (version_id < 5) {
+        s->scene_owned = s->scene_page = s->scene_context = s->scene_directory = 0;
+    }
+    if (s->scene_owned > 1 || (s->scene_owned &&
+        (s->scene_page >= 65535 || s->scene_context > 1))) {
+        return -EINVAL;
+    }
+    if (version_id < 4) {
+        s->pbe_pending = s->pbe_sideband = s->pbe_flags = 0;
+        memset(s->pbe_words, 0, sizeof(s->pbe_words));
+    }
+    if (s->pbe_pending > 1) {
+        return -EINVAL;
+    }
+    if (version_id < 2) {
+        s->ta_pc = s->ta_directory = s->ta_status = s->ta_state_count = 0;
+        memset(s->ta_sa, 0, sizeof(s->ta_sa));
+        memset(s->ta_state, 0, sizeof(s->ta_state));
+        s->ta_vertex_count = 0;
+        memset(s->ta_vertex_pa, 0, sizeof(s->ta_vertex_pa));
+        memset(s->ta_vertex_task, 0, sizeof(s->ta_vertex_task));
+    }
+    if (version_id < 3) {
+        s->ta_next_pc = s->ta_clip_count = s->ta_draw_state_count = 0;
+        memset(s->ta_clip, 0, sizeof(s->ta_clip));
+        memset(s->ta_draw_state, 0, sizeof(s->ta_draw_state));
+    }
+    if (s->ta_status > 4 || s->ta_clip_count > SGX_MAX_VERTICES ||
+        s->ta_draw_state_count > SGX_NREG || s->ta_state_count > SGX_NREG ||
+        s->ta_vertex_count > SGX_MAX_VERTICES) {
+        return -EINVAL;
+    }
     s->irq_level = -1;
     sgx_update_irq(s);
     return s->pds_head < SGX_MAX_PDS && s->pds_count <= SGX_MAX_PDS ? 0 : -EINVAL;
@@ -1372,7 +2073,7 @@ static int psp2_sgx_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_psp2_sgx = {
     .name = "psp2.sgx",
-    .version_id = 1,
+    .version_id = 5,
     .minimum_version_id = 1,
     .post_load = psp2_sgx_post_load,
     .fields = (const VMStateField[]) {
@@ -1391,6 +2092,28 @@ static const VMStateDescription vmstate_psp2_sgx = {
         VMSTATE_UINT32(rr, Psp2Sgx),
         VMSTATE_UINT8_ARRAY_V(thread_core, Psp2Sgx, SGX_MAX_THREADS, 8),
         VMSTATE_UINT8_ARRAY_V(thread_pipe, Psp2Sgx, SGX_MAX_THREADS, 8),
+        VMSTATE_UINT32_V(ta_pc, Psp2Sgx, 2),
+        VMSTATE_UINT32_V(ta_directory, Psp2Sgx, 2),
+        VMSTATE_UINT32_V(ta_status, Psp2Sgx, 2),
+        VMSTATE_UINT32_V(ta_state_count, Psp2Sgx, 2),
+        VMSTATE_UINT32_V(ta_vertex_count, Psp2Sgx, 2),
+        VMSTATE_UINT32_V(ta_next_pc, Psp2Sgx, 3),
+        VMSTATE_UINT32_V(ta_clip_count, Psp2Sgx, 3),
+        VMSTATE_UINT32_V(ta_draw_state_count, Psp2Sgx, 3),
+        VMSTATE_UINT32_ARRAY_V(ta_clip, Psp2Sgx, SGX_MAX_VERTICES * 4, 3),
+        VMSTATE_UINT32_ARRAY_V(ta_draw_state, Psp2Sgx, SGX_NREG, 3),
+        VMSTATE_UINT32_ARRAY_V(ta_vertex_pa, Psp2Sgx, SGX_MAX_VERTICES * SGX_NREG, 2),
+        VMSTATE_UINT32_ARRAY_V(ta_vertex_task, Psp2Sgx, SGX_MAX_VERTICES * 3, 2),
+        VMSTATE_UINT32_ARRAY_V(ta_sa, Psp2Sgx, SGX_NREG, 2),
+        VMSTATE_UINT32_ARRAY_V(ta_state, Psp2Sgx, SGX_NREG, 2),
+        VMSTATE_UINT32_V(pbe_pending, Psp2Sgx, 4),
+        VMSTATE_UINT32_ARRAY_V(pbe_words, Psp2Sgx, 6, 4),
+        VMSTATE_UINT32_V(pbe_sideband, Psp2Sgx, 4),
+        VMSTATE_UINT32_V(pbe_flags, Psp2Sgx, 4),
+        VMSTATE_UINT32_V(scene_owned, Psp2Sgx, 5),
+        VMSTATE_UINT32_V(scene_page, Psp2Sgx, 5),
+        VMSTATE_UINT32_V(scene_context, Psp2Sgx, 5),
+        VMSTATE_UINT32_V(scene_directory, Psp2Sgx, 5),
         VMSTATE_TIMER_PTR(timer, Psp2Sgx),
         VMSTATE_TIMER_PTR_V(event_timer, Psp2Sgx, 8),
         VMSTATE_INT64_ARRAY_V(event_deadline, Psp2Sgx, SGX_NCORES, 8),

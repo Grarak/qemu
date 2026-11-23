@@ -124,4 +124,8 @@ uint32_t psp2_cmep_pc(DeviceState *dev);
 /* One MeP core (hw/arm/mep/mep-core.h), migrated by both the Cmep and Venezia. */
 extern const VMStateDescription vmstate_psp2_mep_cpu;
 
+bool psp2_oled_visible(void);
+/* DSI head @head's Pervasive gate, reset and PLL are set up for it to run. */
+bool psp2_pervasive_dsi_clocked(int head);
+
 #endif /* HW_ARM_PSP2_H */
