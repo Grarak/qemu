@@ -258,7 +258,8 @@ void psp2_maika_arm_write(Psp2Maika *s, hwaddr mailbox_offset,
 void psp2_maika_apply_first_loader_handoff(Psp2Maika *s,
                                             uint16_t device_type,
                                             const uint8_t *qa_flags,
-                                            uint32_t dram_size);
+                                            uint32_t dram_size,
+                                            uint32_t system_version);
 bool psp2_modexp(uint32_t *result, const uint32_t *base, uint32_t exponent,
                  const uint32_t *mod, unsigned n);
 /* Second Loader's QA flag derivation under our own root key (psp2-qaf.c). */

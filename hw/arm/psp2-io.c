@@ -3060,7 +3060,8 @@ static uint8_t *psp2_i2c_device(Psp2I2c *b, uint8_t addr)
  * big-endian value protocol.  Register 0x5d is the write-sequencer status;
  * bit 0 is hardware-owned and clears when a sequence finishes.  Audio only
  * polls for completion, so sequences complete immediately in this functional
- * model while the ordinary register file remains stateful.
+ * model while the ordinary register file remains stateful.  PSP2_CODEC_TRACE
+ * prints each register write with the guest time.
  */
 static void psp2_i2c_codec_data(Psp2I2c *b, uint32_t cmd, uint32_t n)
 {

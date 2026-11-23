@@ -90,11 +90,20 @@ uint32_t psp2_hardware_info(void)
  * installed by Second Loader and lets Sony's SKBL build the TrustZone world.
  */
 static char *skbl_prefix;
+static char *skbl_self;
 static char *skbl_auth_self;
 static char *skbl_prog_rvk;
 static char *syscon_nvs_path;
 static char *syscon_input;
 static char *syscon_touch;
+/*
+ * The booted firmware's system version, major and minor as BCD (0x03650000 for
+ * 3.65): First Loader's keyring slot 0x50e, which secure_kernel checks before it
+ * accepts the scheduler mailbox, and the KBL param's versions. skbl-self's
+ * application info carries it; fw-version overrides it.
+ */
+static uint32_t psp2_fw_version = 0x03650000;
+static bool psp2_fw_version_set;
 static char *second_loader_path;
 static char *qaf_root_path;
 static char *npdrm_rsa_root_path;
@@ -190,8 +199,8 @@ static void psp2_build_kbl_param(uint8_t *b)
     memset(b, 0, 0x200);
     stw_le_p(b + 0x00, 1);                 /* version */
     stw_le_p(b + 0x02, 0x200);             /* size */
-    stl_le_p(b + 0x04, 0x03650000);        /* fw_version */
-    stl_le_p(b + 0x08, 0x03650000);        /* minimum firmware version (IdStorage SMI leaf) */
+    stl_le_p(b + 0x04, psp2_fw_version);   /* fw_version */
+    stl_le_p(b + 0x08, psp2_fw_version);   /* minimum firmware version (IdStorage SMI leaf) */
     /* +0x20: the QA flags, which Second Loader writes here and to keyring slot 0x50A. */
     memcpy(b + 0x20, psp2_qa_flags, PSP2_QA_FLAGS_SIZE);
     b[0x2d] |= 1;                          /* debug_flags[1] bit 0: verbose boot messages */
@@ -292,7 +301,8 @@ static void psp2_second_loader_reset(void *opaque)
     psp2_tb_progress_set(true);
     if (psp2_maika_dev && cmep_firmware) {
         psp2_maika_apply_first_loader_handoff(psp2_maika_dev,
-            bswap16(psp2_dtype), psp2_qa_flags, MACHINE(opaque)->ram_size);
+            bswap16(psp2_dtype), psp2_qa_flags, MACHINE(opaque)->ram_size,
+            psp2_fw_version);
     }
     /*
      * Second Loader (3.65 at 0x00801c36, wiki "Second Loader" 4.6 and
@@ -818,42 +828,95 @@ static const ARMCPRegInfo psp2_cp_reginfo[] = {
 
 /*
  * The decrypted kernel_boot_loader.self segments, written by the Second Loader
- * stand-in on a cold boot only: a resume boot keeps the resident SKBL.
+ * stand-in on a cold boot only: a resume boot keeps the resident SKBL. The
+ * N-th loadable program header of the original SELF (skbl-self, whose headers
+ * are plaintext) places segNN; the layout differs between firmware versions
+ * (the data segment starts at 0x40057400 on 3.65, at 0x40057100 on 3.60).
  */
+#define PSP2_SKBL_PIECES 4
+
 typedef struct Psp2SkblPiece {
-    const char *suffix;
     hwaddr pa;
-    hwaddr max;
     GBytes *data;
 } Psp2SkblPiece;
 
-static Psp2SkblPiece psp2_skbl_pieces[] = {
-    { "seg00", 0x00000000, 0x00000100 },
-    { "seg01", 0x40020000, 0x00037400 },
-    { "seg02", 0x40057400, 0x00000100 },
-    { "seg03", 0x50000000, PSP2_NSBL_MAX },
-};
+static Psp2SkblPiece psp2_skbl_pieces[PSP2_SKBL_PIECES];
+static unsigned psp2_skbl_piece_count;
 
 static void psp2_read_skbl_pieces(void)
 {
-    for (unsigned i = 0; i < ARRAY_SIZE(psp2_skbl_pieces); i++) {
-        Psp2SkblPiece *piece = &psp2_skbl_pieces[i];
-        g_autofree char *path = g_strdup_printf("%s.%s", skbl_prefix, piece->suffix);
-        g_autoptr(GError) error = NULL;
-        g_autoptr(GMappedFile) file = g_mapped_file_new(path, false, &error);
+    g_autofree char *self = NULL;
+    gsize len = 0;
+    g_autoptr(GError) error = NULL;
+    uint64_t elf, phdr;
+    unsigned phnum;
 
-        if (!file || g_mapped_file_get_length(file) > piece->max) {
-            error_report("psp2: cannot load SKBL segment '%s': %s", path,
-                         error ? error->message : "too large");
+    if (!skbl_self || !g_file_get_contents(skbl_self, &self, &len, &error)) {
+        error_report("psp2: skbl needs skbl-self, the original kernel_boot_loader.self: %s",
+                     error ? error->message : "not given");
+        exit(1);
+    }
+    /* The SCE header gives the ELF header's and the program headers' offsets. */
+    elf = len >= 0x50 ? ldq_le_p(self + 0x40) : 0;
+    phdr = len >= 0x50 ? ldq_le_p(self + 0x48) : 0;
+    if (len < 0x50 || memcmp(self, "SCE\0", 4) || elf > len - 0x34 ||
+        memcmp(self + elf, "\x7f" "ELF", 4) || phdr > len) {
+        error_report("psp2: skbl-self '%s' is not a SELF with an ELF header", skbl_self);
+        exit(1);
+    }
+    /* The application info (+0x38): its version (+0x10) is the firmware's, 0x36000000000 for
+     * 3.60's SKBL. */
+    if (!psp2_fw_version_set) {
+        const uint64_t info = ldq_le_p(self + 0x38);
+
+        if (info > len - 0x18 || !(ldq_le_p(self + info + 0x10) >> 16)) {
+            error_report("psp2: skbl-self '%s' has no application info version", skbl_self);
             exit(1);
         }
+        psp2_fw_version = ldq_le_p(self + info + 0x10) >> 16;
+    }
+    phnum = lduw_le_p(self + elf + 0x2c);
+    if (phnum > (len - phdr) / 0x20) {
+        error_report("psp2: skbl-self '%s': program headers out of range", skbl_self);
+        exit(1);
+    }
+    for (unsigned i = 0; i < phnum; i++) {
+        const char *ph = self + phdr + i * 0x20;
+        const uint32_t filesz = ldl_le_p(ph + 0x10);
+        g_autofree char *path = NULL;
+        g_autoptr(GMappedFile) file = NULL;
+        Psp2SkblPiece *piece;
+
+        if (ldl_le_p(ph) != 1) {        /* PT_LOAD only */
+            continue;
+        }
+        if (psp2_skbl_piece_count == PSP2_SKBL_PIECES) {
+            error_report("psp2: skbl-self '%s' has more than %u loadable segments",
+                         skbl_self, PSP2_SKBL_PIECES);
+            exit(1);
+        }
+        piece = &psp2_skbl_pieces[psp2_skbl_piece_count];
+        path = g_strdup_printf("%s.seg%02u", skbl_prefix, psp2_skbl_piece_count);
+        file = g_mapped_file_new(path, false, &error);
+        if (!file || g_mapped_file_get_length(file) != filesz) {
+            error_report("psp2: cannot load SKBL segment '%s': %s", path,
+                         error ? error->message : "its size is not the SELF's");
+            exit(1);
+        }
+        piece->pa = ldl_le_p(ph + 0x0c);
         piece->data = g_mapped_file_get_bytes(file);
+        psp2_skbl_piece_count++;
+    }
+    if (psp2_skbl_piece_count != PSP2_SKBL_PIECES) {
+        error_report("psp2: skbl-self '%s' has %u loadable segments, not %u", skbl_self,
+                     psp2_skbl_piece_count, PSP2_SKBL_PIECES);
+        exit(1);
     }
 }
 
 static void psp2_write_skbl_pieces(void)
 {
-    for (unsigned i = 0; i < ARRAY_SIZE(psp2_skbl_pieces); i++) {
+    for (unsigned i = 0; i < psp2_skbl_piece_count; i++) {
         Psp2SkblPiece *piece = &psp2_skbl_pieces[i];
         gsize len;
         const void *data = g_bytes_get_data(piece->data, &len);
@@ -891,6 +954,10 @@ static void psp2_init(MachineState *machine)
     int n;
 
     psp2_derive_qa_flags();
+    if (skbl_prefix) {
+        /* Before the keyring handoff and the KBL param, which take the firmware's version. */
+        psp2_read_skbl_pieces();
+    }
     /*
      * The firmware's core barriers and spinlocks need TCG's psp2 rules (serialized
      * turns out of the Secure world, waiting WFEs, the SEV progress rule and an
@@ -1041,7 +1108,8 @@ static void psp2_init(MachineState *machine)
         /* HLE the state left by the unavailable on-chip MeP boot ROM before
          * entering the injected plaintext secure kernel. */
         psp2_maika_apply_first_loader_handoff(maika, bswap16(psp2_dtype),
-                                            psp2_qa_flags, machine->ram_size);
+                                            psp2_qa_flags, machine->ram_size,
+                                            psp2_fw_version);
     }
     if (!skbl_prefix) {
         psp2_secmon_connect_maika(maika);
@@ -1136,7 +1204,6 @@ static void psp2_init(MachineState *machine)
         stl_le_p(kbl_param + 0x98, rvk_pa);
         stl_le_p(kbl_param + 0x9c, rvk_size);
 
-        psp2_read_skbl_pieces();
         /* The handoff copies are written at every reset by
          * psp2_second_loader_reset, after rom_reset has restored the segments. */
         memcpy(psp2_kbl_param_template, kbl_param, sizeof(kbl_param));
@@ -1162,6 +1229,17 @@ static void psp2_set_skbl(Object *obj, const char *value, Error **errp)
 {
     g_free(skbl_prefix);
     skbl_prefix = g_strdup(value);
+}
+
+static char *psp2_get_skbl_self(Object *obj, Error **errp)
+{
+    return g_strdup(skbl_self);
+}
+
+static void psp2_set_skbl_self(Object *obj, const char *value, Error **errp)
+{
+    g_free(skbl_self);
+    skbl_self = g_strdup(value);
 }
 
 static char *psp2_get_skbl_auth_self(Object *obj, Error **errp)
@@ -1594,6 +1672,28 @@ static void psp2_set_usb_ip_bus(Object *obj, Visitor *v, const char *name,
     usb_ip_bus = value;
 }
 
+static void psp2_get_fw_version(Object *obj, Visitor *visitor,
+                                const char *name, void *opaque, Error **errp)
+{
+    visit_type_uint32(visitor, name, &psp2_fw_version, errp);
+}
+
+static void psp2_set_fw_version(Object *obj, Visitor *visitor,
+                                const char *name, void *opaque, Error **errp)
+{
+    uint32_t version;
+
+    if (!visit_type_uint32(visitor, name, &version, errp)) {
+        return;
+    }
+    if (!version) {
+        error_setg(errp, "fw-version must be the firmware's version, such as 0x03600000");
+        return;
+    }
+    psp2_fw_version = version;
+    psp2_fw_version_set = true;
+}
+
 static char *psp2_get_cmep(Object *obj, Error **errp)
 {
     return g_strdup(cmep_firmware);
@@ -1690,6 +1790,11 @@ static void psp2_machine_class_init(ObjectClass *oc, const void *data)
     mc->no_floppy = 1;
     mc->no_cdrom = 1;
 
+    object_class_property_add(oc, "fw-version", "uint32",
+        psp2_get_fw_version, psp2_set_fw_version, NULL, NULL);
+    object_class_property_set_description(oc, "fw-version",
+        "the booted firmware's system version, such as 0x03600000 (3.60), for keyring "
+        "slot 0x50e and the KBL param; by default skbl-self's, else 0x03650000");
     object_class_property_add(oc, "virtual-time-ns", "int64",
         psp2_get_virtual_time, NULL, NULL, NULL);
     object_class_property_set_description(oc, "virtual-time-ns",
@@ -1722,6 +1827,11 @@ static void psp2_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "skbl",
         "common prefix of decrypted kernel_boot_loader.self.seg00..seg03; "
         "boot Sony's ARM Secure Kernel Boot Loader from its reset vector");
+    object_class_property_add_str(oc, "skbl-self", psp2_get_skbl_self,
+                                  psp2_set_skbl_self);
+    object_class_property_set_description(oc, "skbl-self",
+        "original SLB2 kernel_boot_loader.self, whose program headers place "
+        "the decrypted segments");
     object_class_property_add_str(oc, "skbl-auth-self",
                                   psp2_get_skbl_auth_self,
                                   psp2_set_skbl_auth_self);

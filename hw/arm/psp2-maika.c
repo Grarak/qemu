@@ -1126,11 +1126,12 @@ void psp2_maika_arm_write(Psp2Maika *s, hwaddr mailbox_offset,
 void psp2_maika_apply_first_loader_handoff(Psp2Maika *s,
                                             uint16_t device_type,
                                             const uint8_t *qa_flags,
-                                            uint32_t ram_size)
+                                            uint32_t ram_size,
+                                            uint32_t system_version)
 {
     const uint32_t high_security_slots = 0x1cffee;
     const uint32_t boot_configuration = cpu_to_le32(4);
-    const uint32_t secure_system_version = cpu_to_le32(0x03650000);
+    const uint32_t secure_system_version = cpu_to_le32(system_version);
     const uint32_t dram_size = cpu_to_le32(ram_size);
 
     /*
@@ -1142,8 +1143,9 @@ void psp2_maika_apply_first_loader_handoff(Psp2Maika *s,
      * semantics and supply the missing earlier boot stage's state here.
      *
      * Slot 0x501 also contains a non-secret boot configuration word whose
-     * observable masked value must be 4, while slot 0x50e identifies the 3.65
-     * secure-system version. Slot 0x509 carries the device type as a big-endian
+     * observable masked value must be 4, while slot 0x50e identifies the
+     * secure-system version (the booted firmware's: 3.60's secure_kernel
+     * answers the scheduler 0x802f under 3.65's). Slot 0x509 carries the device type as a big-endian
      * halfword at byte 4; secure_kernel classifies it before accepting a secure
      * module. The remaining key material is deliberately not fabricated.
      */
