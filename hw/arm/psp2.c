@@ -28,6 +28,7 @@
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "exec/icount.h"
+#include "exec/tb-flush.h"
 #include "chardev/char-fe.h"
 #include "hw/core/boards.h"
 #include "hw/core/loader.h"
@@ -43,6 +44,7 @@
 #include "hw/sd/sdhci.h"
 #include "system/blockdev.h"
 #include "system/reset.h"
+#include "system/runstate.h"
 #include "system/system.h"
 #include "system/tcg.h"
 #include "qemu/timer.h"
@@ -85,6 +87,7 @@ static char *syscon_nvs_path;
 static char *syscon_input;
 static char *syscon_touch;
 bool psp2_syscon_rtc_lost;
+static char *cp_usb;
 
 /* --------------------------------------------------------------------------------------
  * kbl_param: SceBootArgs as SBL leaves it (layout: vitasdk psp2kern/kernel/kbl/kbl.h, enso_ex
@@ -111,6 +114,17 @@ static void psp2_build_kbl_param(uint8_t *b)
     stl_le_p(b + 0x04, 0x03650000);        /* fw_version */
     stl_le_p(b + 0x08, 0x03650000);        /* minimum firmware version (IdStorage SMI leaf) */
     b[0x2d] |= 1;                          /* debug_flags[1] bit 0: verbose boot messages */
+    /*
+     * DIP switch area (+0x40): Second Loader copies it from Syscon scratch pad +0xe0,
+     * where a DevKit's Communication Processor leaves it; other kits have no CP and
+     * keep it zero, so SKBL applies its fallback switches instead.  A DevKit needs the
+     * CP clock at +0x48: post_ss_mgr answers the Tool secure-clock query from it and
+     * fails with 0x800f1329 while it is zero.  The CP area carries its own DIP
+     * switches; claiming a CP without them boots in release mode.
+     */
+    if (psp2_dtype == 0x0101) {
+        psp2_cp_dipsw(b + 0x40);
+    }
     b[0x40 + (0xc4 >> 3)] |= 1 << (0xc4 & 7); /* dip switch 0xc4: UART debug output on */
     /* NSKBL selects 0x3fe00000 rather than 0x1fe00000 usable DRAM
      * through SCE_DIPSW_ENABLE_TOOL_PHYMEMPART, independently of +0x64. */
@@ -167,6 +181,61 @@ static void psp2_build_kbl_param(uint8_t *b)
     stl_le_p(b + 0xd4, PSP2_HARDWARE_INFO);
     stl_le_p(b + 0xd8, 0x00000004);        /* power info: started by the power button, no charger */
     stl_le_p(b + 0xfc, 0xcbac03aa);        /* magic */
+}
+
+bool psp2_resetting_vita_only;
+static bool psp2_vita_reset_pending;
+static bool psp2_vita_unpowered;
+
+void psp2_vita_power(bool on)
+{
+    psp2_vita_unpowered = !on;
+    psp2_vita_reset_pending = true;
+    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+}
+
+bool psp2_vita_powered(void)
+{
+    return !psp2_vita_unpowered;
+}
+
+/*
+ * A reset psp2_vita_power() asked for resets the Vita side only (the CP board
+ * passes it by); any other reset, such as system_reset, is the whole DevKit
+ * powering up, with the Vita on.  Without power the Vita's cores stay off.
+ */
+static void psp2_machine_reset(MachineState *machine, ResetType type)
+{
+    CPUState *cs;
+
+    psp2_resetting_vita_only = psp2_vita_reset_pending && type == RESET_TYPE_COLD;
+    psp2_vita_reset_pending = false;
+    if (!psp2_resetting_vita_only) {
+        psp2_vita_unpowered = false;
+    }
+    if (psp2_resetting_vita_only && psp2_vita_unpowered) {
+        /*
+         * Without power the DRAM loses its contents (a suspend keeps it in
+         * self-refresh and never gets here).  Left over, the SKBL corelock
+         * word at 0x40057404 still reads held on the next cold boot, and
+         * cores 1-3 wait on it forever.
+         */
+        memset(memory_region_get_ram_ptr(machine->ram), 0,
+               memory_region_size(machine->ram));
+        queue_tb_flush(first_cpu);
+    }
+    qemu_devices_reset(type);
+    psp2_resetting_vita_only = false;
+    if (psp2_vita_unpowered) {
+        CPU_FOREACH(cs) {
+            if (cs->cpu_index < PSP2_NCPUS) {
+                /* as arm_set_cpu_power_state(): arm_cpu_has_work() asserts the pair */
+                ARM_CPU(cs)->power_state = PSCI_OFF;
+                ARM_CPU(cs)->env.halt_reason = HALT_PSCI;
+                cs->halted = 1;
+            }
+        }
+    }
 }
 
 static void psp2_cpu_reset(void *opaque)
@@ -274,6 +343,7 @@ static void psp2_init(MachineState *machine)
     MemoryRegion *spad32 = g_new(MemoryRegion, 1);
     MemoryRegion *spad128 = g_new(MemoryRegion, 1);
     DeviceState *mpcore, *dev;
+    DeviceState *debug_sdio[2];
     qemu_irq pic[PSP2_GIC_EXT_IRQS];
     uint8_t kbl_param[0x200];
     int n;
@@ -357,10 +427,12 @@ static void psp2_init(MachineState *machine)
     create_unimplemented_device("psp2.mmio", PSP2_MMIO_BASE, PSP2_MMIO_SIZE);
 
     psp2_add_secmon(sysmem);
-    psp2_add_io(sysmem, pic, syscon_nvs_path);
+    psp2_add_io(sysmem, pic, syscon_nvs_path, syscon_input, syscon_touch,
+                psp2_dtype == 0x0101);
     psp2_add_udcs(sysmem, pic);
     psp2_add_lpddr(sysmem);
-    psp2_add_debug_sdio(sysmem);
+    /* With the CP board below, the board hosts the debug SDIO cards. */
+    psp2_add_debug_sdio(sysmem, pic, drive_get(IF_SD, 0, 3) != NULL, debug_sdio);
     psp2_add_dmacs(sysmem, pic);
     psp2_add_display(sysmem, pic);
     psp2_add_sgx(sysmem, pic);
@@ -415,6 +487,35 @@ static void psp2_init(MachineState *machine)
     psp2_add_msif(sysmem, PSP2_IRQ(pic, PSP2_IRQ_MSIF_INS),
                   PSP2_IRQ(pic, PSP2_IRQ_MSIF_SMSHC),
                   drive_get(IF_SD, 0, 2));
+
+    /*
+     * The DevKit communication processor board, when the fourth SD drive holds
+     * its eMMC (tools/mkcpemmc.py).  Its UARTs take the serial ports after the
+     * Vita's.
+     */
+    if (drive_get(IF_SD, 0, 3)) {
+        Chardev *cp_uart[3];
+        DeviceState *cp;
+
+        if (machine->smp.max_cpus <= PSP2_NCPUS) {
+            error_report("psp2: the CP board's CPU needs -smp %d,maxcpus=%d",
+                         PSP2_NCPUS, PSP2_NCPUS + 1);
+            exit(1);
+        }
+        for (n = 0; n < ARRAY_SIZE(cp_uart); n++) {
+            cp_uart[n] = serial_hd(PSP2_NUARTS + n);
+        }
+        if (cp_usb && !qemu_chr_find(cp_usb)) {
+            error_report("psp2: cp-usb names no chardev '%s'", cp_usb);
+            exit(1);
+        }
+        /* UART2 is the board's line to Ernie; its serial port only logs it. */
+        cp_uart[2] = psp2_syscon_cp_link(cp_uart[2]);
+        cp = psp2_add_cp(drive_get(IF_SD, 0, 3), cp_uart, debug_sdio,
+                         cp_usb ? qemu_chr_find(cp_usb) : NULL);
+        psp2_syscon_cp_wire(cp);
+    }
+
 
     /* Boot state */
     psp2_build_kbl_param(kbl_param);
@@ -642,6 +743,17 @@ static void psp2_set_syscon_touch(Object *obj, const char *value, Error **errp)
     syscon_touch = g_strdup(value);
 }
 
+static char *psp2_get_cp_usb(Object *obj, Error **errp)
+{
+    return g_strdup(cp_usb);
+}
+
+static void psp2_set_cp_usb(Object *obj, const char *value, Error **errp)
+{
+    g_free(cp_usb);
+    cp_usb = g_strdup(value);
+}
+
 static char *psp2_get_cmep(Object *obj, Error **errp)
 {
     return g_strdup(cmep_firmware);
@@ -724,8 +836,10 @@ static void psp2_machine_class_init(ObjectClass *oc, const void *data)
 
     mc->desc = "PlayStation Vita (4x Cortex-A9, boots the non-secure kernel boot loader)";
     mc->init = psp2_init;
+    mc->reset = psp2_machine_reset;
     mc->min_cpus = PSP2_NCPUS;
-    mc->max_cpus = PSP2_NCPUS;
+    /* The DevKit CP board's CPU needs one TCG thread more: -smp 4,maxcpus=5 */
+    mc->max_cpus = PSP2_NCPUS + 2;
     mc->default_cpus = PSP2_NCPUS;
     mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a9");
     mc->valid_cpu_types = valid_cpu_types;
@@ -803,6 +917,10 @@ static void psp2_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "syscon-rtc-lost",
         "power on with the Syscon's battery-backed date lost, as a console whose "
         "backup ran flat: the firmware then runs its first-boot setup");
+    object_class_property_add_str(oc, "cp-usb", psp2_get_cp_usb, psp2_set_cp_usb);
+    object_class_property_set_description(oc, "cp-usb",
+        "chardev id for the PC at the far end of the DevKit CP board's USB cable: an "
+        "HLE USB host enumerates the board's gadget and carries its bulk endpoints");
 }
 
 static const TypeInfo psp2_machine_type = {

@@ -4114,6 +4114,386 @@ static void robin_class_init(ObjectClass *klass, const void *data)
     sc->get_cmd_line = robin_get_cmd_line;
 }
 
+/*
+ * The SDIO card of a PSP2 debug SDIO controller (hw/arm/psp2-debug-sdio.c),
+ * which the DevKit CP board's SDIA or SDIB host enumerates.
+ *
+ * Function 1 is the controller's window, reached through the "function"
+ * region.  The Vita writes the card's CIS into that window, the common tuples
+ * at +0x400 and function 1's at +0x480, and sets bit 0 of +0x040 when it is
+ * done.  The card's own CCCR and FBR are in no firmware: the values below are
+ * what the CP's MMC core reads (mmc_attach_sdio, sdio_irq_thread), with no
+ * high speed, block mode or low-speed flags, and CIS pointers into the Vita's
+ * tuples.
+ */
+#define DSDIO_CARD_RCA          1
+#define DSDIO_CARD_CIS          0x1000      /* the function window's +0x400 */
+#define DSDIO_CARD_CIS_END      0x1100
+#define DSDIO_CARD_FUNC_CIS     0x1080      /* +0x480 */
+#define DSDIO_FN_READY          0x040
+#define DSDIO_FN_CIS            0x400
+#define DSDIO_FN_CIS_OCR        0x496       /* TPLFE_OCR of function 1 */
+#define DSDIO_FN_SIZE           0x10000
+#define DSDIO_R5_FUNCTION       (1 << 9)
+
+typedef struct Psp2DebugSdioCardState {
+    SDState parent_obj;
+
+    MemoryRegion *function;
+    AddressSpace as;
+    qemu_irq sdio_irq;
+    bool function_irq;
+
+    bool initialized;
+    uint8_t io_enable;
+    uint8_t int_enable;
+    uint8_t bus_interface;
+    uint16_t block_size[2];
+
+    uint8_t xfer_func;
+    uint32_t xfer_addr;
+    uint32_t xfer_remaining;
+    bool xfer_increment;
+    bool xfer_write;
+} Psp2DebugSdioCardState;
+
+OBJECT_DECLARE_SIMPLE_TYPE(Psp2DebugSdioCardState, PSP2_DEBUG_SDIO_CARD)
+
+static uint8_t dsdio_card_fn_read(Psp2DebugSdioCardState *s, uint32_t addr)
+{
+    uint8_t value = 0;
+
+    address_space_read(&s->as, addr, MEMTXATTRS_UNSPECIFIED, &value, 1);
+    return value;
+}
+
+static void dsdio_card_fn_write(Psp2DebugSdioCardState *s, uint32_t addr,
+                                uint8_t value)
+{
+    address_space_write(&s->as, addr, MEMTXATTRS_UNSPECIFIED, &value, 1);
+}
+
+static bool dsdio_card_ready(Psp2DebugSdioCardState *s)
+{
+    return dsdio_card_fn_read(s, DSDIO_FN_READY) & 1;
+}
+
+static void dsdio_card_update_irq(Psp2DebugSdioCardState *s)
+{
+    /* IENM and IEN1 */
+    qemu_set_irq(s->sdio_irq, s->function_irq && (s->int_enable & 3) == 3);
+}
+
+static void dsdio_card_reset_io(Psp2DebugSdioCardState *s)
+{
+    s->initialized = false;
+    s->io_enable = 0;
+    s->int_enable = 0;
+    s->bus_interface = 0;
+    s->block_size[0] = 0;
+    s->block_size[1] = 0;
+    s->xfer_remaining = 0;
+    dsdio_card_update_irq(s);
+}
+
+static uint8_t dsdio_card_read_reg(Psp2DebugSdioCardState *s, unsigned func,
+                                   uint32_t addr)
+{
+    if (func == 1) {
+        return addr < DSDIO_FN_SIZE ? dsdio_card_fn_read(s, addr) : 0;
+    }
+    switch (addr) {
+    case 0x00:
+        return 0x32;                            /* CCCR 1.20, SDIO 2.00 */
+    case 0x02:
+        return s->io_enable;
+    case 0x03:
+        return dsdio_card_ready(s) ? s->io_enable : 0;
+    case 0x04:
+        return s->int_enable;
+    case 0x05:
+        return s->function_irq ? 2 : 0;
+    case 0x07:
+        return s->bus_interface;
+    case 0x09 ... 0x0b:
+        return DSDIO_CARD_CIS >> ((addr - 0x09) * 8);
+    case 0x10 ... 0x11:
+        return s->block_size[0] >> ((addr - 0x10) * 8);
+    case 0x109 ... 0x10b:
+        return DSDIO_CARD_FUNC_CIS >> ((addr - 0x109) * 8);
+    case 0x110 ... 0x111:
+        return s->block_size[1] >> ((addr - 0x110) * 8);
+    case DSDIO_CARD_CIS ... DSDIO_CARD_CIS_END - 1:
+        return dsdio_card_fn_read(s, DSDIO_FN_CIS + addr - DSDIO_CARD_CIS);
+    }
+    return 0;
+}
+
+static void dsdio_card_write_reg(Psp2DebugSdioCardState *s, unsigned func,
+                                 uint32_t addr, uint8_t value)
+{
+    if (func == 1) {
+        if (addr < DSDIO_FN_SIZE) {
+            dsdio_card_fn_write(s, addr, value);
+        }
+        return;
+    }
+    switch (addr) {
+    case 0x02:
+        s->io_enable = value & 2;
+        break;
+    case 0x04:
+        s->int_enable = value & 3;
+        dsdio_card_update_irq(s);
+        break;
+    case 0x06:
+        if (value & 8) {
+            dsdio_card_reset_io(s);             /* RES */
+        } else if ((value & 7) && (value & 7) == s->xfer_func) {
+            s->xfer_remaining = 0;              /* ASx */
+        }
+        break;
+    case 0x07:
+        s->bus_interface = value & 0x83;
+        break;
+    case 0x10 ... 0x11:
+        s->block_size[0] = deposit32(s->block_size[0], (addr - 0x10) * 8, 8, value);
+        break;
+    case 0x110 ... 0x111:
+        s->block_size[1] = deposit32(s->block_size[1], (addr - 0x110) * 8, 8, value);
+        break;
+    }
+}
+
+static size_t dsdio_card_do_command(SDState *sd, SDRequest *req,
+                                    uint8_t *resp, size_t respsz)
+{
+    Psp2DebugSdioCardState *s = PSP2_DEBUG_SDIO_CARD(sd);
+    uint32_t arg = req->arg;
+    unsigned func = extract32(arg, 28, 3);
+    uint32_t addr = extract32(arg, 9, 17);
+    uint32_t value, count;
+    uint8_t ocr[4];
+
+    if (respsz < 4) {
+        return 0;
+    }
+    if (req->cmd == 0) {
+        dsdio_card_reset_io(s);
+        return 0;
+    }
+    /*
+     * The card answers once the Vita has written its CIS, and not at all
+     * while the Vita is off (its controller resets with it).  Linux's presence
+     * check is a CMD52, so the silence removes the card and closes dfcpm's
+     * target connections, which a power-on waits for.
+     */
+    if (!dsdio_card_ready(s)) {
+        s->initialized = false;
+        return 0;
+    }
+    switch (req->cmd) {
+    case 5:
+        address_space_read(&s->as, DSDIO_FN_CIS_OCR, MEMTXATTRS_UNSPECIFIED,
+                           ocr, sizeof(ocr));
+        s->initialized = true;
+        stl_be_p(resp, BIT(31) | 1 << 28 | (ldl_le_p(ocr) & 0xffffff));
+        return 4;
+    case 3:
+        if (!s->initialized) {
+            return 0;
+        }
+        stl_be_p(resp, DSDIO_CARD_RCA << 16);
+        return 4;
+    case 7:
+        if (arg >> 16 != DSDIO_CARD_RCA) {
+            return 0;
+        }
+        stl_be_p(resp, 0);
+        return 4;
+    case 52:
+        if (func > 1) {
+            stl_be_p(resp, DSDIO_R5_FUNCTION);
+            return 4;
+        }
+        if (arg & BIT(31)) {
+            dsdio_card_write_reg(s, func, addr, arg);
+            value = arg & BIT(27) ? dsdio_card_read_reg(s, func, addr) : arg & 0xff;
+        } else {
+            value = dsdio_card_read_reg(s, func, addr);
+        }
+        stl_be_p(resp, value);
+        return 4;
+    case 53:
+        if (func > 1) {
+            stl_be_p(resp, DSDIO_R5_FUNCTION);
+            return 4;
+        }
+        count = extract32(arg, 0, 9);
+        if (arg & BIT(27)) {
+            count = (count ?: 512) * (s->block_size[func] ?: 512);
+        } else {
+            count = count ?: 512;
+        }
+        s->xfer_func = func;
+        s->xfer_addr = addr;
+        s->xfer_remaining = count;
+        s->xfer_increment = arg & BIT(26);
+        s->xfer_write = arg & BIT(31);
+        stl_be_p(resp, 0);
+        return 4;
+    }
+    return 0;
+}
+
+static size_t dsdio_card_write_data(SDState *sd, const void *buf, size_t len)
+{
+    Psp2DebugSdioCardState *s = PSP2_DEBUG_SDIO_CARD(sd);
+    const uint8_t *data = buf;
+    size_t n = MIN(len, s->xfer_remaining);
+    size_t i;
+
+    if (!n || !s->xfer_write) {
+        return len;
+    }
+    if (s->xfer_func == 1 && s->xfer_increment) {
+        address_space_write(&s->as, s->xfer_addr, MEMTXATTRS_UNSPECIFIED, data, n);
+        s->xfer_addr += n;
+    } else {
+        for (i = 0; i < n; i++) {
+            dsdio_card_write_reg(s, s->xfer_func, s->xfer_addr, data[i]);
+            s->xfer_addr += s->xfer_increment;
+        }
+    }
+    s->xfer_remaining -= n;
+    return n;
+}
+
+static size_t dsdio_card_read_data(SDState *sd, void *buf, size_t len)
+{
+    Psp2DebugSdioCardState *s = PSP2_DEBUG_SDIO_CARD(sd);
+    uint8_t *data = buf;
+    size_t n = MIN(len, s->xfer_remaining);
+    size_t i;
+
+    if (!n || s->xfer_write) {
+        memset(buf, 0xff, len);
+        return len;
+    }
+    if (s->xfer_func == 1 && s->xfer_increment) {
+        address_space_read(&s->as, s->xfer_addr, MEMTXATTRS_UNSPECIFIED, data, n);
+        s->xfer_addr += n;
+    } else {
+        for (i = 0; i < n; i++) {
+            data[i] = dsdio_card_read_reg(s, s->xfer_func, s->xfer_addr);
+            s->xfer_addr += s->xfer_increment;
+        }
+    }
+    s->xfer_remaining -= n;
+    return n;
+}
+
+static bool dsdio_card_receive_ready(SDState *sd)
+{
+    Psp2DebugSdioCardState *s = PSP2_DEBUG_SDIO_CARD(sd);
+
+    return s->xfer_write && s->xfer_remaining;
+}
+
+static bool dsdio_card_data_ready(SDState *sd)
+{
+    Psp2DebugSdioCardState *s = PSP2_DEBUG_SDIO_CARD(sd);
+
+    return !s->xfer_write && s->xfer_remaining;
+}
+
+static bool dsdio_card_inserted(SDState *sd)
+{
+    return true;
+}
+
+static bool dsdio_card_readonly(SDState *sd)
+{
+    return false;
+}
+
+static void dsdio_card_set_function_irq(void *opaque, int n, int level)
+{
+    Psp2DebugSdioCardState *s = opaque;
+
+    s->function_irq = level;
+    dsdio_card_update_irq(s);
+}
+
+static void dsdio_card_reset(DeviceState *dev)
+{
+    dsdio_card_reset_io(PSP2_DEBUG_SDIO_CARD(dev));
+}
+
+static void dsdio_card_realize(DeviceState *dev, Error **errp)
+{
+    Psp2DebugSdioCardState *s = PSP2_DEBUG_SDIO_CARD(dev);
+
+    if (!s->function) {
+        error_setg(errp, "psp2-debug-sdio-card: no function region linked");
+        return;
+    }
+    address_space_init(&s->as, s->function, "psp2-debug-sdio-card");
+}
+
+static void dsdio_card_instance_init(Object *obj)
+{
+    Psp2DebugSdioCardState *s = PSP2_DEBUG_SDIO_CARD(obj);
+
+    qdev_init_gpio_in_named(DEVICE(obj), dsdio_card_set_function_irq,
+                            "function-irq", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->sdio_irq, "sdio-irq", 1);
+}
+
+static const VMStateDescription vmstate_dsdio_card = {
+    .name = "psp2-debug-sdio-card",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(function_irq, Psp2DebugSdioCardState),
+        VMSTATE_BOOL(initialized, Psp2DebugSdioCardState),
+        VMSTATE_UINT8(io_enable, Psp2DebugSdioCardState),
+        VMSTATE_UINT8(int_enable, Psp2DebugSdioCardState),
+        VMSTATE_UINT8(bus_interface, Psp2DebugSdioCardState),
+        VMSTATE_UINT16_ARRAY(block_size, Psp2DebugSdioCardState, 2),
+        VMSTATE_UINT8(xfer_func, Psp2DebugSdioCardState),
+        VMSTATE_UINT32(xfer_addr, Psp2DebugSdioCardState),
+        VMSTATE_UINT32(xfer_remaining, Psp2DebugSdioCardState),
+        VMSTATE_BOOL(xfer_increment, Psp2DebugSdioCardState),
+        VMSTATE_BOOL(xfer_write, Psp2DebugSdioCardState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const Property dsdio_card_properties[] = {
+    DEFINE_PROP_LINK("function", Psp2DebugSdioCardState, function,
+                     TYPE_MEMORY_REGION, MemoryRegion *),
+};
+
+static void dsdio_card_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    SDCardClass *sc = SDMMC_COMMON_CLASS(klass);
+
+    dc->desc = "PSP2 debug SDIO controller's SDIO card";
+    dc->vmsd = &vmstate_dsdio_card;
+    dc->realize = dsdio_card_realize;
+    device_class_set_props(dc, dsdio_card_properties);
+    device_class_set_legacy_reset(dc, dsdio_card_reset);
+    sc->do_command = dsdio_card_do_command;
+    sc->write_data = dsdio_card_write_data;
+    sc->read_data = dsdio_card_read_data;
+    sc->receive_ready = dsdio_card_receive_ready;
+    sc->data_ready = dsdio_card_data_ready;
+    sc->get_inserted = dsdio_card_inserted;
+    sc->get_readonly = dsdio_card_readonly;
+}
+
 static const TypeInfo sd_types[] = {
     {
         .name           = TYPE_SDMMC_COMMON,
@@ -4145,6 +4525,13 @@ static const TypeInfo sd_types[] = {
         .parent         = TYPE_SDMMC_COMMON,
         .instance_size  = sizeof(Psp2RobinState),
         .class_init     = robin_class_init,
+    },
+    {
+        .name           = TYPE_PSP2_DEBUG_SDIO_CARD,
+        .parent         = TYPE_SDMMC_COMMON,
+        .instance_size  = sizeof(Psp2DebugSdioCardState),
+        .instance_init  = dsdio_card_instance_init,
+        .class_init     = dsdio_card_class_init,
     },
 };
 

@@ -79,11 +79,29 @@ bool psp2_gpu_in_reset(void);
 void psp2_add_secmon(MemoryRegion *sysmem);
 /* Long-range and word timers; unit 5 of the long-range block is the system time. */
 void psp2_add_timers(MemoryRegion *sysmem, qemu_irq *pic);
-/* SPI0..2 with the Syscon MCU and the OLED panel, GPIO0/1, and the pervasive registers. */
-void psp2_add_debug_sdio(MemoryRegion *sysmem);
+/*
+ * The debug SDIO controllers at 0xE5800000 and 0xE5810000 (psp2-debug-sdio.c),
+ * returned in @units.  With @cp_link the DevKit CP board hosts their SDIO
+ * cards; without it a capture sink consumes what the Vita transmits.
+ */
+void psp2_add_debug_sdio(MemoryRegion *sysmem, qemu_irq *pic, bool cp_link,
+                         DeviceState **units);
 void psp2_add_lpddr(MemoryRegion *sysmem);
-void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic,
-                 const char *syscon_nvs_path);
+/*
+ * SPI0..2 with the Syscon MCU and the OLED panel, GPIO0/1, and the pervasive registers.
+ * has_cp:a DevKit Communication Processor left psp2_cp_dipsw() in the Syscon scratch pad.
+ * syscon_input: the machine's syscon-input button schedule, or NULL.
+ * syscon_touch: the machine's syscon-touch front panel contact schedule, or NULL.
+ */
+void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic, const char *syscon_nvs_path,
+                 const char *syscon_input, const char *syscon_touch, bool has_cp);
+/*
+ * DevKit Communication Processor DIP switch area: CP clock, CP version and board ID,
+ * ASLR seed, then the SceDIPSW words for switches 0x80-0xff.  Second Loader copies it
+ * from Syscon scratch pad +0xe0 into key ring slot 0x510 and kbl_param +0x40.
+ */
+#define PSP2_CP_DIPSW_SIZE 0x20
+void psp2_cp_dipsw(uint8_t *out);
 /* Memory-card presence feeds ScePervasive2 and SceMsif's insertion input. */
 void psp2_io_set_msif_present(bool present);
 /* Pervasive's MSIF reset and clock gate determine whether transactions run. */
@@ -148,6 +166,40 @@ void psp2_io_set_venezia(DeviceState *dev);
 void psp2_add_sgx(MemoryRegion *sysmem, qemu_irq *pic);
 bool psp2_cmep_is_running(DeviceState *dev);
 uint32_t psp2_cmep_pc(DeviceState *dev);
+/*
+ * The DevKit communication processor board (psp2-cp.c), booting from its own
+ * eMMC, with UART0-2 on @uart and the SDIO cards of the debug SDIO controllers
+ * @debug_sdio[0] and [1] on its SDIA and SDIB hosts.  With @usb, an HLE USB
+ * host at the far end of the board's USB cable carries the gadget's bulk
+ * endpoints to and from that chardev.
+ */
+DeviceState *psp2_add_cp(DriveInfo *emmc, Chardev **uart, DeviceState **debug_sdio,
+                         Chardev *usb);
+/* GIO pin @pin of the CP board: the input the board drives, and where its output goes. */
+qemu_irq psp2_cp_gio_input(DeviceState *cp, unsigned pin);
+void psp2_cp_gio_output(DeviceState *cp, unsigned pin, qemu_irq irq);
+/* CP GIO pins wired to the Vita side */
+#define PSP2_CP_GIO_VITA_RESET          49      /* F0021: low resets Ernie */
+#define PSP2_CP_GIO_VITA_POWER_SENSE    50      /* F0006: high while the Vita is on */
+#define PSP2_CP_GIO_VITA_POWER_KEY      75      /* F0023: a high pulse powers the Vita on */
+
+/*
+ * A DevKit's CP board has its own supply: the Vita's resets and power cuts go
+ * through psp2_vita_power(), which resets the Vita side only.  While such a
+ * reset runs, psp2_resetting_vita_only is set and the CP board skips it.
+ * psp2_vita_power(false) leaves the Vita's cores held off until
+ * psp2_vita_power(true) starts them from reset.
+ */
+extern bool psp2_resetting_vita_only;
+void psp2_vita_power(bool on);
+bool psp2_vita_powered(void);
+/*
+ * Ernie's UART to the CP board (psp2-io.c): the chardev that stands for the CP
+ * UART2's far end, copying what crosses to @tap if it is set, and the CP pins
+ * it answers to.
+ */
+Chardev *psp2_syscon_cp_link(Chardev *tap);
+void psp2_syscon_cp_wire(DeviceState *cp);
 
 /* One MeP core (hw/arm/mep/mep-core.h), migrated by both the Cmep and Venezia. */
 extern const VMStateDescription vmstate_psp2_mep_cpu;

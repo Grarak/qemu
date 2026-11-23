@@ -664,6 +664,17 @@ typedef struct Psp2Syscon {
     int cursor_x;
     int cursor_y;
     bool cursor_defined;
+    /*
+     * The DevKit's CP board (psp2_syscon_cp_link): the power sense it reads on
+     * GIO50, which only follows the SoC once dfcpm has sent its first command
+     * (psp2_syscon_cp_arm), and the reset line from its GIO49.
+     */
+    qemu_irq cp_sense;
+    bool cp_sense_armed;
+    bool cp_sense_level;
+    QEMUTimer *cp_sense_timer;
+    bool cp_reset_high;
+    bool cp_reset_asserted;
 } Psp2Syscon;
 
 typedef struct Psp2SysconInput {
@@ -1057,7 +1068,7 @@ static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
         timer_del(sc->reset_timer);
         sc->wakeup_factor = 0xff14;
         sc->soc_off = false;
-        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+        psp2_vita_power(true);
         return 0;
     case 0x1082:    /* read non-volatile storage: offset, length */
         return psp2_syscon_read_store(sc->nvs, sizeof(sc->nvs),
@@ -1215,8 +1226,348 @@ static const VMStateDescription vmstate_psp2_syscon = {
     }
 };
 
-static void psp2_add_syscon(Psp2Spi *spi, Psp2Gpio *gpio,
-                            const char *nvs_path)
+/*
+ * Cold-boot time of the battery-backed Syscon and CP clocks: 2017-03-17 06:22:36, the
+ * 3.65 NSKBL build stamp (JST) taken as UTC, so cold boots are deterministic.
+ */
+#define PSP2_COLD_BOOT_UNIX_TIME 1489731756u
+
+/*
+ * HLE: the DevKit Communication Processor is not emulated, and its DIP switches are
+ * settings kept on the CP rather than firmware.  Supply the area a PDEL-100x CP leaves
+ * in the Syscon scratch pad (psdevwiki KBL Param and CP Update): CP version 1.3.0.1,
+ * which PUP 3.100-3.680 installs, board ID 4 (GCP-002), and the documented
+ * development-mode switch words.  SKBL still recomputes its debug switches.
+ */
+void psp2_cp_dipsw(uint8_t *out)
+{
+    /* syscon-rtc-lost: the CP's own clock is unset too, or the Vita takes its date from it. */
+    const uint32_t clock = psp2_syscon_rtc_lost ? 0 : PSP2_COLD_BOOT_UNIX_TIME;
+
+    memset(out, 0, PSP2_CP_DIPSW_SIZE);
+    stl_le_p(out + 0x00, clock);                    /* CP clock */
+    stw_le_p(out + 0x04, 0x1301);                   /* CP version */
+    stw_le_p(out + 0x06, 4);                        /* CP board ID */
+    stl_le_p(out + 0x08, clock);                    /* CP clock, duplicate */
+    /* +0x0c ASLR seed: Second Loader randomises it; zero as documented on a DEM-300xH */
+    stl_le_p(out + 0x10, 0x80000001); /* SDK: 0x80 memory_size_switch, 0x9f development_mode */
+    stl_le_p(out + 0x18, 0x001453e7); /* debug control, development mode */
+    stl_le_p(out + 0x1c, 0x20000010); /* system control, development mode */
+}
+
+/* ------------------------------------------------------------------ *
+ * Ernie's UART to the DevKit's CP board
+ *
+ * dfcpm drives the Vita's power through Ernie over the CP's ttyS2 (38400 8N1):
+ * commands in uppercase hex, {cmd lo, cmd hi, 0, data length in characters
+ * (u16), data, checksum (u16)}, CR LF; the reply has the same shape with
+ * cmd | 0x8000 and a status byte in place of the 0.  Ernie's firmware for this port is not dumped: the commands answer
+ * as dfcpm needs them to, 0x205 and 0x206 after the public 0x105 and 0x106.
+ * Besides the UART the board has three pins on the Vita side: the power sense
+ * it reads (GIO50), Ernie's reset (GIO49) and a power key (GIO75).
+ * ------------------------------------------------------------------ */
+
+#define TYPE_CHARDEV_PSP2_ERNIE_CP "chardev-psp2-ernie-cp"
+OBJECT_DECLARE_SIMPLE_TYPE(Psp2ErnieCp, CHARDEV_PSP2_ERNIE_CP)
+
+struct Psp2ErnieCp {
+    Chardev parent;
+    Chardev *tap;               /* the serial port UART2 logged to before */
+    char line[0x120];
+    unsigned line_len;
+    GString *reply;             /* hex text on its way to the CP, one character per tick */
+    unsigned reply_pos;
+    QEMUTimer *pace;
+};
+
+/* 38400 baud, 10 bits a character */
+#define ERNIE_CP_CHAR_NS    (NANOSECONDS_PER_SECOND / 3840)
+
+static void psp2_syscon_cp_sense(Psp2Syscon *sc)
+{
+    bool level = sc->cp_sense_armed && psp2_vita_powered() && !sc->soc_off;
+
+    if (sc->cp_sense && level != sc->cp_sense_level) {
+        sc->cp_sense_level = level;
+        qemu_set_irq(sc->cp_sense, level);
+    }
+}
+
+static void psp2_syscon_cp_sense_timer(void *opaque)
+{
+    psp2_syscon_cp_sense(opaque);
+}
+
+/*
+ * dfcpm assumes the Vita is off when it starts and takes the first power-sense
+ * edge as "on"; it never reads the level on board ID 4.
+ * A DevKit's CP boots first and powers the Vita on.  Here the Vita runs from
+ * the start, so the sense stays low until dfcpm, whose SIGIO handler is in
+ * place before it sends anything, sends its first command, and rises 200 ms
+ * later.
+ */
+static void psp2_syscon_cp_arm(Psp2Syscon *sc)
+{
+    if (!sc->cp_sense_armed) {
+        sc->cp_sense_armed = true;
+        timer_mod(sc->cp_sense_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 200 * SCALE_MS);
+    }
+}
+
+static void psp2_syscon_cp_power_off(Psp2Syscon *sc, const char *why)
+{
+    if (!psp2_vita_powered()) {
+        return;
+    }
+    timer_del(sc->reset_timer);
+    sc->wakeup_factor = 0xff14;
+    sc->soc_off = true;
+    psp2_vita_power(false);
+    psp2_syscon_cp_sense(sc);
+}
+
+/* Like the power button: a cold boot, or the resume of a suspended SoC. */
+static void psp2_syscon_cp_power_on(Psp2Syscon *sc, const char *why)
+{
+    if (psp2_vita_powered() && !sc->soc_off) {
+        return;
+    }
+    sc->soc_off = false;
+    psp2_vita_power(true);
+    psp2_syscon_cp_sense(sc);
+}
+
+/* 0x206 as the public 0x106: 0x04 off, 0x08 suspended, 0x20 on */
+static uint16_t psp2_syscon_cp_state(Psp2Syscon *sc)
+{
+    if (!psp2_vita_powered() || (sc->soc_off && sc->wakeup_factor != 0xff80)) {
+        return 0x04;
+    }
+    return sc->soc_off ? 0x08 : 0x20;
+}
+
+/* Runs one command; returns the reply's data length. */
+static unsigned psp2_syscon_cp_command(Psp2Syscon *sc, uint16_t cmd, const uint8_t *data,
+                                       unsigned len, uint8_t *out)
+{
+    switch (cmd) {
+    case 0x201:     /* hardware info, and a word dfcpm does not use */
+        stl_le_p(out, PSP2_HARDWARE_INFO);
+        stl_le_p(out + 4, 0);
+        return 8;
+    case 0x203:     /* ahead of 0x210 and 0x211 */
+        return 0;
+    case 0x205:     /* power: 00 off, 02 on */
+        if (len >= 1 && data[0] == 0) {
+            psp2_syscon_cp_power_off(sc, "0x205 00");
+        } else if (len >= 1 && data[0] == 2) {
+            psp2_syscon_cp_power_on(sc, "0x205 02");
+        }
+        return 0;
+    case 0x206:
+        stw_le_p(out, psp2_syscon_cp_state(sc));
+        return 2;
+    case 0x210:     /* the DIP switch area, scratch pad +0xE0 */
+        memcpy(out, sc->scratch + 0xe0, PSP2_CP_DIPSW_SIZE);
+        return PSP2_CP_DIPSW_SIZE;
+    case 0x211:
+        /*
+         * dfcpm's bootparam push.  Not applied: its CP clock comes from the RTC
+         * behind the board microcontroller, which is not modelled, and the Vita
+         * takes its date from that clock.
+         */
+        return 0;
+    }
+    qemu_log_mask(LOG_UNIMP, "psp2.syscon: CP command 0x%04x\n", cmd);
+    return 0;
+}
+
+static void psp2_ernie_cp_pace(void *opaque)
+{
+    Psp2ErnieCp *link = opaque;
+    Chardev *chr = CHARDEV(link);
+
+    if (link->reply_pos >= link->reply->len) {
+        g_string_truncate(link->reply, 0);
+        link->reply_pos = 0;
+        return;
+    }
+    if (qemu_chr_be_can_write(chr) > 0) {
+        qemu_chr_be_write(chr, (const uint8_t *)link->reply->str + link->reply_pos, 1);
+        link->reply_pos++;
+    }
+    timer_mod(link->pace, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ERNIE_CP_CHAR_NS);
+}
+
+static void psp2_ernie_cp_line(Psp2ErnieCp *link)
+{
+    Psp2Syscon *sc = psp2_syscon_live;
+    uint8_t frame[0x90], out[0x60], reply[0x70];
+    unsigned n = 0, i, len, out_len, sum, start;
+    uint16_t cmd;
+
+    if (link->line_len % 2 || link->line_len / 2 > sizeof(frame)) {
+        return;
+    }
+    for (i = 0; i < link->line_len; i += 2) {
+        int hi = g_ascii_xdigit_value(link->line[i]);
+        int lo = g_ascii_xdigit_value(link->line[i + 1]);
+
+        if (hi < 0 || lo < 0) {
+            return;
+        }
+        frame[n++] = hi << 4 | lo;
+    }
+    if (n < 7 || !sc) {
+        return;
+    }
+    cmd = lduw_le_p(frame);
+    len = MIN(lduw_le_p(frame + 3) / 2, n - 7);
+    psp2_syscon_cp_arm(sc);
+    out_len = psp2_syscon_cp_command(sc, cmd, frame + 5, len, out);
+
+    stw_le_p(reply, cmd | 0x8000);
+    reply[2] = 0;
+    stw_le_p(reply + 3, out_len * 2);
+    memcpy(reply + 5, out, out_len);
+    for (sum = 0, i = 0; i < 5 + out_len; i++) {
+        sum += reply[i];
+    }
+    stw_le_p(reply + 5 + out_len, ~sum);
+    start = link->reply->len;
+    for (i = 0; i < 7 + out_len; i++) {
+        g_string_append_printf(link->reply, "%02X", reply[i]);
+    }
+    g_string_append(link->reply, "\r\n");
+    if (link->tap) {
+        qemu_chr_write_all(link->tap, (const uint8_t *)link->reply->str + start,
+                           link->reply->len - start);
+    }
+    if (!timer_pending(link->pace)) {
+        timer_mod(link->pace, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ERNIE_CP_CHAR_NS);
+    }
+}
+
+static int psp2_ernie_cp_write(Chardev *chr, const uint8_t *buf, int len)
+{
+    Psp2ErnieCp *link = CHARDEV_PSP2_ERNIE_CP(chr);
+    int i;
+
+    if (link->tap) {
+        qemu_chr_write_all(link->tap, buf, len);
+    }
+    for (i = 0; i < len; i++) {
+        if (buf[i] == '\r' || buf[i] == '\n') {
+            if (link->line_len) {
+                psp2_ernie_cp_line(link);
+            }
+            link->line_len = 0;
+        } else if (link->line_len < sizeof(link->line)) {
+            link->line[link->line_len++] = buf[i];
+        }
+    }
+    return len;
+}
+
+static void psp2_ernie_cp_init(Object *obj)
+{
+    Psp2ErnieCp *link = CHARDEV_PSP2_ERNIE_CP(obj);
+
+    link->reply = g_string_new(NULL);
+    link->pace = timer_new_ns(QEMU_CLOCK_VIRTUAL, psp2_ernie_cp_pace, link);
+}
+
+static void psp2_ernie_cp_class_init(ObjectClass *oc, const void *data)
+{
+    ChardevClass *cc = CHARDEV_CLASS(oc);
+
+    cc->chr_write = psp2_ernie_cp_write;
+}
+
+static const TypeInfo psp2_ernie_cp_type = {
+    .name = TYPE_CHARDEV_PSP2_ERNIE_CP,
+    .parent = TYPE_CHARDEV,
+    .instance_size = sizeof(Psp2ErnieCp),
+    .instance_init = psp2_ernie_cp_init,
+    .class_init = psp2_ernie_cp_class_init,
+};
+
+static void psp2_ernie_cp_register(void)
+{
+    type_register_static(&psp2_ernie_cp_type);
+}
+
+type_init(psp2_ernie_cp_register)
+
+Chardev *psp2_syscon_cp_link(Chardev *tap)
+{
+    Chardev *chr = qemu_chardev_new("psp2-ernie-cp", TYPE_CHARDEV_PSP2_ERNIE_CP, NULL,
+                                    NULL, &error_fatal);
+
+    CHARDEV_PSP2_ERNIE_CP(chr)->tap = tap;
+    return chr;
+}
+
+/*
+ * GIO49 (F0021): dfcpm's reset holds it low for 700 ms (0x0000f838) and the
+ * Vita is off afterwards.  **Inference:** it resets Ernie,
+ * which cuts the SoC's power and waits for a power-on.  A pin that was never
+ * driven high is the board coming up, not a reset.
+ */
+static void psp2_syscon_cp_reset_line(void *opaque, int n, int level)
+{
+    Psp2Syscon *sc = opaque;
+
+    if (level) {
+        sc->cp_reset_high = true;
+        sc->cp_reset_asserted = false;
+        return;
+    }
+    if (!sc->cp_reset_high || sc->cp_reset_asserted) {
+        return;
+    }
+    sc->cp_reset_asserted = true;
+    psp2_syscon_cp_power_off(sc, "reset");
+}
+
+/* GIO75 (F0023): a 100 ms high pulse, dfcpm's power-on by pin */
+static void psp2_syscon_cp_power_key(void *opaque, int n, int level)
+{
+    if (level) {
+        psp2_syscon_cp_power_on(opaque, "power key");
+    }
+}
+
+/* The DevKit powering up: dfcpm starts again, so wait for its first command. */
+static void psp2_syscon_cp_reset(void *opaque)
+{
+    Psp2Syscon *sc = opaque;
+
+    if (!psp2_resetting_vita_only) {
+        timer_del(sc->cp_sense_timer);
+        sc->cp_sense_armed = false;
+        sc->cp_sense_level = false;
+        sc->cp_reset_high = false;
+        sc->cp_reset_asserted = false;
+    }
+}
+
+void psp2_syscon_cp_wire(DeviceState *cp)
+{
+    Psp2Syscon *sc = psp2_syscon_live;
+
+    sc->cp_sense = psp2_cp_gio_input(cp, PSP2_CP_GIO_VITA_POWER_SENSE);
+    sc->cp_sense_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, psp2_syscon_cp_sense_timer, sc);
+    psp2_cp_gio_output(cp, PSP2_CP_GIO_VITA_RESET,
+                       qemu_allocate_irq(psp2_syscon_cp_reset_line, sc, 0));
+    psp2_cp_gio_output(cp, PSP2_CP_GIO_VITA_POWER_KEY,
+                       qemu_allocate_irq(psp2_syscon_cp_power_key, sc, 0));
+    qemu_register_reset(psp2_syscon_cp_reset, sc);
+}
+
+static void psp2_add_syscon(Psp2Spi *spi, Psp2Gpio *gpio, const char *nvs_path,
+                            const char *input, const char *touch, bool has_cp)
 {
     Psp2Syscon *sc = g_new0(Psp2Syscon, 1);
     g_autofree char *contents = NULL;
@@ -1225,6 +1576,22 @@ static void psp2_add_syscon(Psp2Spi *spi, Psp2Gpio *gpio,
     sc->spi = spi;
     sc->gpio = gpio;
     gpio->mask[0] &= ~(1u << PSP2_GPIO_SYSCON_IN);
+
+    /*
+     * Battery-backed scratch pad state; Ernie's firmware is not dumped.  SceRtc reads
+     * eight bytes at +0x10 and takes the low 40 bits as microseconds since 0001-01-01
+     * divided by 2^19.  All zero leaves SceRtc uninitialised (0x80251002).  SceRtc
+     * advances the stored time with system time.  syscon-rtc-lost leaves it zero, the
+     * state of a console whose backup ran flat, and the shell then asks for the date.
+     */
+    if (!psp2_syscon_rtc_lost) {
+        stq_le_p(sc->scratch + 0x10,
+                 (PSP2_COLD_BOOT_UNIX_TIME + UINT64_C(62135596800)) * 1000000 >> 19);
+    }
+    if (has_cp) {
+        psp2_cp_dipsw(sc->scratch + 0xe0);
+    }
+
     memset(sc->nvs, 0xff, sizeof(sc->nvs));
     if (nvs_path) {
         g_autoptr(GError) error = NULL;
@@ -2082,8 +2449,8 @@ static void psp2_add_i2c(MemoryRegion *sysmem, int unit, qemu_irq *pic)
     memory_region_add_subregion_overlap(sysmem, PSP2_I2C_BASE + unit * 0x10000, &b->iomem, 1);
 }
 
-void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic,
-                 const char *syscon_nvs_path)
+void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic, const char *syscon_nvs_path,
+                 const char *syscon_input, const char *syscon_touch, bool has_cp)
 {
     static const int gpio0_irqs[PSP2_GPIO_GATES] = { 248, 249, 250, 251, 252 };
     static const int gpio1_irqs[PSP2_GPIO_GATES] = { 253, 254, 49, 50, 51 };
@@ -2099,7 +2466,7 @@ void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic,
     }
     gpio0 = psp2_add_gpio(sysmem, 0, PSP2_GPIO0_BASE, pic, gpio0_irqs);
     psp2_add_gpio(sysmem, 1, PSP2_GPIO1_BASE, pic, gpio1_irqs);
-    psp2_add_syscon(spi[0], gpio0, syscon_nvs_path);
+    psp2_add_syscon(spi[0], gpio0, syscon_nvs_path, syscon_input, syscon_touch, has_cp);
     psp2_add_pervasive(sysmem, pic);
 }
 

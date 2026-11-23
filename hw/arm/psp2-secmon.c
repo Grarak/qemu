@@ -402,7 +402,11 @@ static void psp2_secmon_gic_setup(void)
     }
     address_space_stl_le(&address_space_memory, PSP2_GICD_CTLR, 0x3, sec, NULL);
     CPU_FOREACH(cs) {
-        psp2_secmon->gic_setup_queued[cs->cpu_index & (PSP2_NCPUS - 1)] = true;
+        /* The DevKit CP board's CPU follows the Vita's and has no GIC. */
+        if (cs->cpu_index >= PSP2_NCPUS) {
+            continue;
+        }
+        psp2_secmon->gic_setup_queued[cs->cpu_index] = true;
         async_run_on_cpu(cs, psp2_secmon_gic_cpu_setup,
                          RUN_ON_CPU_HOST_ULONG(psp2_secmon->work_epoch));
     }
@@ -701,7 +705,7 @@ static int psp2_secmon_post_load(void *opaque, int version_id)
         }
     }
     CPU_FOREACH(cs) {
-        if (s->gic_setup_queued[cs->cpu_index & (PSP2_NCPUS - 1)]) {
+        if (cs->cpu_index < PSP2_NCPUS && s->gic_setup_queued[cs->cpu_index]) {
             async_run_on_cpu(cs, psp2_secmon_gic_cpu_setup,
                              RUN_ON_CPU_HOST_ULONG(s->work_epoch));
         }
