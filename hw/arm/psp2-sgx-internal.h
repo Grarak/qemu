@@ -281,6 +281,7 @@ typedef struct Psp2Sgx {
     int trace;
     int64_t trace_after_ns;
     bool state_trace;
+    bool regtrace;                  /* PSP2_SGX_REGTRACE */
     bool event_log;             /* PSP2_SGX_EVENTLOG: one line per microkernel event, guest time */
     Psp2SgxVulkan *renderer;    /* host rendering, NULL when disabled; not guest state */
     int64_t next_trace_ns;      /* diagnostic only, not guest state */

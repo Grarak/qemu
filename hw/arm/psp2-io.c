@@ -2792,6 +2792,194 @@ typedef struct Psp2I2c {
     uint16_t codec[PSP2_CODEC_REGS];
 } Psp2I2c;
 
+/*
+ * ADV7533 DSI-to-HDMI bridge on bus 1 (the DevKit's and the PS TV's HDMI port), only with
+ * the machine's hdmi property on: without a TV the DevKit's SceHdmi finds nothing and gives
+ * up. The chip has no firmware; this is its
+ * register behaviour as the Linux adv7511/adv7533 driver and vita-libbaremetal's hdmi.c use
+ * it, with a TV always connected:
+ *   - main map at 0x7A (7-bit 0x3d); the CEC/DSI map at main[0xE1], the EDID map at
+ *     main[0x43] and the packet map at main[0x45] (8-bit addresses);
+ *   - main 0x42 reads hot plug (bit 6) and monitor sense (bit 5, while powered up);
+ *     0x9E reads the input PLL locked (bit 4) and 0x3E the detected VIC (4, 720p) while the
+ *     bridge is powered up (0x41 bit 6 clear);
+ *   - 0x96/0x97 are write-one-to-clear interrupts: powering up raises hot plug, monitor
+ *     sense and EDID ready (0x96 bits 7, 6, 2), enabling HDCP (0xAF bit 7) raises BKSV ready
+ *     (0x97 bit 6) with a BKSV of twenty ones at 0xBF..0xC3;
+ *   - the EDID map holds one EDID 1.3 block with a 1280x720p60 detailed timing.
+ */
+#define PSP2_ADV_MAIN       0x3d
+/*
+ * The IDs SceHdmi accepts (hdmi.skprx 0x8100586C): main 0x00 = 0x14, CEC
+ * 0x00..0x02 = 75 33 01 or 75 33 03. The DevKit's bridge reads 0x14.
+ */
+#define PSP2_ADV_REVISION   0x14
+#define PSP2_ADV_CEC_ID0    0x75
+#define PSP2_ADV_CEC_ID1    0x33
+#define PSP2_ADV_CEC_ID2    0x01
+
+enum { PSP2_ADV_MAP_MAIN, PSP2_ADV_MAP_CEC, PSP2_ADV_MAP_EDID, PSP2_ADV_MAP_PACKET,
+       PSP2_ADV_MAPS };
+
+static const uint8_t psp2_adv_edid[128] = {
+    0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x45, 0xb5, 0x33, 0x75,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x24, 0x01, 0x03, 0x80, 0x10, 0x09, 0x78,
+    0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x1d, 0x00, 0x72, 0x51, 0xd0,
+    0x1e, 0x20, 0x6e, 0x28, 0x55, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e,
+    0x00, 0x00, 0x00, 0xfc, 0x00, 0x51, 0x45, 0x4d, 0x55, 0x20, 0x48, 0x44,
+    0x4d, 0x49, 0x0a, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18,
+};
+
+typedef struct Psp2Adv7533 {
+    bool present;
+    bool int_pending;
+    uint8_t map[PSP2_ADV_MAPS][256];
+    Psp2Gpio *gpio;                     /* INT on GPIO0 port 13 (SceHdmiIntr) */
+} Psp2Adv7533;
+
+#define PSP2_ADV_INT_PORT   13
+
+static Psp2Adv7533 psp2_adv;
+bool psp2_hdmi_connected;
+
+/*
+ * The INT pin: any interrupt in 0x96/0x97 that 0x94/0x95 enable. SceHdmi takes it on
+ * GPIO0 port 13 and reads and clears 0x96/0x97 in its handler; an edge is sent when the
+ * pin becomes active.
+ */
+static void psp2_adv_update_int(void)
+{
+    const uint8_t *m = psp2_adv.map[PSP2_ADV_MAP_MAIN];
+    bool pending = (m[0x96] & m[0x94]) || (m[0x97] & m[0x95]);
+
+    if (pending && !psp2_adv.int_pending && psp2_adv.gpio) {
+        psp2_gpio_input_event_all_gates(psp2_adv.gpio, PSP2_ADV_INT_PORT, false);
+    }
+    psp2_adv.int_pending = pending;
+}
+
+static void psp2_adv_init(void)
+{
+    uint8_t *m = psp2_adv.map[PSP2_ADV_MAP_MAIN];
+
+    psp2_adv.present = psp2_hdmi_connected;
+    m[0x00] = PSP2_ADV_REVISION;
+    m[0x41] = 0x50;                     /* powered down */
+    m[0x43] = 0x7e;                     /* EDID map */
+    m[0x45] = 0x70;                     /* packet map */
+    m[0xe1] = 0x78;                     /* CEC map, reset value */
+    m[0xf5] = 0x75;                     /* chip id: ADV7533 */
+    m[0xf6] = 0x33;
+    psp2_adv.map[PSP2_ADV_MAP_CEC][0x00] = PSP2_ADV_CEC_ID0;
+    psp2_adv.map[PSP2_ADV_MAP_CEC][0x01] = PSP2_ADV_CEC_ID1;
+    psp2_adv.map[PSP2_ADV_MAP_CEC][0x02] = PSP2_ADV_CEC_ID2;
+    memcpy(psp2_adv.map[PSP2_ADV_MAP_EDID], psp2_adv_edid, sizeof(psp2_adv_edid));
+}
+
+/* Which map answers at the 7-bit address, or -1. */
+static int psp2_adv_map(uint8_t addr)
+{
+    const uint8_t *m = psp2_adv.map[PSP2_ADV_MAP_MAIN];
+
+    if (!psp2_adv.present) {
+        return -1;
+    }
+    if (addr == PSP2_ADV_MAIN) {
+        return PSP2_ADV_MAP_MAIN;
+    }
+    if (addr == m[0xe1] >> 1) {
+        return PSP2_ADV_MAP_CEC;
+    }
+    if (addr == m[0x43] >> 1) {
+        return PSP2_ADV_MAP_EDID;
+    }
+    if (addr == m[0x45] >> 1) {
+        return PSP2_ADV_MAP_PACKET;
+    }
+    return -1;
+}
+
+static bool psp2_adv_powered(void)
+{
+    return !(psp2_adv.map[PSP2_ADV_MAP_MAIN][0x41] & 0x40);
+}
+
+static uint8_t psp2_adv_read(int map, uint8_t reg)
+{
+    uint8_t v = psp2_adv.map[map][reg];
+
+    if (map == PSP2_ADV_MAP_MAIN) {
+        switch (reg) {
+        case 0x42:
+            v = (v & ~0x60) | 0x40 | (psp2_adv_powered() ? 0x20 : 0);
+            break;
+        case 0x9e:
+            v = (v & ~0x10) | (psp2_adv_powered() ? 0x10 : 0);
+            break;
+        case 0x3e:
+            v = psp2_adv_powered() ? 4 << 2 : 0;
+            break;
+        }
+    }
+    return v;
+}
+
+static void psp2_adv_write(int map, uint8_t reg, uint8_t v)
+{
+    uint8_t *m = psp2_adv.map[PSP2_ADV_MAP_MAIN];
+
+    if (map != PSP2_ADV_MAP_MAIN) {
+        if (map != PSP2_ADV_MAP_EDID) {
+            psp2_adv.map[map][reg] = v;
+        }
+        return;
+    }
+    switch (reg) {
+    case 0x00: case 0xf5: case 0xf6:    /* read-only ids */
+        return;
+    case 0x96: case 0x97:               /* interrupts: write one to clear */
+        m[reg] &= ~v;
+        psp2_adv_update_int();
+        return;
+    case 0x94: case 0x95:               /* interrupt enables */
+        m[reg] = v;
+        psp2_adv_update_int();
+        return;
+    case 0x41:
+        m[reg] = v;
+        if (psp2_adv_powered()) {
+            m[0x96] |= 0x80 | 0x40 | 0x04;
+            psp2_adv_update_int();
+        }
+        return;
+    case 0xc9:                          /* bit 4: read the EDID again */
+        m[reg] = v;
+        if ((v & 0x10) && psp2_adv_powered()) {
+            m[0x96] |= 0x04;            /* EDID ready */
+            psp2_adv_update_int();
+        }
+        return;
+    case 0xaf:
+        m[reg] = v;
+        if (v & 0x80) {
+            static const uint8_t bksv[5] = { 0xff, 0xff, 0x0f, 0x00, 0x00 };
+
+            memcpy(&m[0xbf], bksv, sizeof(bksv));
+            m[0x97] |= 0x40;
+            psp2_adv_update_int();
+        }
+        return;
+    default:
+        m[reg] = v;
+        return;
+    }
+}
+
 /* The register file of the device at `addr`, or NULL if nothing is there. */
 static uint8_t *psp2_i2c_device(Psp2I2c *b, uint8_t addr)
 {
@@ -2853,6 +3041,27 @@ static void psp2_i2c_data(Psp2I2c *b, uint32_t cmd)
                       "psp2.i2c%d: codec %s %u byte(s) at reg 0x%04x\n",
                       b->bus, (cmd & PSP2_I2C_READ) ? "read" : "write", n,
                       b->codec_index);
+        return;
+    }
+    if (b->bus == 1 && psp2_adv_map(addr) >= 0) {
+        int map = psp2_adv_map(addr);
+
+        if (cmd & PSP2_I2C_READ) {
+            b->rx_head = b->rx_count = 0;
+            for (i = 0; i < n; i++) {
+                b->rx[b->rx_count++] = psp2_adv_read(map, *idx + i);
+            }
+            *idx += n;
+        } else {
+            for (i = 0; i < n && i < (uint32_t)b->tx_count; i++) {
+                if (i == 0) {
+                    *idx = b->tx[0];
+                } else {
+                    psp2_adv_write(map, *idx + i - 1, b->tx[i]);
+                }
+            }
+        }
+        b->tx_count = 0;
         return;
     }
     dev = psp2_i2c_device(b, addr);
@@ -3014,6 +3223,10 @@ static void psp2_add_i2c(MemoryRegion *sysmem, int unit, qemu_irq *pic)
      * spread-spectrum support, so 0x2f is the lowest value that satisfies both.
      */
     b->clockgen[0x80] = 0x2f;
+    if (unit == 1) {
+        /* not in the snapshot: an opt-in device, and old snapshots lack it */
+        psp2_adv_init();
+    }
     /* WM8962-compatible reset value: customer id 0, chip revision 2. */
     b->codec[0x01] = 0x049f;
     b->codec[PSP2_CODEC_WSEQ_STATUS] = 0;
@@ -3114,6 +3327,7 @@ void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic, const char *syscon_nvs_pat
     }
     gpio0 = psp2_add_gpio(sysmem, 0, PSP2_GPIO0_BASE, pic, gpio0_irqs);
     psp2_gpio0 = gpio0;
+    psp2_adv.gpio = gpio0;
     psp2_add_gpio(sysmem, 1, PSP2_GPIO1_BASE, pic, gpio1_irqs);
     psp2_add_syscon(spi[0], gpio0, syscon_nvs_path, syscon_input, syscon_touch, has_cp);
     psp2_add_pervasive(sysmem, pic, sub_memory);

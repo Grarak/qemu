@@ -19,6 +19,7 @@
  * PSP2_SGX_TRACE=1 prints task, memory, register and periodic runnable-thread state.
  * Level 2 additionally prints each PDS and USSE instruction.
  * PSP2_SGX_STATE_TRACE=1 prints only one compact state sample per guest second.
+ * PSP2_SGX_REGTRACE=1 prints every register write alone ("SGXREG ns=.. host|usse off = val").
  * PSP2_SGX_EVENTLOG=1 prints one line per microkernel event (host kick, queued and run PDS
  * events, TA start, tick and finish, ISP kick, render finished) stamped with guest time.
  * PSP2_SGX_SLICE=N overrides the USSE instructions a tick may run, for experiments.
@@ -717,7 +718,6 @@ void sgx_reg_write(Psp2Sgx *s, uint32_t off, uint32_t val, bool host)
     uint32_t base = off & 0x3fff, bank = off & ~0x3fffu;
     bool master = bank == 0x4000;
 
-    TRACE(s, "SGX      REG WR 0x%05x = 0x%x (%s)\n", off, val, host ? "host" : "usse");
     /*
      * EVENT_STATUS and EVENT_STATUS2 latch: a write sets bits and only the HOST_CLEAR
      * registers clear them. The microkernel raises SW_EVENT with a plain store while
@@ -1751,11 +1751,6 @@ void psp2_add_sgx(MemoryRegion *sysmem, qemu_irq *pic)
     Psp2Sgx *s = g_new0(Psp2Sgx, 1);
 
     s->irq = pic[0x34 - 32];
-    s->trace = getenv("PSP2_SGX_TRACE") ? atoi(getenv("PSP2_SGX_TRACE")) : 0;
-    s->trace_after_ns = getenv("PSP2_SGX_TRACE_AFTER") ?
-        strtoll(getenv("PSP2_SGX_TRACE_AFTER"), NULL, 0) * NANOSECONDS_PER_SECOND : 0;
-    s->state_trace = getenv("PSP2_SGX_STATE_TRACE") != NULL;
-    s->event_log = getenv("PSP2_SGX_EVENTLOG") != NULL;
     sgx_vertex_cache_init(s);
     s->renderer = psp2_sgx_vulkan_new();
     memory_listener_register(&sgx_ram_listener, &address_space_memory);

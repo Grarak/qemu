@@ -63,6 +63,7 @@ static bool psp2_dsi_enabled;
 
 typedef struct Psp2Dsi {
     MemoryRegion iomem;
+    int unit;                               /* 0: OLED head, 1: HDMI head (no scanout) */
     qemu_irq irq;
     QEMUTimer *frame;
     uint32_t regs[0x1000 / 4];              /* regs[0]: the last +0x000 write */
@@ -88,7 +89,14 @@ static void psp2_dsi_frame(void *opaque)
     if (!d->regs[0]) {
         return;
     }
-    psp2_iftu_vsync();
+    if (d->unit == 0) {
+        psp2_dsi_enabled = psp2_dsi_streaming(d);
+    }
+    if (psp2_dsi_streaming(d)) {
+        d->status |= 2;
+        psp2_dsi_update_irq(d);
+        psp2_iftu_vsync(d->unit);
+    }
     timer_mod(d->frame, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + PSP2_DSI_FRAME_NS);
 }
 
@@ -106,6 +114,11 @@ static uint64_t psp2_dsi_read_reg(Psp2Dsi *d, hwaddr addr)
     }
 }
 
+static uint64_t psp2_dsi_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return psp2_dsi_read_reg(opaque, addr);
+}
+
 static void psp2_dsi_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
 {
     Psp2Dsi *d = opaque;
@@ -113,12 +126,18 @@ static void psp2_dsi_write(void *opaque, hwaddr addr, uint64_t value, unsigned s
     switch (addr) {
     case 0x000:
         d->regs[0] = value;
-        psp2_dsi_enabled = value != 0;
+        if (d->unit == 0) {
+            psp2_dsi_enabled = value != 0 && psp2_dsi_streaming(d);
+        }
+        trace_psp2_dsi_control(d->unit, value, psp2_dsi_streaming(d),
+                                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
         if (value) {
             timer_mod(d->frame, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + PSP2_DSI_FRAME_NS);
         } else {
             timer_del(d->frame);
-            psp2_iftu_display_off();
+            if (d->unit == 0) {
+                psp2_iftu_display_off();
+            }
         }
         return;
     case 0x050:
@@ -179,7 +198,9 @@ static const VMStateDescription vmstate_psp2_dsi = {
 static int psp2_dsi_post_load(void *opaque, int version_id)
 {
     Psp2Dsi *d = opaque;
-    psp2_dsi_enabled = d->regs[0] != 0;
+    if (d->unit == 0) {
+        psp2_dsi_enabled = psp2_dsi_streaming(d);
+    }
     psp2_dsi_update_irq(d);
     return 0;
 }
@@ -189,21 +210,32 @@ static void psp2_dsi_reset(void *opaque)
     Psp2Dsi *d = opaque;
     memset(d->regs, 0, sizeof(d->regs));
     d->status = d->mask = 0;
-    psp2_dsi_enabled = false;
+    if (d->unit == 0) {
+        psp2_dsi_enabled = false;
+    }
     timer_del(d->frame);
     psp2_dsi_update_irq(d);
 }
 
-static void psp2_add_dsi(MemoryRegion *sysmem, qemu_irq irq)
+/*
+ * DSI1 (0xE5060000, GIC IRQ 210) is the HDMI head: the same block, enabled by SceDisplay's
+ * display 1 once SceHdmi has a sink; its frames raise the interrupt but scan nothing out.
+ */
+#define PSP2_DSI1_BASE      0xE5060000
+
+static void psp2_add_dsi(MemoryRegion *sysmem, int unit, qemu_irq irq)
 {
     Psp2Dsi *d = g_new0(Psp2Dsi, 1);
 
+    d->unit = unit;
     d->irq = irq;
     qemu_register_reset(psp2_dsi_reset, d);
     d->frame = timer_new_ns(QEMU_CLOCK_VIRTUAL, psp2_dsi_frame, d);
-    vmstate_register(NULL, 0, &vmstate_psp2_dsi, d);
-    memory_region_init_io(&d->iomem, NULL, &psp2_dsi_ops, d, "psp2.dsi0", 0x1000);
-    memory_region_add_subregion_overlap(sysmem, PSP2_DSI0_BASE, &d->iomem, 1);
+    vmstate_register(NULL, unit, &vmstate_psp2_dsi, d);
+    memory_region_init_io(&d->iomem, NULL, &psp2_dsi_ops, d, unit ? "psp2.dsi1" : "psp2.dsi0",
+                          0x1000);
+    memory_region_add_subregion_overlap(sysmem, unit ? PSP2_DSI1_BASE : PSP2_DSI0_BASE,
+                                        &d->iomem, 1);
 }
 
 /* --------------------------------------------------------------------------------------
@@ -804,5 +836,6 @@ void psp2_add_display(MemoryRegion *sysmem, qemu_irq *pic)
     psp2_add_iftu(sysmem, 0, 0xE5020000, PSP2_IRQ(pic, 204), PSP2_IRQ(pic, 205));
     psp2_add_iftu(sysmem, 1, 0xE5030000, PSP2_IRQ(pic, 206), PSP2_IRQ(pic, 207));
     psp2_add_iftu2(sysmem, PSP2_IRQ(pic, 255));
-    psp2_add_dsi(sysmem, PSP2_IRQ(pic, PSP2_DSI0_IRQ));
+    psp2_add_dsi(sysmem, 0, PSP2_IRQ(pic, PSP2_DSI0_IRQ));
+    psp2_add_dsi(sysmem, 1, PSP2_IRQ(pic, 210));
 }
