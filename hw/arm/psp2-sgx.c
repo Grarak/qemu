@@ -67,6 +67,7 @@ bool sgx_xlate(Psp2Sgx *s, uint32_t va, hwaddr *pa, const char *what)
 {
     uint32_t idx = s->regs[SGX_BIF_BANK0 / 4] & 0xf;
     uint32_t dir, pde, pte, page_shift, pt_entries, pt_index;
+    hwaddr pde_pa, pte_pa;
 
     if (s->ta_executing) {
         dir = s->ta_directory;
@@ -79,20 +80,28 @@ bool sgx_xlate(Psp2Sgx *s, uint32_t va, hwaddr *pa, const char *what)
         dir = idx ? s->regs[(SGX_BIF_DIR_LIST_BASE1 + (idx - 1) * 4) / 4]
                   : s->regs[SGX_BIF_DIR_LIST_BASE0 / 4];
     }
-    pde = sgx_phys_ldl((dir & 0xfffff000) + (va >> 22) * 4);
+    pde_pa = (dir & 0xfffff000) + (va >> 22) * 4;
+    pde = sgx_phys_ldl(pde_pa);
 
     if (!(pde & 1) || (pde & 0xe) > 0xa || ((pde & 0xe) & 1)) {
-        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: %s: MMU fault at 0x%08x, PDE 0x%08x\n",
-                      what, va, pde);
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "psp2.sgx: %s: MMU fault va=0x%08x pde=0x%08x pde-pa=0x%" HWADDR_PRIx
+                      " dir=0x%08x edm=%u bank=0x%08x ta=%u\n",
+                      what, va, pde, pde_pa, dir, idx,
+                      s->regs[SGX_BIF_BANK0 / 4], s->ta_executing);
         return false;
     }
     page_shift = 12 + ((pde & 0xe) >> 1) * 2;
     pt_entries = 1u << (22 - page_shift);
     pt_index = (va >> page_shift) & (pt_entries - 1);
-    pte = sgx_phys_ldl((pde & 0xfffff000) + pt_index * 4);
+    pte_pa = (pde & 0xfffff000) + pt_index * 4;
+    pte = sgx_phys_ldl(pte_pa);
     if (!(pte & 1)) {
-        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: %s: MMU fault at 0x%08x, PTE 0x%08x\n",
-                      what, va, pte);
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "psp2.sgx: %s: MMU fault va=0x%08x pte=0x%08x pte-pa=0x%" HWADDR_PRIx
+                      " pde=0x%08x pde-pa=0x%" HWADDR_PRIx " dir=0x%08x edm=%u bank=0x%08x ta=%u\n",
+                      what, va, pte, pte_pa, pde, pde_pa, dir, idx,
+                      s->regs[SGX_BIF_BANK0 / 4], s->ta_executing);
         return false;
     }
     *pa = (pte & 0xfffff000) | (va & ((1u << page_shift) - 1));

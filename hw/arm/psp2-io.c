@@ -918,6 +918,9 @@ static void psp2_add_syscon(Psp2Spi *spi, Psp2Gpio *gpio,
 #define PSP2_USB_PHY_IRQ        0x0f34
 #define PSP2_USB_VBUS_STATE     0x0f50
 #define PSP2_USB_VBUS_IRQ       0x0f54
+#define PSP2_MSIF_RESET          0x10b0
+#define PSP2_MSIF_GATE           0x20b0
+#define PSP2_MSIF_DEVNULL_GATE   0x2178
 /* Kermit 1.0 ES4 development kit. Bit 31 denotes the non-devkit part;
  * SKBL clears the extra-DRAM DIP switch when that bit is set. */
 #define PSP2_PERVASIVE_REVISION 0x00000042
@@ -941,7 +944,13 @@ typedef struct Psp2Pervasive {
     bool mailbox_level;     /* the mailbox interrupt into Venezia */
     uint32_t vnzwin[PSP2_VNZWIN_WORDS];     /* ScePervasive2Reg +0x300..+0x400 */
     uint8_t vnzwin_set;     /* bit n: +0x390 + n*4 written; bit 4 + n: +0x3A0 + n*4 */
+    bool msif_present;
 } Psp2Pervasive;
+
+/* There is one pervasive block in a PSP2 machine.  MSIF is instantiated by
+ * the board after this block, so retain its input state here rather than
+ * inventing a second, unrelated register model in psp2-msif.c. */
+static Psp2Pervasive *psp2_pervasive;
 
 /*
  * Firmware contract: lowio selects host/device
@@ -1033,6 +1042,10 @@ static uint64_t psp2_pervasive2_read(void *opaque, hwaddr addr, unsigned size)
         return p->usb_vbus;
     case PSP2_USB_VBUS_IRQ:
         return p->usb_vbus_irq_status;
+    case 0x0f40:
+        /* ScePervasiveRemovableMemoryGetCardInsertState reads this GPIO-like
+         * input.  It is high while a physical MSIF card is installed. */
+        return p->msif_present;
     default:
         /* Preserve the previous unimplemented behavior for unrelated words,
          * including the disconnected VBUS and absent memory card inputs.
@@ -1059,6 +1072,13 @@ bool psp2_pervasive_dsi_clocked(int head)
            !(p->regs[(0x1080 + 4 * head) / 4] & 7) &&
            !qatomic_read(&p->regs[(pll + 0x04) / 4]) &&
            !qatomic_read(&p->regs[(pll + 0x08) / 4]);
+}
+
+void psp2_io_set_msif_present(bool present)
+{
+    if (psp2_pervasive) {
+        psp2_pervasive->msif_present = present;
+    }
 }
 
 static void psp2_pervasive2_write(void *opaque, hwaddr addr,
@@ -1118,6 +1138,22 @@ static void psp2_usb_phy_reset(void *opaque)
     p->usb_vbus = 0;
     p->usb_vbus_irq_status = 0;
     psp2_usb_phy_update(p);
+    psp2_msif_set_enabled(false);
+    psp2_msif_set_devnull_enabled(false);
+}
+
+static void psp2_msif_pervasive_update(Psp2Pervasive *p)
+{
+    bool enabled = (p->regs[PSP2_MSIF_GATE / 4] & 1) &&
+                   !(p->regs[PSP2_MSIF_RESET / 4] & 1);
+
+    psp2_msif_set_enabled(enabled);
+}
+
+static void psp2_msif_devnull_pervasive_update(Psp2Pervasive *p)
+{
+    psp2_msif_set_devnull_enabled(
+        (p->regs[PSP2_MSIF_DEVNULL_GATE / 4] & 0x10) != 0);
 }
 
 /*
@@ -1273,6 +1309,12 @@ static void psp2_pervasive_write(void *opaque, hwaddr addr, uint64_t value, unsi
         (addr >= PSP2_USB_GATE && addr < PSP2_USB_GATE + PSP2_USB_PORTS * 4)) {
         psp2_usb_phy_update(p);
     }
+    if (addr == PSP2_MSIF_RESET || addr == PSP2_MSIF_GATE) {
+        psp2_msif_pervasive_update(p);
+    }
+    if (addr == PSP2_MSIF_DEVNULL_GATE) {
+        psp2_msif_devnull_pervasive_update(p);
+    }
     if (addr == PSP2_PERVASIVE_RESET_VENEZIA && psp2_venezia_dev) {
         /*
          * ScePervasiveForDriver_A7E64C6F clears bit 0 to release the cluster -
@@ -1367,6 +1409,8 @@ static void psp2_add_pervasive(MemoryRegion *sysmem, qemu_irq *pic)
     static const unsigned usb_intid[PSP2_USB_PORTS] = { 0xbe, 0xa4, 0xaa };
     /* udcd!0x81006870 handles VBUS insert/remove from F50/F54. */
     static const unsigned usb_vbus_intid[PSP2_USB_PORTS] = { 0xbf, 0xa5, 0xab };
+
+    psp2_pervasive = p;
 
     for (i = 0; i < PSP2_USB_PORTS; i++) {
         p->usb_irq[i] = PSP2_IRQ(pic, usb_intid[i]);

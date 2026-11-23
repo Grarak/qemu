@@ -17,6 +17,8 @@
 #include "hw/core/qdev.h"
 #include "migration/vmstate.h"
 
+typedef struct DriveInfo DriveInfo;
+
 #define PSP2_NCPUS          4
 #define PSP2_NSBL_BASE      0x51000000
 #define PSP2_NSBL_MAX       0x00100000
@@ -58,6 +60,9 @@
 #define PSP2_IRQ_SDIF3      223
 #define PSP2_IRQ_UART0      110
 #define PSP2_IRQ_I2C0       142
+/* SceMsif registers these directly as INTID 60/61 in msif.skprx. */
+#define PSP2_IRQ_MSIF_INS   60
+#define PSP2_IRQ_MSIF_SMSHC 61
 
 /* The GIC's first 32 interrupts are per-CPU, so pic[] is indexed by external number - 32. */
 #define PSP2_GIC_INTERNAL   32
@@ -79,6 +84,14 @@ void psp2_add_debug_sdio(MemoryRegion *sysmem);
 void psp2_add_lpddr(MemoryRegion *sysmem);
 void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic,
                  const char *syscon_nvs_path);
+/* Memory-card presence feeds ScePervasive2 and SceMsif's insertion input. */
+void psp2_io_set_msif_present(bool present);
+/* Pervasive's MSIF reset and clock gate determine whether transactions run. */
+void psp2_msif_set_enabled(bool enabled);
+void psp2_msif_set_devnull_enabled(bool enabled);
+/* MSIF removable-memory controller.  A third legacy SD drive is its card backend. */
+void psp2_add_msif(MemoryRegion *sysmem, qemu_irq ins_irq, qemu_irq smshc_irq,
+                   DriveInfo *dinfo);
 /* Toshiba UDC2 cores at Kermit's two USB device-controller ports. */
 void psp2_add_udcs(MemoryRegion *sysmem, qemu_irq *pic);
 void psp2_udc_set_reset(unsigned bus, bool asserted);

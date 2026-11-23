@@ -320,6 +320,12 @@ static void psp2_init(MachineState *machine)
         Object *cpuobj = object_new(machine->cpu_type);
 
         object_property_set_int(cpuobj, "reset-cbar", PSP2_MPCORE_BASE, &error_abort);
+        /*
+         * The Vita's cores are Cortex-A9 r2p10, MIDR and REVIDR 0x412FC09A (wiki Main
+         * Processor); QEMU's cortex-a9 is r0p0. Linux takes the global timer only from r2p0.
+         */
+        object_property_set_uint(cpuobj, "midr", 0x412fc09a, &error_abort);
+        ARM_CPU(cpuobj)->revidr = 0x412fc09a;
         qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
         define_arm_cp_regs(ARM_CPU(cpuobj), psp2_cp_reginfo);
         qemu_register_reset(psp2_cpu_reset, ARM_CPU(cpuobj));
@@ -401,6 +407,12 @@ static void psp2_init(MachineState *machine)
                    NULL, false, true);
     psp2_add_sdhci(0xE0C20000, PSP2_IRQ(pic, PSP2_IRQ_SDIF3),
                    NULL, false, false);
+    /* The removable Vita memory card is MSIF, not another eMMC partition.
+     * Keep it opt-in through the third legacy SD drive: index 0 is eMMC,
+     * index 1 game-card and index 2 is the physical memory-card backing. */
+    psp2_add_msif(sysmem, PSP2_IRQ(pic, PSP2_IRQ_MSIF_INS),
+                  PSP2_IRQ(pic, PSP2_IRQ_MSIF_SMSHC),
+                  drive_get(IF_SD, 0, 2));
 
     /* Boot state */
     psp2_build_kbl_param(kbl_param);

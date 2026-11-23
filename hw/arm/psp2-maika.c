@@ -589,6 +589,16 @@ static uint64_t psp2_maika_read(void *opaque, hwaddr addr, unsigned size)
         unsigned slot = MAIKA_KR_APERTURE_FIRST_SLOT +
                         off / MAIKA_KR_SLOT_SIZE;
         unsigned byte = off % MAIKA_KR_SLOT_SIZE;
+
+        /* SLSK slots are populated by First Loader, which is not available
+         * with a dumped firmware set.  Trace their use, but never disclose
+         * their contents: the selected slot establishes where the live
+         * verifier expects its root, irrespective of the root's value. */
+        if (getenv("PSP2_AUTH_ROOT_TRACE") && slot >= 0x700 &&
+            slot < 0x800 && byte == 0 && size == 4) {
+            fprintf(stderr, "psp2.maika: %s read SLSK root slot 0x%03x\n",
+                    port->from_cmep ? "CMeP" : "ARM", slot);
+        }
         if (slot < MAIKA_KR_SLOTS) {
             for (unsigned i = 0; i < size; i++) {
                 v |= (uint32_t)s->keyring[slot][byte + i] << (8 * i);

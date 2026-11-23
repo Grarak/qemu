@@ -1,0 +1,697 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-only
+ * Copyright (c) 2026 Willi Ye
+ */
+/*
+ * PlayStation Vita MSIF (Memory Stick Interface).
+ *
+ * The SceMsif driver maps this register page at 0xe0900000 and uses a Memory
+ * Stick TPC FIFO, rather than an SDHCI host.  The register positions and the
+ * two interrupts below come from SceMsif 3.65 and the PS Vita developer wiki
+ * ("SceMsif", "MSIF Registers").
+ *
+ * This first device boundary deliberately models the controller protocol,
+ * not a made-up eMMC ux0 partition.  It exposes a card only when the machine
+ * receives a third legacy `if=sd` drive (index 2).  The backing store is kept
+ * here for the Memory Stick block-command implementation that follows the
+ * real command trace.
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "qapi/error.h"
+#include "hw/core/sysbus.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "system/block-backend.h"
+#include "system/block-backend-io.h"
+#include "system/blockdev.h"
+#include "system/address-spaces.h"
+#include "migration/vmstate.h"
+#include "psp2.h"
+
+#define TYPE_PSP2_MSIF "psp2-msif"
+OBJECT_DECLARE_SIMPLE_TYPE(Psp2MsifState, PSP2_MSIF)
+
+#define PSP2_MSIF_SIZE          0x1000
+#define PSP2_MSIF_COMMAND        0x00
+#define PSP2_MSIF_RESULT         0x08
+#define PSP2_MSIF_COMMAND_FIFO   0x24
+#define PSP2_MSIF_TPC            0x30
+#define PSP2_MSIF_DATA_FIFO      0x34
+#define PSP2_MSIF_STATUS         0x38
+#define PSP2_MSIF_SYSTEM         0x3c
+
+/* Status bits documented by the Vita development wiki. */
+#define PSP2_MSIF_STATUS_INT_MASK    0x00ff  /* the card's INT register, parallel mode */
+#define PSP2_MSIF_STATUS_TIMEOUT     0x0100
+#define PSP2_MSIF_STATUS_CRC_ERROR   0x0200
+#define PSP2_MSIF_STATUS_READY       0x1000
+#define PSP2_MSIF_STATUS_CARD_INT    0x2000
+#define PSP2_MSIF_STATUS_FIFO_READY  0x4000
+
+/* +0x00: the driver starts a microcode command with bit 0; the controller ends it with bit 2,
+ * which the handler acknowledges with bit 3 (0x81003564). */
+#define PSP2_MSIF_COMMAND_START      0x0001
+#define PSP2_MSIF_COMMAND_DONE       0x0004
+#define PSP2_MSIF_COMMAND_ACK        0x0008
+/* +0x08: bit 6 is "ended" and the low nibble the microcode's exit code, zero for success
+ * (0x810008cc returns its negation). */
+#define PSP2_MSIF_RESULT_ENDED       0x0040
+
+/* Memory Stick transfer protocol commands, the top nibble of +0x30. */
+#define MS_TPC_READ_LONG_DATA   0x2
+#define MS_TPC_READ_SHORT_DATA  0x3
+#define MS_TPC_READ_REG         0x4
+#define MS_TPC_GET_INT          0x7
+#define MS_TPC_SET_RW_REG_ADRS  0x8
+#define MS_TPC_EX_SET_CMD       0x9
+#define MS_TPC_WRITE_REG        0xb
+#define MS_TPC_WRITE_SHORT_DATA 0xc
+#define MS_TPC_WRITE_LONG_DATA  0xd
+#define MS_TPC_SET_CMD          0xe
+
+/* The card's INT register. */
+#define MS_INT_CED    0x80
+#define MS_INT_ERR    0x40
+#define MS_INT_BREQ   0x20
+#define MS_INT_CMDNK  0x01
+
+/* Memory Stick PRO commands. */
+#define MSPRO_CMD_READ_DATA   0x20
+#define MSPRO_CMD_WRITE_DATA  0x21
+#define MSPRO_CMD_READ_ATRB   0x24
+#define MSPRO_CMD_STOP        0x25
+
+/* The card's register file: INT at 1, status at 2, then type, interface, category and class. */
+#define MS_REG_INT       0x01
+#define MS_REG_TYPE      0x04
+#define MS_REG_CATEGORY  0x06
+#define MS_REG_CLASS     0x07
+#define MS_TYPE_PRO      0x01
+
+#define MS_ATTRIBUTE_SIZE     0x400
+#define MS_SYSINFO_OFFSET     0x1a0
+#define MS_SYSINFO_SIZE       0x60
+
+/*
+ * SceMsif's zerofill path builds a DMA descriptor whose source is the
+ * hardware /dev/null page at this physical address.  Hardware exposes one
+ * 4 KiB zero page; the driver chains DMA descriptors back to its beginning
+ * for larger zero-fill requests.  It is a memory aperture, not card media.
+ */
+#define PSP2_MSIF_DEVNULL_PA      0x1d000000
+#define PSP2_MSIF_DEVNULL_SIZE    0x1000
+
+struct Psp2MsifState {
+    SysBusDevice parent_obj;
+    MemoryRegion iomem;
+    MemoryRegion devnull;
+    uint8_t regs[PSP2_MSIF_SIZE];
+    uint8_t command_fifo[256];
+    uint32_t command_fifo_len;
+    /* The card on the bus: its register file, the window SET_RW_REG_ADRS selected, and the
+     * TPC in flight with its data. */
+    uint8_t card_regs[256];
+    uint8_t read_addr, read_len, write_addr, write_len;
+    uint8_t tpc_data[0x208];
+    uint32_t tpc_len, tpc_pos;
+    uint8_t tpc_code;
+    bool tpc_active;
+    qemu_irq ins_irq;
+    qemu_irq smshc_irq;
+    BlockBackend *blk;
+    bool enabled;
+    bool devnull_enabled;
+    /* A block command set by EX_SET_CMD for PIO: sectors move through the data FIFO. */
+    uint8_t pio_command;
+    uint32_t pio_sector, pio_count;
+    bool pio_ok;
+};
+
+static Psp2MsifState *psp2_msif;
+
+static uint64_t psp2_msif_devnull_read(void *opaque, hwaddr addr,
+                                       unsigned size)
+{
+    return 0;
+}
+
+static void psp2_msif_devnull_write(void *opaque, hwaddr addr,
+                                    uint64_t value, unsigned size)
+{
+    /* The hardware source is /dev/null: writes have no retained state. */
+}
+
+static const MemoryRegionOps psp2_msif_devnull_ops = {
+    .read = psp2_msif_devnull_read,
+    .write = psp2_msif_devnull_write,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+static uint64_t psp2_msif_load(const uint8_t *p, unsigned size)
+{
+    uint64_t value = 0;
+
+    for (unsigned i = 0; i < size; i++) {
+        value |= (uint64_t)p[i] << (i * 8);
+    }
+    return value;
+}
+
+static void psp2_msif_store(uint8_t *p, uint64_t value, unsigned size)
+{
+    for (unsigned i = 0; i < size; i++) {
+        p[i] = value >> (i * 8);
+    }
+}
+
+/*
+ * The attribute area is not part of the card's data space, so it is built from the backing
+ * file's size. SceMsif (0x8100126c) wants the A5C3 signature, a device-information entry
+ * of 0x60 bytes whose ID is 0x10 (a Memory Stick PRO, class 2) or 0x13/0x14 (class 3, the
+ * PS Vita card: only then does it take the SCE partition table and the card's signature
+ * check), sub-class bits 6-7 clear and device type 0 for a writable card. The system
+ * information follows the Memory Stick PRO layout with the two 32-bit fields SceMsif reads for
+ * a class-3 card: units at +6 and sectors per unit at +0x20, the unit size at +0x2c in bytes.
+ * ID 0x13 rather than 0x14, and the unit of 0x400 sectors, are assumptions: no dump of a real
+ * card's attribute area is at hand.
+ */
+static void psp2_msif_attribute(Psp2MsifState *s, uint8_t *a)
+{
+    uint64_t sectors = blk_getlength(s->blk) / 0x200;
+    uint8_t *info = a + MS_SYSINFO_OFFSET;
+
+    memset(a, 0, MS_ATTRIBUTE_SIZE);
+    stw_be_p(a, 0xa5c3);
+    a[4] = 1;                                   /* one device-information entry */
+    stl_be_p(a + 0x10, MS_SYSINFO_OFFSET);
+    stl_be_p(a + 0x14, MS_SYSINFO_SIZE);
+    a[0x18] = 0x13;
+    info[0] = 3;
+    stw_be_p(info + 2, 0x400);
+    stl_be_p(info + 6, sectors / 0x400);
+    stl_be_p(info + 0x20, 0x400);
+    stw_be_p(info + 0x2c, 0x200);
+}
+
+/*
+ * A normal Memory Stick block command is command, sector count and sector
+ * address in the command FIFO, all big-endian. SceMsif supplies the target
+ * physical address in its port-1 request at +0x90. This moves data through
+ * the controller DMA path, instead of confusing the TPC FIFO with storage.
+ */
+static bool psp2_msif_memory_command(Psp2MsifState *s)
+{
+    uint8_t command;
+    uint32_t sector, count, dma_pa;
+    uint64_t offset, card_size;
+    size_t bytes;
+    g_autofree uint8_t *buffer = NULL;
+    int ret;
+
+    if (s->command_fifo_len < 7) {
+        return true;
+    }
+    command = s->command_fifo[0];
+    if (command != 0x20 && command != 0x21 && command != 0x24) {
+        return true;
+    }
+    count = ((uint32_t)s->command_fifo[1] << 8) | s->command_fifo[2];
+    sector = ((uint32_t)s->command_fifo[3] << 24) |
+             ((uint32_t)s->command_fifo[4] << 16) |
+             ((uint32_t)s->command_fifo[5] << 8) |
+             s->command_fifo[6];
+    dma_pa = ldl_le_p(s->regs + 0x90);
+    if (!count || count > 0xc0 || !dma_pa) {
+        return false;
+    }
+    bytes = (size_t)count * 0x200;
+    offset = (uint64_t)sector * 0x200;
+    if (command == MSPRO_CMD_READ_ATRB) {
+        uint8_t attribute[MS_ATTRIBUTE_SIZE];
+
+        if (offset > sizeof(attribute) || bytes > sizeof(attribute) - offset) {
+            return false;
+        }
+        psp2_msif_attribute(s, attribute);
+        return address_space_write(&address_space_memory, dma_pa, MEMTXATTRS_UNSPECIFIED,
+                                   attribute + offset, bytes) == MEMTX_OK;
+    }
+    card_size = blk_getlength(s->blk);
+    if (offset > card_size || bytes > card_size - offset) {
+        return false;
+    }
+    buffer = g_malloc(bytes);
+    if (command == 0x21) {
+        if (address_space_read(&address_space_memory, dma_pa,
+                               MEMTXATTRS_UNSPECIFIED, buffer, bytes) != MEMTX_OK) {
+            return false;
+        }
+        ret = blk_pwrite(s->blk, offset, bytes, buffer, 0);
+    } else {
+        ret = blk_pread(s->blk, offset, bytes, buffer, 0);
+        if (ret >= 0 && address_space_write(&address_space_memory, dma_pa,
+                                            MEMTXATTRS_UNSPECIFIED, buffer,
+                                            bytes) != MEMTX_OK) {
+            return false;
+        }
+    }
+    if (ret < 0) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * SceMsif starts a microcode command by ORing bit 0 into +0x00 and waits for the event its
+ * SMSHC handler (0x81003564) sets when it finds bit 2 there. 0x810008cc then wants bit 6
+ * of +0x08 with a zero exit code; the driver's programs leave 1, 3, 4 or 0xb as the code of a
+ * failure, 4 being the one for a transfer that did not complete.
+ */
+static void psp2_msif_complete(Psp2MsifState *s, bool successful)
+{
+    uint16_t command = lduw_le_p(s->regs + PSP2_MSIF_COMMAND);
+
+    command = (command & ~PSP2_MSIF_COMMAND_START) | PSP2_MSIF_COMMAND_DONE;
+    stw_le_p(s->regs + PSP2_MSIF_COMMAND, command);
+    stw_le_p(s->regs + PSP2_MSIF_RESULT, PSP2_MSIF_RESULT_ENDED | (successful ? 0 : 4));
+    qemu_irq_raise(s->smshc_irq);
+}
+
+/*
+ * A TPC ends with READY in +0x38 and the SMSHC interrupt; the handler copies the status
+ * into the driver's event flag and writes it back to clear it. With a command's INT the
+ * same status carries CARD_INT and, as the parallel interface does, the INT register in
+ * its low byte.
+ */
+static void psp2_msif_tpc_done(Psp2MsifState *s)
+{
+    uint16_t status = lduw_le_p(s->regs + PSP2_MSIF_STATUS);
+
+    s->tpc_active = false;
+    stw_le_p(s->regs + PSP2_MSIF_STATUS, status | PSP2_MSIF_STATUS_READY);
+    qemu_irq_raise(s->smshc_irq);
+}
+
+static void psp2_msif_card_int(Psp2MsifState *s, uint8_t value)
+{
+    uint16_t status = lduw_le_p(s->regs + PSP2_MSIF_STATUS);
+
+    s->card_regs[MS_REG_INT] = value;
+    status = (status & ~PSP2_MSIF_STATUS_INT_MASK) | PSP2_MSIF_STATUS_CARD_INT | value;
+    stw_le_p(s->regs + PSP2_MSIF_STATUS, status);
+}
+
+/*
+ * A command set over the bus rather than by a microcode program. STOP ends nothing here,
+ * since no transfer outlives its command. Anything else, the PS Vita card's own commands
+ * 0x48 to 0x4b among them, is one this card does not have: it answers with CMDNK as a
+ * Memory Stick does.
+ */
+static void psp2_msif_card_command(Psp2MsifState *s, uint8_t command)
+{
+    if (command == MSPRO_CMD_STOP) {
+        psp2_msif_card_int(s, MS_INT_CED);
+        return;
+    }
+    qemu_log_mask(LOG_UNIMP, "psp2.msif: card command %02x is not implemented\n", command);
+    psp2_msif_card_int(s, MS_INT_CED | MS_INT_CMDNK);
+}
+
+/*
+ * The PIO form of a block command, as vita-libbaremetal's msif_read_sector() (and Linux's
+ * vita-msif) use it: EX_SET_CMD carries command, count and sector through the data FIFO, the
+ * card raises BREQ, and each sector is one READ_LONG_DATA or WRITE_LONG_DATA TPC of 0x200
+ * bytes. BREQ follows a sector while more remain, CED the last one.
+ */
+static void psp2_msif_pio_set(Psp2MsifState *s)
+{
+    const uint8_t *d = s->tpc_data;
+
+    s->pio_command = 0;
+    s->pio_count = 0;
+    if (s->tpc_len < 7 || (d[0] != MSPRO_CMD_READ_DATA && d[0] != MSPRO_CMD_WRITE_DATA &&
+                           d[0] != MSPRO_CMD_READ_ATRB)) {
+        return;
+    }
+    if (d[0] != MSPRO_CMD_READ_ATRB && psp2_msif_auth_configured() && s->auth_stage != 2) {
+        return;
+    }
+    s->pio_command = d[0];
+    s->pio_count = lduw_be_p(d + 1);
+    s->pio_sector = ldl_be_p(d + 3);
+}
+
+static bool psp2_msif_pio_sector(Psp2MsifState *s, bool write)
+{
+    uint64_t offset = (uint64_t)s->pio_sector * 0x200;
+
+    if (s->tpc_len != 0x200 || !s->pio_count ||
+        (write ? s->pio_command != MSPRO_CMD_WRITE_DATA :
+                 s->pio_command == MSPRO_CMD_WRITE_DATA)) {
+        return false;
+    }
+    if (s->pio_command == MSPRO_CMD_READ_ATRB) {
+        uint8_t attribute[MS_ATTRIBUTE_SIZE];
+
+        if (offset >= sizeof(attribute)) {
+            return false;
+        }
+        psp2_msif_attribute(s, attribute);
+        memcpy(s->tpc_data, attribute + offset, 0x200);
+    } else if (offset + 0x200 > (uint64_t)blk_getlength(s->blk)) {
+        return false;
+    } else if (write ? blk_pwrite(s->blk, offset, 0x200, s->tpc_data, 0) < 0 :
+                       blk_pread(s->blk, offset, 0x200, s->tpc_data, 0) < 0) {
+        return false;
+    }
+    s->pio_sector++;
+    s->pio_count--;
+    return true;
+}
+
+static void psp2_msif_pio_next(Psp2MsifState *s, bool ok)
+{
+    if (!ok) {
+        s->pio_count = 0;
+        psp2_msif_card_int(s, MS_INT_CED | MS_INT_ERR);
+    } else {
+        psp2_msif_card_int(s, s->pio_count ? MS_INT_BREQ : MS_INT_CED);
+    }
+}
+
+static void psp2_msif_tpc_start(Psp2MsifState *s, uint16_t value)
+{
+    uint16_t status = lduw_le_p(s->regs + PSP2_MSIF_STATUS);
+
+    qemu_irq_lower(s->smshc_irq);
+    s->tpc_code = value >> 12;
+    s->tpc_len = MIN(value & 0x7ff, 0x200);
+    s->tpc_pos = 0;
+    s->tpc_active = s->enabled && s->tpc_len;
+    memset(s->tpc_data, 0, sizeof(s->tpc_data));
+    if (!s->tpc_active) {
+        return;
+    }
+    switch (s->tpc_code) {
+    case MS_TPC_READ_REG:
+        for (unsigned i = 0; i < s->tpc_len && i < s->read_len; i++) {
+            s->tpc_data[i] = s->card_regs[(uint8_t)(s->read_addr + i)];
+        }
+        break;
+    case MS_TPC_GET_INT:
+        s->tpc_data[0] = s->card_regs[MS_REG_INT];
+        break;
+    default:
+        break;
+    }
+    stw_le_p(s->regs + PSP2_MSIF_STATUS, status | PSP2_MSIF_STATUS_FIFO_READY);
+}
+
+static bool psp2_msif_tpc_is_read(uint8_t code)
+{
+    return code == MS_TPC_READ_LONG_DATA || code == MS_TPC_READ_SHORT_DATA ||
+           code == MS_TPC_READ_REG || code == MS_TPC_GET_INT;
+}
+
+static void psp2_msif_tpc_written(Psp2MsifState *s)
+{
+    const uint8_t *d = s->tpc_data;
+
+    switch (s->tpc_code) {
+    case MS_TPC_SET_RW_REG_ADRS:
+        s->read_addr = d[0];
+        s->read_len = d[1];
+        s->write_addr = d[2];
+        s->write_len = d[3];
+        break;
+    case MS_TPC_WRITE_REG:
+        for (unsigned i = 0; i < s->tpc_len && i < s->write_len; i++) {
+            s->card_regs[(uint8_t)(s->write_addr + i)] = d[i];
+        }
+        break;
+    case MS_TPC_SET_CMD:
+    case MS_TPC_EX_SET_CMD:
+        if (s->tpc_code == MS_TPC_EX_SET_CMD) {
+            psp2_msif_pio_set(s);
+        }
+        psp2_msif_card_command(s, d[0]);
+        break;
+    default:
+        break;
+    }
+    psp2_msif_tpc_done(s);
+}
+
+static void psp2_msif_reset_state(Psp2MsifState *s)
+{
+    memset(s->regs, 0, sizeof(s->regs));
+    s->command_fifo_len = 0;
+    /* A Memory Stick PRO with the serial interface, category and class 0 (0x81000700). */
+    memset(s->card_regs, 0, sizeof(s->card_regs));
+    s->card_regs[MS_REG_TYPE] = MS_TYPE_PRO;
+    s->read_addr = s->read_len = s->write_addr = s->write_len = 0;
+    s->tpc_active = false;
+    s->pio_command = 0;
+    s->pio_count = 0;
+    qemu_irq_lower(s->smshc_irq);
+    if (s->enabled) {
+        stw_le_p(s->regs + PSP2_MSIF_STATUS,
+                 PSP2_MSIF_STATUS_READY | PSP2_MSIF_STATUS_FIFO_READY);
+    }
+}
+
+void psp2_msif_set_enabled(bool enabled)
+{
+    if (!psp2_msif || psp2_msif->enabled == enabled) {
+        return;
+    }
+    psp2_msif->enabled = enabled;
+    /* Reset assertion clears the controller.  Ungating exposes its idle
+     * READY/FIFO_READY state; no transaction is fabricated on transition. */
+    psp2_msif_reset_state(psp2_msif);
+}
+
+void psp2_msif_set_devnull_enabled(bool enabled)
+{
+    if (!psp2_msif || psp2_msif->devnull_enabled == enabled) {
+        return;
+    }
+    psp2_msif->devnull_enabled = enabled;
+    memory_region_set_enabled(&psp2_msif->devnull, enabled);
+}
+
+static uint64_t psp2_msif_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Psp2MsifState *s = opaque;
+
+    if (addr + size > PSP2_MSIF_SIZE) {
+        return 0;
+    }
+    if (addr == PSP2_MSIF_DATA_FIFO && s->tpc_active && psp2_msif_tpc_is_read(s->tpc_code)) {
+        uint64_t value = psp2_msif_load(s->tpc_data + MIN(s->tpc_pos, 0x200), size);
+
+        s->tpc_pos += size;
+        if (s->tpc_pos >= s->tpc_len) {
+            psp2_msif_tpc_done(s);
+        }
+        return value;
+    }
+    return psp2_msif_load(s->regs + addr, size);
+}
+
+static void psp2_msif_write(void *opaque, hwaddr addr, uint64_t value,
+                            unsigned size)
+{
+    Psp2MsifState *s = opaque;
+
+    if (addr + size > PSP2_MSIF_SIZE) {
+        return;
+    }
+    if (addr == PSP2_MSIF_STATUS) {
+        /* The handler writes back what it read: that clears the events it took. */
+        uint16_t status = lduw_le_p(s->regs + PSP2_MSIF_STATUS);
+        uint16_t taken = value & (PSP2_MSIF_STATUS_CARD_INT | PSP2_MSIF_STATUS_INT_MASK |
+                                  PSP2_MSIF_STATUS_TIMEOUT | PSP2_MSIF_STATUS_CRC_ERROR);
+
+        if (taken & PSP2_MSIF_STATUS_CARD_INT) {
+            taken |= PSP2_MSIF_STATUS_INT_MASK;
+        }
+        stw_le_p(s->regs + PSP2_MSIF_STATUS, status & ~taken);
+        qemu_irq_lower(s->smshc_irq);
+        return;
+    }
+    if (addr == PSP2_MSIF_DATA_FIFO) {
+        if (s->tpc_active && !psp2_msif_tpc_is_read(s->tpc_code)) {
+            psp2_msif_store(s->tpc_data + MIN(s->tpc_pos, 0x200), value, size);
+            s->tpc_pos += size;
+            if (s->tpc_pos >= s->tpc_len) {
+                psp2_msif_tpc_written(s);
+            }
+        }
+        return;
+    }
+    psp2_msif_store(s->regs + addr, value, size);
+
+    if (addr == 0x04 && (lduw_le_p(s->regs + 0x04) & 1)) {
+        /* 0x81000a74 sets bit 0 and polls for it to clear before any card access, saving
+         * +0xa0 across it: a controller reset that ends by itself. It is immediate here. */
+        stw_le_p(s->regs + 0x04, lduw_le_p(s->regs + 0x04) & ~1);
+    }
+    if (addr == PSP2_MSIF_COMMAND_FIFO) {
+        for (unsigned i = 0; i < size &&
+             s->command_fifo_len < sizeof(s->command_fifo); i++) {
+            s->command_fifo[s->command_fifo_len++] = value >> (i * 8);
+        }
+    }
+    if (addr == PSP2_MSIF_TPC && size >= 2) {
+        psp2_msif_tpc_start(s, lduw_le_p(s->regs + PSP2_MSIF_TPC));
+    }
+
+    if (addr == PSP2_MSIF_SYSTEM && size >= 2 &&
+        (lduw_le_p(s->regs + PSP2_MSIF_SYSTEM) & 0x8000)) {
+        psp2_msif_reset_state(s);
+        return;
+    }
+    if (addr == PSP2_MSIF_COMMAND && size >= 2) {
+        uint16_t command = lduw_le_p(s->regs + PSP2_MSIF_COMMAND);
+
+        if (command & PSP2_MSIF_COMMAND_ACK) {
+            command &= ~(PSP2_MSIF_COMMAND_ACK | PSP2_MSIF_COMMAND_DONE);
+            stw_le_p(s->regs + PSP2_MSIF_COMMAND, command);
+            qemu_irq_lower(s->smshc_irq);
+        }
+        if (command & PSP2_MSIF_COMMAND_START) {
+            if (s->enabled) {
+                psp2_msif_complete(s, psp2_msif_memory_command(s));
+            }
+            /* +0x02 is where the microcode starts, which 0x810008cc writes after the
+             * command bytes: the bytes belong to the command that consumed them. */
+            s->command_fifo_len = 0;
+        }
+    }
+}
+
+static const MemoryRegionOps psp2_msif_ops = {
+    .read = psp2_msif_read,
+    .write = psp2_msif_write,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+static void psp2_msif_reset(DeviceState *dev)
+{
+    Psp2MsifState *s = PSP2_MSIF(dev);
+
+    s->enabled = false;
+    s->devnull_enabled = false;
+    memory_region_set_enabled(&s->devnull, false);
+    psp2_msif_reset_state(s);
+}
+
+static void psp2_msif_realize(DeviceState *dev, Error **errp)
+{
+    Psp2MsifState *s = PSP2_MSIF(dev);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+    int ret;
+
+    if (!s->blk) {
+        error_setg(errp, "psp2-msif requires a card backing drive");
+        return;
+    }
+    ret = blk_set_perm(s->blk, BLK_PERM_CONSISTENT_READ | BLK_PERM_WRITE,
+                       BLK_PERM_ALL, errp);
+    if (ret < 0) {
+        return;
+    }
+    psp2_msif = s;
+    memory_region_init_io(&s->iomem, OBJECT(s), &psp2_msif_ops, s,
+                          TYPE_PSP2_MSIF, PSP2_MSIF_SIZE);
+    sysbus_init_mmio(sbd, &s->iomem);
+    memory_region_init_io(&s->devnull, OBJECT(s), &psp2_msif_devnull_ops, s,
+                          "psp2.msif-devnull", PSP2_MSIF_DEVNULL_SIZE);
+    sysbus_init_mmio(sbd, &s->devnull);
+    sysbus_init_irq(sbd, &s->ins_irq);
+    sysbus_init_irq(sbd, &s->smshc_irq);
+}
+
+static const VMStateDescription vmstate_psp2_msif = {
+    .name = TYPE_PSP2_MSIF,
+    .version_id = 2,
+    .minimum_version_id = 2,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(regs, Psp2MsifState, PSP2_MSIF_SIZE),
+        VMSTATE_UINT8_ARRAY(command_fifo, Psp2MsifState, 256),
+        VMSTATE_BOOL(enabled, Psp2MsifState),
+        VMSTATE_BOOL(devnull_enabled, Psp2MsifState),
+        VMSTATE_UINT32(command_fifo_len, Psp2MsifState),
+        VMSTATE_UINT8_ARRAY(card_regs, Psp2MsifState, 256),
+        VMSTATE_UINT8(read_addr, Psp2MsifState),
+        VMSTATE_UINT8(read_len, Psp2MsifState),
+        VMSTATE_UINT8(write_addr, Psp2MsifState),
+        VMSTATE_UINT8(write_len, Psp2MsifState),
+        VMSTATE_UINT8_ARRAY(tpc_data, Psp2MsifState, 0x208),
+        VMSTATE_UINT32(tpc_len, Psp2MsifState),
+        VMSTATE_UINT32(tpc_pos, Psp2MsifState),
+        VMSTATE_UINT8(tpc_code, Psp2MsifState),
+        VMSTATE_BOOL(tpc_active, Psp2MsifState),
+        VMSTATE_UINT8_V(pio_command, Psp2MsifState, 5),
+        VMSTATE_UINT32_V(pio_sector, Psp2MsifState, 5),
+        VMSTATE_UINT32_V(pio_count, Psp2MsifState, 5),
+        VMSTATE_BOOL_V(pio_ok, Psp2MsifState, 5),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static const Property psp2_msif_props[] = {
+    DEFINE_PROP_DRIVE("drive", Psp2MsifState, blk),
+};
+
+static void psp2_msif_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = psp2_msif_realize;
+    device_class_set_legacy_reset(dc, psp2_msif_reset);
+    dc->vmsd = &vmstate_psp2_msif;
+    device_class_set_props(dc, psp2_msif_props);
+    dc->desc = "PlayStation Vita MSIF memory-card controller";
+}
+
+static const TypeInfo psp2_msif_info = {
+    .name = TYPE_PSP2_MSIF,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(Psp2MsifState),
+    .class_init = psp2_msif_class_init,
+};
+
+static void psp2_msif_register_types(void)
+{
+    type_register_static(&psp2_msif_info);
+}
+
+type_init(psp2_msif_register_types)
+
+void psp2_add_msif(MemoryRegion *sysmem, qemu_irq ins_irq, qemu_irq smshc_irq,
+                   DriveInfo *dinfo)
+{
+    DeviceState *dev;
+
+    if (!dinfo) {
+        psp2_io_set_msif_present(false);
+        return;
+    }
+    dev = qdev_new(TYPE_PSP2_MSIF);
+    qdev_prop_set_drive_err(dev, "drive", blk_by_legacy_dinfo(dinfo),
+                            &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xE0900000);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, PSP2_MSIF_DEVNULL_PA);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, ins_irq);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1, smshc_irq);
+    psp2_io_set_msif_present(true);
+}
