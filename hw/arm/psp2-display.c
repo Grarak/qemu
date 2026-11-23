@@ -363,7 +363,6 @@ static bool psp2_iftu_compose(const Psp2IftuState *s, uint8_t *rgba, uint8_t *la
     supported = psp2_iftu_plane_scanout(s->plane[0].live, rgba);
     if (s->ctl[0x04 / 4] & 1) {
         unsigned alpha = s->plane[1].opaque ? 256 : MIN(s->plane[1].alpha, 255);
-        bool blank_a = s->plane[0].live[0x4c / 4];
         bool blank_b = s->plane[1].live[0x4c / 4];
 
         supported &= psp2_iftu_plane_scanout(s->plane[1].live, layer);

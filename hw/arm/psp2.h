@@ -188,8 +188,17 @@ void psp2_maika_set_arm_notify(Psp2Maika *s,
                                void *opaque);
 void psp2_maika_arm_write(Psp2Maika *s, hwaddr mailbox_offset,
                           uint32_t value);
+#define PSP2_QA_FLAGS_SIZE 0x10
 void psp2_maika_apply_first_loader_handoff(Psp2Maika *s,
-                                            uint16_t device_type);
+                                            uint16_t device_type,
+                                            const uint8_t *qa_flags);
+bool psp2_modexp(uint32_t *result, const uint32_t *base, uint32_t exponent,
+                 const uint32_t *mod, unsigned n);
+/* Second Loader's QA flag derivation under our own root key (psp2-qaf.c). */
+bool psp2_qaf_derive(const uint8_t *nvs, size_t nvs_len,
+                     const uint8_t *second_loader, size_t second_loader_len,
+                     const uint8_t *root_modulus, const uint8_t *console_id,
+                     const uint8_t *dipsw, uint8_t *flags, const char **why);
 void psp2_secmon_connect_maika(Psp2Maika *maika);
 void psp2_cmep_set_reset(DeviceState *dev, bool assert_reset);
 

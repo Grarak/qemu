@@ -26,6 +26,7 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qemu/error-report.h"
 #include "qemu/guest-random.h"
 #include "qemu/log.h"
 #include "qemu/units.h"
@@ -105,6 +106,9 @@
 #define MAIKA_BM_FUNC_AES_CTR 0x21
 #define MAIKA_BM_FUNC_HMAC_SHA256 0x33
 #define MAIKA_BM_HASH_MODE   0xc00
+#define PSP2_KPRX_AUTH_POLICY_ERROR 0x800f0b35
+#define PSP2_FAKE_KERNEL_SDK_TYPE   0x01c0
+#define PSP2_SELF_TYPE_KERNEL       7
 #define MAIKA_BM_HASH_INIT   0x400
 #define MAIKA_BM_HASH_RESULT 0x800
 #define MAIKA_BM_HASH_UPDATE 0xc00
@@ -157,6 +161,8 @@ struct Psp2Maika {
     uint32_t keyring_prot[MAIKA_KR_SLOTS];
     uint32_t emmc[8];
     bool cmep_released;
+    bool allow_fake_kernel_self;
+    bool fake_kernel_self_session;
     uint32_t kr_resp;
     Psp2MaikaCry2ArmNotify arm_notify;
     void *arm_notify_opaque;
@@ -217,6 +223,40 @@ static void psp2_maika_bignum_mulmod(uint32_t *r, const uint32_t *a,
     memcpy(r, acc, n * 4);
 }
 
+/*
+ * result = base ^ exponent mod m over n little-endian 32-bit limbs, n <= 0x40. Self-contained
+ * so that the result does not depend on which crypto library the host build found: without
+ * one, every SELF signature check failed and secure_kernel answered 0x8016.
+ */
+bool psp2_modexp(uint32_t *result, const uint32_t *base_in, uint32_t exponent,
+                 const uint32_t *mod, unsigned n)
+{
+    uint32_t base[0x40], r[0x40] = { 1 };
+    bool mod_nonzero = false;
+
+    if (!n || n > 0x40) {
+        return false;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        base[i] = base_in[i];
+        mod_nonzero |= mod[i] != 0;
+    }
+    if (!mod_nonzero) {
+        return false;
+    }
+    /* Reduce 1 and the base below m, then left-to-right square and multiply. */
+    psp2_maika_bignum_mulmod(base, base, r, mod, n);
+    psp2_maika_bignum_mulmod(r, r, r, mod, n);
+    for (int bit = 31; bit >= 0; bit--) {
+        psp2_maika_bignum_mulmod(r, r, r, mod, n);
+        if (exponent & (1u << bit)) {
+            psp2_maika_bignum_mulmod(r, r, base, mod, n);
+        }
+    }
+    memcpy(result, r, n * 4);
+    return true;
+}
+
 static void psp2_maika_bignum_powmod(Psp2Maika *s, uint32_t exponent)
 {
     unsigned mod_words = (s->bignum_cmd & 0x03fc0000) >> 18;
@@ -229,32 +269,12 @@ static void psp2_maika_bignum_powmod(Psp2Maika *s, uint32_t exponent)
         return;
     }
 
-    /*
-     * Self-contained so that the result does not depend on which crypto
-     * library the host build found: without one, every SELF signature check
-     * failed and secure_kernel answered 0x8016.  Operands are little-endian
-     * 32-bit limbs, as the registers hold them.
-     */
-    uint32_t base[0x40], mod[0x40], result[0x40] = { 1 };
-    bool mod_nonzero = false;
+    uint32_t result[0x40];
 
-    for (unsigned i = 0; i < mod_words; i++) {
-        base[i] = s->bignum[0x108 / 4 + i];
-        mod[i] = s->bignum[0x400 / 4 + i];
-        mod_nonzero |= mod[i] != 0;
-    }
-    if (!mod_nonzero) {
+    if (!psp2_modexp(result, &s->bignum[0x108 / 4], exponent, &s->bignum[0x400 / 4],
+                     mod_words)) {
         s->bignum_status = 0x02000000;
         return;
-    }
-    /* Reduce 1 and the base below m, then left-to-right square and multiply. */
-    psp2_maika_bignum_mulmod(base, base, result, mod, mod_words);
-    psp2_maika_bignum_mulmod(result, result, result, mod, mod_words);
-    for (int bit = 31; bit >= 0; bit--) {
-        psp2_maika_bignum_mulmod(result, result, result, mod, mod_words);
-        if (exponent & (1u << bit)) {
-            psp2_maika_bignum_mulmod(result, result, base, mod, mod_words);
-        }
     }
     memcpy((uint8_t *)s->bignum + 0x508, result, bytes);
     s->bignum_status = mod_words << 16;
@@ -466,6 +486,82 @@ static bool psp2_maika_bigmac_transfer(Psp2Maika *s, unsigned channel)
      * record; ordinary Bigmac copies remain untouched.
      */
     if (op == MAIKA_BM_FUNC_COPY) {
+        uint32_t reply_command = address_space_ldl_le(
+            &address_space_memory, output + 4, MEMTXATTRS_UNSPECIFIED, NULL);
+
+        if (reply_command == 0x00010001) {
+            s->fake_kernel_self_session = false;
+        }
+        if (s->allow_fake_kernel_self && total == 0x190 &&
+            reply_command == 0x00010001 &&
+            address_space_ldl_le(&address_space_memory, output + 8,
+                                 MEMTXATTRS_UNSPECIFIED, NULL) ==
+                PSP2_KPRX_AUTH_POLICY_ERROR) {
+            uint32_t range_count = address_space_ldl_le(
+                &address_space_memory, output + 0x170,
+                MEMTXATTRS_UNSPECIFIED, NULL);
+            hwaddr ranges = address_space_ldl_le(
+                &address_space_memory, output + 0x174,
+                MEMTXATTRS_UNSPECIFIED, NULL);
+
+            if (range_count && ranges) {
+                hwaddr self = address_space_ldl_le(
+                    &address_space_memory, ranges,
+                    MEMTXATTRS_UNSPECIFIED, NULL);
+                uint32_t range_size = address_space_ldl_le(
+                    &address_space_memory, ranges + 4,
+                    MEMTXATTRS_UNSPECIFIED, NULL);
+                uint64_t header_size = address_space_ldq_le(
+                    &address_space_memory, self + 0x10,
+                    MEMTXATTRS_UNSPECIFIED, NULL);
+                uint64_t appinfo = address_space_ldq_le(
+                    &address_space_memory, self + 0x38,
+                    MEMTXATTRS_UNSPECIFIED, NULL);
+                uint64_t authid = 0;
+                bool valid_appinfo = false;
+                uint32_t sdk_type = address_space_ldl_le(
+                    &address_space_memory, self + 8,
+                    MEMTXATTRS_UNSPECIFIED, NULL) & 0xffff;
+
+                if (range_size >= 0x58 && header_size <= range_size &&
+                    appinfo <= header_size && 0x20 <= header_size - appinfo) {
+                    valid_appinfo = true;
+                    authid = address_space_ldq_le(
+                        &address_space_memory, self + appinfo,
+                        MEMTXATTRS_UNSPECIFIED, NULL);
+                }
+                if (address_space_ldl_le(&address_space_memory, self,
+                                         MEMTXATTRS_UNSPECIFIED, NULL) ==
+                        0x00454353 &&
+                    sdk_type == PSP2_FAKE_KERNEL_SDK_TYPE &&
+                    valid_appinfo &&
+                    address_space_ldl_le(&address_space_memory,
+                                         self + appinfo + 0x0c,
+                                         MEMTXATTRS_UNSPECIFIED, NULL) ==
+                        PSP2_SELF_TYPE_KERNEL &&
+                    (authid == 0x2f00000000000001ULL ||
+                     authid == 0x2f00000000000002ULL)) {
+                    address_space_stl_le(&address_space_memory, output + 8, 0,
+                                         MEMTXATTRS_UNSPECIFIED, NULL);
+                    address_space_stq_le(&address_space_memory, output + 0xd8,
+                                         authid, MEMTXATTRS_UNSPECIFIED, NULL);
+                    address_space_stl_le(&address_space_memory, output + 0xe8,
+                                         0x40, MEMTXATTRS_UNSPECIFIED, NULL);
+                    s->fake_kernel_self_session = true;
+                    info_report("psp2.maika: QAF kernel-debug accepted fake "
+                                "kernel SELF authid=%016" PRIx64, authid);
+                }
+            }
+        }
+        if (s->fake_kernel_self_session && total == 0x50 &&
+            (reply_command == 0x00020001 || reply_command == 0x00030001)) {
+            address_space_stl_le(&address_space_memory, output + 8, 0,
+                                 MEMTXATTRS_UNSPECIFIED, NULL);
+            if (reply_command == 0x00020001) {
+                address_space_stl_le(&address_space_memory, output + 0x44, 2,
+                                     MEMTXATTRS_UNSPECIFIED, NULL);
+            }
+        }
         psp2_hle_update_service(output);
     }
     return true;
@@ -952,7 +1048,7 @@ static int psp2_maika_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_psp2_maika = {
     .name = "psp2.maika",
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 1,
     .post_load = psp2_maika_post_load,
     .fields = (const VMStateField[]) {
@@ -963,6 +1059,8 @@ static const VMStateDescription vmstate_psp2_maika = {
         VMSTATE_UINT32_ARRAY_V(bignum, Psp2Maika, 0x800 / 4, 3),
         VMSTATE_UINT32_V(bignum_status, Psp2Maika, 3),
         VMSTATE_UINT32_V(bignum_cmd, Psp2Maika, 3),
+        VMSTATE_BOOL_V(allow_fake_kernel_self, Psp2Maika, 4),
+        VMSTATE_BOOL_V(fake_kernel_self_session, Psp2Maika, 4),
         VMSTATE_UINT32_ARRAY(bigmac, Psp2Maika, 0x400 / 4),
         VMSTATE_UINT8_2DARRAY(keyring, Psp2Maika, MAIKA_KR_SLOTS, MAIKA_KR_SLOT_SIZE),
         VMSTATE_UINT16_ARRAY_V(keyring_prot_legacy, Psp2Maika,
@@ -1016,7 +1114,8 @@ void psp2_maika_arm_write(Psp2Maika *s, hwaddr mailbox_offset,
 }
 
 void psp2_maika_apply_first_loader_handoff(Psp2Maika *s,
-                                            uint16_t device_type)
+                                            uint16_t device_type,
+                                            const uint8_t *qa_flags)
 {
     const uint32_t high_security_slots = 0x1cffee;
     const uint32_t boot_configuration = cpu_to_le32(4);
@@ -1046,6 +1145,9 @@ void psp2_maika_apply_first_loader_handoff(Psp2Maika *s,
     /* E0062260: ARM DRAM range limit, also recorded in the hardware keyring
      * dump. kprx_auth_sm validates mailbox buffers against this size. */
     memcpy(&s->keyring[0x513][0], &dram_size, sizeof(dram_size));
+    /* Slot 0x50A: the QA flags Second Loader derives from the Qaf token (psp2-qaf.c). */
+    memcpy(&s->keyring[0x50a][0], qa_flags, PSP2_QA_FLAGS_SIZE);
+    s->allow_fake_kernel_self = (qa_flags[0xd] & 1) != 0;
     for (unsigned bit = 0; bit < 21; bit++) {
         s->keyring_prot[0x501 + bit] =
             high_security_slots & (1u << bit) ? 0x18000003 : 0x10000007;

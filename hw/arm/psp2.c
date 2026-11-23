@@ -86,6 +86,9 @@ static char *skbl_prog_rvk;
 static char *syscon_nvs_path;
 static char *syscon_input;
 static char *syscon_touch;
+static char *second_loader_path;
+static char *qaf_root_path;
+static uint8_t psp2_qa_flags[PSP2_QA_FLAGS_SIZE];
 bool psp2_syscon_rtc_lost;
 static char *cp_usb;
 static char *usb_host;
@@ -97,6 +100,45 @@ static uint32_t usb_ip_bus;    /* 0: usb-bus */
  * kbl_param: SceBootArgs as SBL leaves it (layout: vitasdk psp2kern/kernel/kbl/kbl.h, enso_ex
  * core/nskbl.h).
  */
+/*
+ * The QA flags of this console: zero unless the Syscon NVS holds a Qaf token that verifies
+ * under the qaf-root key (psp2-qaf.c). Computed once, for the KBL param and the key ring.
+ */
+static void psp2_derive_qa_flags(void)
+{
+    g_autofree char *nvs = NULL, *loader = NULL, *root = NULL;
+    gsize nvs_len = 0, loader_len = 0, root_len = 0;
+    uint8_t console_id[0x10] = { 0 }, dipsw[PSP2_CP_DIPSW_SIZE] = { 0 };
+    const char *why = NULL;
+
+    memset(psp2_qa_flags, 0, sizeof(psp2_qa_flags));
+    if (!qaf_root_path) {
+        return;
+    }
+    if (!syscon_nvs_path || !second_loader_path) {
+        error_report("psp2: qaf-root needs syscon-nvs and second-loader");
+        exit(EXIT_FAILURE);
+    }
+    if (!g_file_get_contents(syscon_nvs_path, &nvs, &nvs_len, NULL) ||
+        !g_file_get_contents(second_loader_path, &loader, &loader_len, NULL) ||
+        !g_file_get_contents(qaf_root_path, &root, &root_len, NULL) || root_len != 0x100) {
+        error_report("psp2: cannot read syscon-nvs, second-loader, or a 0x100-byte qaf-root");
+        exit(EXIT_FAILURE);
+    }
+    /* What the handoff leaves in slot 0x509, and the DIP switches Second Loader consults. */
+    console_id[4] = psp2_dtype >> 8;
+    console_id[5] = psp2_dtype;
+    if (psp2_dtype == 0x0101) {
+        psp2_cp_dipsw(dipsw);
+    }
+    if (psp2_qaf_derive((const uint8_t *)nvs, nvs_len, (const uint8_t *)loader, loader_len,
+                        (const uint8_t *)root, console_id, dipsw, psp2_qa_flags, &why)) {
+        info_report("psp2: Qaf token accepted under the qaf-root key");
+    } else {
+        warn_report("psp2: no QA flags: %s", why);
+    }
+}
+
 /* Syscon NVS 0x486, or 0xff (not set) when no image reaches that far. */
 static uint8_t psp2_nvs_mc_emulation(void)
 {
@@ -117,6 +159,8 @@ static void psp2_build_kbl_param(uint8_t *b)
     stw_le_p(b + 0x02, 0x200);             /* size */
     stl_le_p(b + 0x04, 0x03650000);        /* fw_version */
     stl_le_p(b + 0x08, 0x03650000);        /* minimum firmware version (IdStorage SMI leaf) */
+    /* +0x20: the QA flags, which Second Loader writes here and to keyring slot 0x50A. */
+    memcpy(b + 0x20, psp2_qa_flags, PSP2_QA_FLAGS_SIZE);
     b[0x2d] |= 1;                          /* debug_flags[1] bit 0: verbose boot messages */
     /*
      * DIP switch area (+0x40): Second Loader copies it from Syscon scratch pad +0xe0,
@@ -352,6 +396,7 @@ static void psp2_init(MachineState *machine)
     uint8_t kbl_param[0x200];
     int n;
 
+    psp2_derive_qa_flags();
     /*
      * The firmware's core barriers and spinlocks need TCG's psp2 rules (serialized
      * turns out of the Secure world, waiting WFEs, the SEV progress rule and an
@@ -482,7 +527,7 @@ static void psp2_init(MachineState *machine)
     if (cmep_firmware) {
         /* HLE the state left by the unavailable on-chip MeP boot ROM before
          * entering the injected plaintext secure kernel. */
-        psp2_maika_apply_first_loader_handoff(maika, psp2_dtype);
+        psp2_maika_apply_first_loader_handoff(maika, psp2_dtype, psp2_qa_flags);
     }
     if (!skbl_prefix) {
         psp2_secmon_connect_maika(maika);
@@ -766,6 +811,28 @@ static void psp2_set_syscon_rtc_lost(Object *obj, bool value, Error **errp)
     psp2_syscon_rtc_lost = value;
 }
 
+static char *psp2_get_second_loader(Object *obj, Error **errp)
+{
+    return g_strdup(second_loader_path);
+}
+
+static void psp2_set_second_loader(Object *obj, const char *value, Error **errp)
+{
+    g_free(second_loader_path);
+    second_loader_path = g_strdup(value);
+}
+
+static char *psp2_get_qaf_root(Object *obj, Error **errp)
+{
+    return g_strdup(qaf_root_path);
+}
+
+static void psp2_set_qaf_root(Object *obj, const char *value, Error **errp)
+{
+    g_free(qaf_root_path);
+    qaf_root_path = g_strdup(value);
+}
+
 static char *psp2_get_syscon_touch(Object *obj, Error **errp)
 {
     return g_strdup(syscon_touch);
@@ -1009,6 +1076,14 @@ static void psp2_machine_class_init(ObjectClass *oc, const void *data)
         "HLE front panel schedule SECONDS:X/Y[/FORCE][;SECONDS:none...]: from each "
         "guest virtual second on, Syscon reports a contact there, in the panel's "
         "0..0x77f by 0..0x43f units, until a 'none' step lifts it");
+    object_class_property_add_str(oc, "second-loader", psp2_get_second_loader,
+                                  psp2_set_second_loader);
+    object_class_property_set_description(oc, "second-loader",
+        "decrypted SLB2 second_loader.bin; only the Qaf token key and IV are read from it");
+    object_class_property_add_str(oc, "qaf-root", psp2_get_qaf_root, psp2_set_qaf_root);
+    object_class_property_set_description(oc, "qaf-root",
+        "0x100-byte big-endian RSA modulus that stands in for Sony's Qaf signing key; a token "
+        "in syscon-nvs signed under it (tools/mkqaf.py) yields the console's QA flags");
     object_class_property_add_bool(oc, "syscon-rtc-lost",
                                    psp2_get_syscon_rtc_lost,
                                    psp2_set_syscon_rtc_lost);
