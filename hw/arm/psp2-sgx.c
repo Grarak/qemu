@@ -19,6 +19,12 @@
  * PSP2_SGX_TRACE=1 prints task, memory, register and periodic runnable-thread state.
  * Level 2 additionally prints each PDS and USSE instruction.
  * PSP2_SGX_STATE_TRACE=1 prints only one compact state sample per guest second.
+ * PSP2_SGX_EVENTLOG=1 prints one line per microkernel event (host kick, queued and run PDS
+ * events, TA start, tick and finish, ISP kick, render finished) stamped with guest time.
+ * PSP2_SGX_SLICE=N overrides the USSE instructions a tick may run, for experiments.
+ * PSP2_SGX_TA_IN_RENDER=1 lets the TA advance while a render is in flight. It is off by
+ * default: with it on the firmware's own core dump reports the GPU halted, so the two
+ * pipelines are not independent in the way that change assumed.
  */
 
 #include "qemu/osdep.h"
@@ -121,6 +127,39 @@ bool sgx_vread(Psp2Sgx *s, uint32_t va, unsigned n, uint32_t *val, const char *w
     return true;
 }
 
+bool sgx_vread_bytes(Psp2Sgx *s, uint32_t va, void *out, unsigned bytes, const char *what)
+{
+    uint8_t *data = out;
+
+    if ((uint64_t)va + bytes > 1ULL << 32) {
+        return false;
+    }
+    while (bytes) {
+        const unsigned count = MIN(bytes, 4096 - (va & 4095));
+        hwaddr pa;
+
+        if (!sgx_xlate(s, va, &pa, what)) {
+            return false;
+        }
+        sgx_phys_read(pa, data, count);
+        va += count;
+        data += count;
+        bytes -= count;
+    }
+    return true;
+}
+
+bool sgx_vread_words(Psp2Sgx *s, uint32_t va, uint32_t *out, unsigned words, const char *what)
+{
+    if (!sgx_vread_bytes(s, va, out, words * 4, what)) {
+        return false;
+    }
+    for (unsigned n = 0; n < words; n++) {
+        le32_to_cpus(&out[n]);
+    }
+    return true;
+}
+
 bool sgx_vwrite(Psp2Sgx *s, uint32_t va, unsigned n, uint32_t val, const char *what)
 {
     uint8_t buf[4];
@@ -168,6 +207,7 @@ static void sgx_kick(Psp2Sgx *s, unsigned core, uint32_t ir1)
     unsigned bank = SGX_CORE_BANK(core);
 
     TRACE(s, "SGX kick core %u IR1 0x%x\n", core, ir1);
+    EVENTLOG(s, "host kick core=%u ir1=%x", core, ir1);
     sgx_queue_pds(s, s->regs[(bank + SGX_OTHER_PDS_EXEC) / 4] & ~0xfu,
                   s->regs[(bank + SGX_OTHER_PDS_DATA) / 4] & 0x1f,
                   0, ir1, core + 1);
@@ -190,23 +230,23 @@ void sgx_service_end(Psp2Sgx *s, SgxThread *t)
         return;
     }
     unsigned pipe = s->thread_pipe[thread];
-    uint32_t bank = SGX_CORE_BANK(core - 1);
-    uint32_t *service = &s->regs[(bank + sgx_service_event_reg[pipe]) / 4];
-    uint32_t count = *service & SGX_SERV_EVENT_COUNT;
+    unsigned dm = s->thread_dm[thread];
     bool occupied = false;
 
     for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
         if (&s->thread[n] != t && s->thread[n].active &&
-            s->thread_core[n] == core && s->thread_pipe[n] == pipe) {
+            s->thread_core[n] == core && s->thread_pipe[n] == pipe &&
+            s->thread_dm[n] == dm) {
             occupied = true;
             break;
         }
     }
     *service = count | (occupied ? 0 : SGX_SERV_EVENT_EMPTY);
     if (core == 1) {
-        s->regs[sgx_service_event_reg[pipe] / 4] = *service;
+        s->regs[reg[pipe] / 4] = *service;
     }
-    TRACE(s, "SGX      event service core %u pipe %u %s count=%u\n",
+    TRACE(s, "SGX      %s service core %u pipe %u %s count=%u\n",
+          dm == SGX_PDSSB3_DM_PIXEL ? "pixel" : "event",
           core - 1, pipe, occupied ? "busy" : "empty", count);
     s->thread_core[thread] = 0;
     s->thread_pipe[thread] = 0;
@@ -377,7 +417,7 @@ void sgx_ta_start(Psp2Sgx *s, uint32_t directory, uint32_t pc)
     s->ta_pc = pc;
     s->ta_status = 1;
     s->ta_clip_count = 0;
-    s->ta_draw_count = 0;
+    s->ta_draw_count = s->ta_draw_words = 0;
     sgx_schedule(s);
 }
 
@@ -542,15 +582,15 @@ static void sgx_tick(void *opaque)
                 s->regs[SGX_USE0_SERV_EVENT / 4],
                 s->regs[SGX_USE1_SERV_EVENT / 4],
                 s->regs[0x4360 / 4], s->regs[0x436c / 4]);
-        if (s->trace || s->state_trace) {
-            for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
-                SgxThread *t = &s->thread[n];
+        for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
+            SgxThread *t = &s->thread[n];
 
-                if (t->active) {
-                    TRACE(s, "SGX STATE thread=%u base=%u pc=%x link=%x r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x\n",
-                          t->id, t->cbase, t->pc, t->lnk, t->r[0], t->r[1],
-                          t->r[2], t->r[3], t->r[4]);
-                }
+            if (t->active) {
+                fprintf(stderr, "SGX STATE thread=%u core=%u pipe=%u base=%u pc=%x link=%x "
+                        "p=%u%u%u%u r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x\n",
+                        t->id, s->thread_core[n], s->thread_pipe[n], t->cbase, t->pc,
+                        t->lnk, t->p[0], t->p[1], t->p[2], t->p[3], t->r[0], t->r[1],
+                        t->r[2], t->r[3], t->r[4]);
             }
         }
     }
@@ -598,20 +638,22 @@ static void psp2_sgx_reset(void *opaque)
     Psp2Sgx *s = opaque;
 
     s->isp_status = 0;
+    s->pds_fetch_valid = false;
+    sgx_vertex_cache_clear(s);
+    /* The draws these were filling in are being dropped with the scenes. */
+    sgx_vertex_discard(s);
 
     timer_del(s->timer);
     timer_del(s->event_timer);
-    s->scene_owned = s->scene_page = s->scene_context = s->scene_directory = 0;
+    s->scene_owned = s->scene_context = s->scene_directory = s->scene_page_count = 0;
+    memset(s->scene_pages, 0, sizeof(s->scene_pages));
     s->pbe_pending = s->pbe_sideband = s->pbe_flags = 0;
     memset(s->pbe_words, 0, sizeof(s->pbe_words));
     s->ta_pc = s->ta_directory = s->ta_status = s->ta_state_count = 0;
     s->ta_kick_pending = s->ta_kick_pc = s->ta_kick_directory = 0;
     s->ta_executing = s->ta_failed = false;
     s->ta_vertex_count = s->ta_primitive = 0;
-    s->ta_draw_count = 0;
-    memset(s->ta_draws, 0, sizeof(s->ta_draws));
-    memset(s->ta_draw_vertices, 0, sizeof(s->ta_draw_vertices));
-    memset(s->ta_draw_primitive, 0, sizeof(s->ta_draw_primitive));
+    s->ta_draw_count = s->ta_draw_words = 0;
     s->ta_next_pc = s->ta_clip_count = s->ta_draw_state_count = 0;
     memset(s->ta_clip, 0, sizeof(s->ta_clip));
     memset(s->ta_draw_state, 0, sizeof(s->ta_draw_state));
@@ -626,6 +668,7 @@ static void psp2_sgx_reset(void *opaque)
     memset(s->thread_pipe, 0, sizeof(s->thread_pipe));
     memset(s->pds_core, 0, sizeof(s->pds_core));
     s->pds_head = s->pds_count = s->next_id = s->rr = 0;
+    memset(s->timer_pending, 0, sizeof(s->timer_pending));
     for (unsigned core = 0; core < SGX_NCORES; core++) {
         s->event_deadline[core] = INT64_MAX;
     }
@@ -659,8 +702,8 @@ static void psp2_sgx_reset(void *opaque)
 
 static const VMStateDescription vmstate_sgx_thread = {
     .name = "psp2.sgx-thread",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(active, SgxThread),
         VMSTATE_UINT8(cbase, SgxThread),
@@ -674,13 +717,37 @@ static const VMStateDescription vmstate_sgx_thread = {
         VMSTATE_UINT32_ARRAY(r, SgxThread, SGX_NREG),
         VMSTATE_UINT32_ARRAY(o, SgxThread, SGX_NREG),
         VMSTATE_UINT32_ARRAY(pa, SgxThread, SGX_NREG),
+        VMSTATE_UINT32_ARRAY(fpi, SgxThread, 16),
         VMSTATE_END_OF_LIST()
     }
 };
 
+/* Loaded draws replace the retained ones; VMS_ALLOC allocates their arrays anew. */
+static int psp2_sgx_pre_load(void *opaque)
+{
+    Psp2Sgx *s = opaque;
+
+    g_clear_pointer(&s->ta_draw, g_free);
+    g_clear_pointer(&s->ta_draw_offset, g_free);
+    g_clear_pointer(&s->ta_draw_vertices, g_free);
+    g_clear_pointer(&s->ta_draw_primitive, g_free);
+    s->ta_draw_count = s->ta_draw_words = 0;
+    s->ta_draw_capacity = s->ta_draw_word_capacity = 0;
+    return 0;
+}
+
+/* Bounds the loaded draw and word counts before their arrays are allocated. */
+static bool psp2_sgx_draws_valid(void *opaque, int version_id)
+{
+    Psp2Sgx *s = opaque;
+
+    return s->ta_draw_count <= SGX_MAX_DRAWS && s->ta_draw_words <= SGX_MAX_DRAW_WORDS;
+}
+
 static int psp2_sgx_post_load(void *opaque, int version_id)
 {
     Psp2Sgx *s = opaque;
+    uint64_t words = 0;
 
     s->ta_executing = s->ta_failed = false;
     if (version_id < 6) {
@@ -690,11 +757,17 @@ static int psp2_sgx_post_load(void *opaque, int version_id)
         return -EINVAL;
     }
     if (version_id < 5) {
-        s->scene_owned = s->scene_page = s->scene_context = s->scene_directory = 0;
+        s->scene_owned = s->scene_context = s->scene_directory = s->scene_page_count = 0;
     }
     if (s->scene_owned > 1 || (s->scene_owned &&
-        (s->scene_page >= 65535 || s->scene_context > 1))) {
+        (!s->scene_page_count || s->scene_page_count > SGX_SCENE_PAGES ||
+         s->scene_context > 1))) {
         return -EINVAL;
+    }
+    for (unsigned n = 0; s->scene_owned && n < s->scene_page_count; n++) {
+        if (s->scene_pages[n] >= 65535) {
+            return -EINVAL;
+        }
     }
     if (version_id < 4) {
         s->pbe_pending = s->pbe_sideband = s->pbe_flags = 0;
@@ -715,15 +788,6 @@ static int psp2_sgx_post_load(void *opaque, int version_id)
         s->ta_next_pc = s->ta_clip_count = s->ta_draw_state_count = 0;
         memset(s->ta_clip, 0, sizeof(s->ta_clip));
         memset(s->ta_draw_state, 0, sizeof(s->ta_draw_state));
-    }
-    if (version_id < 7) {
-        s->ta_draw_count = 0;
-        memset(s->ta_draws, 0, sizeof(s->ta_draws));
-        if (s->ta_clip_count == 4 && s->ta_draw_state_count == 24) {
-            s->ta_draw_count = 1;
-            memcpy(s->ta_draws, s->ta_draw_state, 24 * 4);
-            memcpy(s->ta_draws + 24, s->ta_clip, 16 * 4);
-        }
     }
     if (version_id < 8) {
         memset(s->pds_core, 0, sizeof(s->pds_core));
@@ -747,6 +811,10 @@ static int psp2_sgx_post_load(void *opaque, int version_id)
         }
         sgx_event_timer_schedule(s);
     }
+    if (version_id < 16) {
+        /* Only event tasks were ever given a core before, so that is what a slot held. */
+        memset(s->thread_dm, SGX_PDSSB3_DM_EVENT, sizeof(s->thread_dm));
+    }
     if (version_id < 11) {
         s->ta_kick_pending = s->ta_kick_pc = s->ta_kick_directory = 0;
     }
@@ -769,22 +837,39 @@ static int psp2_sgx_post_load(void *opaque, int version_id)
         s->ta_vertex_count > SGX_MAX_VERTICES || s->ta_primitive > 4) {
         return -EINVAL;
     }
+    s->ta_draw_offset = g_new(uint32_t, s->ta_draw_count);
     for (unsigned n = 0; n < s->ta_draw_count; n++) {
         if (s->ta_draw_vertices[n] > SGX_MAX_VERTICES ||
             s->ta_draw_primitive[n] > 4) {
             return -EINVAL;
         }
+        s->ta_draw_offset[n] = words;
+        words += SGX_DRAW_STATE + (uint64_t)s->ta_draw_vertices[n] * SGX_DRAW_VERTEX;
     }
+    if (words != s->ta_draw_words) {
+        return -EINVAL;
+    }
+    s->ta_draw_capacity = s->ta_draw_count;
+    s->ta_draw_word_capacity = s->ta_draw_words;
     s->irq_level = -1;
     sgx_update_irq(s);
     return s->pds_head < SGX_MAX_PDS && s->pds_count <= SGX_MAX_PDS ? 0 : -EINVAL;
 }
 
+static int psp2_sgx_pre_save(void *opaque)
+{
+    /* A scene's draws are saved, so the vertices they are waiting for have to be
+     * in them before the save. */
+    return sgx_vertex_flush(opaque) ? 0 : -EIO;
+}
+
 static const VMStateDescription vmstate_psp2_sgx = {
     .name = "psp2.sgx",
-    .version_id = 9,
-    .minimum_version_id = 9,
+    .version_id = 13,
+    .minimum_version_id = 13,
+    .pre_load = psp2_sgx_pre_load,
     .post_load = psp2_sgx_post_load,
+    .pre_save = psp2_sgx_pre_save,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Psp2Sgx, SGX_SIZE / 4),
         VMSTATE_UINT32_ARRAY(sa, Psp2Sgx, SGX_NREG),
@@ -801,6 +886,7 @@ static const VMStateDescription vmstate_psp2_sgx = {
         VMSTATE_UINT32(rr, Psp2Sgx),
         VMSTATE_UINT8_ARRAY_V(thread_core, Psp2Sgx, SGX_MAX_THREADS, 8),
         VMSTATE_UINT8_ARRAY_V(thread_pipe, Psp2Sgx, SGX_MAX_THREADS, 8),
+        VMSTATE_UINT8_ARRAY_V(thread_dm, Psp2Sgx, SGX_MAX_THREADS, 16),
         VMSTATE_UINT32_V(ta_pc, Psp2Sgx, 2),
         VMSTATE_UINT32_V(ta_directory, Psp2Sgx, 2),
         VMSTATE_UINT32_V(ta_status, Psp2Sgx, 2),
@@ -821,20 +907,27 @@ static const VMStateDescription vmstate_psp2_sgx = {
         VMSTATE_UINT32_V(pbe_sideband, Psp2Sgx, 4),
         VMSTATE_UINT32_V(pbe_flags, Psp2Sgx, 4),
         VMSTATE_UINT32_V(scene_owned, Psp2Sgx, 5),
-        VMSTATE_UINT32_V(scene_page, Psp2Sgx, 5),
+        VMSTATE_UINT32_V(scene_page_count, Psp2Sgx, 13),
+        VMSTATE_UINT32_ARRAY_V(scene_pages, Psp2Sgx, SGX_SCENE_PAGES, 13),
         VMSTATE_UINT32_V(scene_context, Psp2Sgx, 5),
         VMSTATE_UINT32_V(scene_directory, Psp2Sgx, 5),
         VMSTATE_UINT32_V(isp_status, Psp2Sgx, 6),
         VMSTATE_UINT32_V(ta_draw_count, Psp2Sgx, 9),
-        VMSTATE_UINT32_ARRAY_V(ta_draws, Psp2Sgx, SGX_MAX_DRAWS * SGX_DRAW_WORDS, 9),
-        VMSTATE_UINT32_ARRAY_V(ta_draw_vertices, Psp2Sgx, SGX_MAX_DRAWS, 9),
-        VMSTATE_UINT32_ARRAY_V(ta_draw_primitive, Psp2Sgx, SGX_MAX_DRAWS, 9),
+        VMSTATE_UINT32_V(ta_draw_words, Psp2Sgx, 13),
+        VMSTATE_VALIDATE("psp2.sgx draw bounds", psp2_sgx_draws_valid),
+        VMSTATE_VARRAY_UINT32_ALLOC(ta_draw, Psp2Sgx, ta_draw_words, 13,
+                                    vmstate_info_uint32, uint32_t),
+        VMSTATE_VARRAY_UINT32_ALLOC(ta_draw_vertices, Psp2Sgx, ta_draw_count, 13,
+                                    vmstate_info_uint32, uint32_t),
+        VMSTATE_VARRAY_UINT32_ALLOC(ta_draw_primitive, Psp2Sgx, ta_draw_count, 13,
+                                    vmstate_info_uint32, uint32_t),
         VMSTATE_UINT32_V(ta_kick_pending, Psp2Sgx, 11),
         VMSTATE_UINT32_V(ta_kick_pc, Psp2Sgx, 11),
         VMSTATE_UINT32_V(ta_kick_directory, Psp2Sgx, 11),
         VMSTATE_TIMER_PTR(timer, Psp2Sgx),
         VMSTATE_TIMER_PTR_V(event_timer, Psp2Sgx, 8),
         VMSTATE_INT64_ARRAY_V(event_deadline, Psp2Sgx, SGX_NCORES, 8),
+        VMSTATE_BOOL_ARRAY_V(timer_pending, Psp2Sgx, SGX_NCORES, 15),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -846,6 +939,9 @@ void psp2_add_sgx(MemoryRegion *sysmem, qemu_irq *pic)
     s->irq = pic[0x34 - 32];
     s->trace = getenv("PSP2_SGX_TRACE") ? atoi(getenv("PSP2_SGX_TRACE")) : 0;
     s->state_trace = getenv("PSP2_SGX_STATE_TRACE") != NULL;
+    s->event_log = getenv("PSP2_SGX_EVENTLOG") != NULL;
+    sgx_vertex_cache_init(s);
+    s->renderer = psp2_sgx_vulkan_new();
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sgx_tick, s);
     s->event_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, sgx_event_timer_tick, s);
     memory_region_init_io(&s->iomem, NULL, &psp2_sgx_ops, s, "psp2.sgx", SGX_SIZE);

@@ -112,5 +112,9 @@ arm_common_ss.add(when: 'CONFIG_VEXPRESS', if_true: files('vexpress.c'))
 
 arm_common_ss.add(files('boot.c'))
 
-arm_common_ss.add(when: 'CONFIG_PSP2', if_true: files('psp2.c', 'psp2-secmon.c', 'psp2-timer.c', 'psp2-io.c', 'psp2-msif.c', 'psp2-udc.c', 'psp2-lpddr.c', 'psp2-debug-sdio.c', 'psp2-display.c', 'psp2-frame-stream.c', 'psp2-dmac.c', 'psp2-cmep.c', 'psp2-maika.c', 'psp2-venezia.c', 'psp2-sgx.c', 'psp2-sgx-usse.c', 'psp2-sgx-pds.c', 'psp2-sgx-scene.c', 'psp2-sgx-raster.c', 'mep/mep-core.c', 'mep/mep-ivc2.c'))
+psp2_vulkan = dependency('vulkan', required: false)
+if config_all_devices.has_key('CONFIG_PSP2') and not psp2_vulkan.found()
+  error('the psp2 machine renders SGX work with Vulkan: install the Vulkan headers and loader (libvulkan-dev)')
+endif
+arm_common_ss.add(when: 'CONFIG_PSP2', if_true: [files('psp2.c', 'psp2-secmon.c', 'psp2-timer.c', 'psp2-io.c', 'psp2-msif.c', 'psp2-udc.c', 'psp2-lpddr.c', 'psp2-debug-sdio.c', 'psp2-display.c', 'psp2-frame-stream.c', 'psp2-dmac.c', 'psp2-cmep.c', 'psp2-maika.c', 'psp2-venezia.c', 'psp2-sgx.c', 'psp2-sgx-usse.c', 'psp2-sgx-pds.c', 'psp2-sgx-scene.c', 'psp2-sgx-raster.c', 'psp2-sgx-shader.c', 'psp2-sgx-vulkan.c', 'mep/mep-core.c', 'mep/mep-ivc2.c'), psp2_vulkan])
 hw_common_arch += {'arm': arm_common_ss}

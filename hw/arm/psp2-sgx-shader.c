@@ -1,0 +1,5012 @@
+/*
+ * PlayStation Vita ("psp2") machine: host execution of native SGX USSE tasks.
+ *
+ * No GXP metadata or shader-name matching: operations and operands are decoded
+ * one instruction at a time and anything unsupported fails closed.
+ */
+#include "qemu/osdep.h"
+#include <math.h>
+#include "qapi/error.h"
+#include "qemu/bitops.h"
+#include "qemu/bswap.h"
+#include "psp2-sgx-shader.h"
+
+/*
+ * MAD forms multiply and then add. Never contract them into a fused
+ * multiply-add, whose rounding would depend on the host's FMA support.
+ */
+#ifdef __clang__
+#pragma STDC FP_CONTRACT OFF
+#else
+#pragma GCC optimize("fp-contract=off")
+#endif
+
+#define USSE_PHAS   UINT64_C(0xfa44070000000000)    /* final phase, no successor */
+#define USSE_NOP    UINT64_C(0xf800094000000000)
+#define USSE_EMIT   UINT64_C(0xfb275000a0200000)    /* EMITVTX */
+#define USSE_END    (UINT64_C(1) << 50)
+
+/*
+ * An immediate PHAS, whose USE1 half carries IMM (bit 18, always set
+ * here), END (19), MODE (13), RATE (11..12), WAITCOND (8..10) and TCOUNT (0..7) in fours,
+ * and whose USE0 half is the successor phase's absolute instruction index. In the whole
+ * 64-bit instruction those sit at 50, 51, 45, 43..44, 40..42 and 32..39.
+ */
+static inline bool usse_phas_imm(uint64_t insn)
+{
+    return ((insn >> 32) & ~UINT64_C(0x83fff)) == UINT64_C(0xfa440000);
+}
+
+enum { CH_X, CH_Y, CH_Z, CH_W, CH_ZERO, CH_ONE, CH_TWO, CH_HALF };
+
+static const char *const usse_channel[] = {
+    "x", "y", "z", "w", "0.0", "1.0", "2.0", "0.5",
+};
+static const float usse_constant[] = {
+    [CH_ZERO] = 0.0f, [CH_ONE] = 1.0f, [CH_TWO] = 2.0f, [CH_HALF] = 0.5f,
+};
+
+static const uint8_t usse_vec34_swizzle[16][4] = {
+    { CH_X, CH_X, CH_X, CH_X }, { CH_Y, CH_Y, CH_Y, CH_Y },
+    { CH_Z, CH_Z, CH_Z, CH_Z }, { CH_W, CH_W, CH_W, CH_W },
+    { CH_X, CH_Y, CH_Z, CH_W }, { CH_Y, CH_Z, CH_W, CH_W },
+    { CH_X, CH_Y, CH_Z, CH_Z }, { CH_X, CH_X, CH_Y, CH_Z },
+    { CH_X, CH_Y, CH_X, CH_Y }, { CH_X, CH_Y, CH_W, CH_Z },
+    { CH_Z, CH_X, CH_Y, CH_W }, { CH_Z, CH_W, CH_Z, CH_W },
+    { CH_Y, CH_Z, CH_X, CH_Z }, { CH_X, CH_X, CH_Y, CH_Y },
+    { CH_X, CH_Z, CH_W, CH_W }, { CH_X, CH_Y, CH_Z, CH_ONE },
+};
+
+/* Defined with the vector instructions below. */
+static bool vec_constant_value(const SgxVecOperand *op, unsigned channel, float *value,
+                               Error **errp);
+
+/* A decoded texture sample; see smp_decode(). */
+typedef struct SmpInsn {
+    uint8_t dest_bank;          /* SGX_VEC_TEMP or SGX_VEC_PRIMARY */
+    uint8_t dest;               /* first result word */
+    bool f32;                   /* FCONV F32: four result words, otherwise two F16 words */
+    uint8_t lod_mode;
+    uint8_t drc;                /* the dependent read counter a WDF waits on */
+    SgxVecOperand coord, state, lod;
+} SmpInsn;
+
+static bool smp_decode(uint64_t insn, SmpInsn *smp, Error **errp);
+
+/*
+ * SPIR-V
+ *
+ * Fragment tasks are straight-line, so register words are SSA values while the
+ * program is decoded: no function variables are needed.
+ */
+enum {
+    SPV_OP_UNDEF = 1,
+    SPV_OP_EXT_INST_IMPORT = 11,
+    SPV_OP_EXT_INST = 12,
+    SPV_OP_ENTRY_POINT = 15,
+    SPV_OP_EXECUTION_MODE = 16,
+    SPV_OP_CAPABILITY = 17,
+    SPV_OP_TYPE_VOID = 19,
+    SPV_OP_TYPE_INT = 21,
+    SPV_OP_TYPE_FLOAT = 22,
+    SPV_OP_TYPE_VECTOR = 23,
+    SPV_OP_TYPE_IMAGE = 25,
+    SPV_OP_TYPE_SAMPLED_IMAGE = 27,
+    SPV_OP_TYPE_ARRAY = 28,
+    SPV_OP_TYPE_STRUCT = 30,
+    SPV_OP_TYPE_POINTER = 32,
+    SPV_OP_TYPE_FUNCTION = 33,
+    SPV_OP_CONSTANT = 43,
+    SPV_OP_CONSTANT_COMPOSITE = 44,
+    SPV_OP_FUNCTION = 54,
+    SPV_OP_FUNCTION_END = 56,
+    SPV_OP_VARIABLE = 59,
+    SPV_OP_LOAD = 61,
+    SPV_OP_STORE = 62,
+    SPV_OP_ACCESS_CHAIN = 65,
+    SPV_OP_DECORATE = 71,
+    SPV_OP_MEMBER_DECORATE = 72,
+    SPV_OP_VECTOR_SHUFFLE = 79,
+    SPV_OP_COMPOSITE_CONSTRUCT = 80,
+    SPV_OP_COMPOSITE_EXTRACT = 81,
+    SPV_OP_COMPOSITE_INSERT = 82,
+    SPV_OP_IMAGE_SAMPLE_IMPLICIT_LOD = 87,
+    SPV_OP_IMAGE_FETCH = 95,
+    SPV_OP_IMAGE = 100,
+    SPV_OP_CONVERT_F_TO_S = 110,
+    SPV_OP_BITCAST = 124,
+    SPV_OP_FNEGATE = 127,
+    SPV_OP_FADD = 129,
+    SPV_OP_FSUB = 131,
+    SPV_OP_FMUL = 133,
+    SPV_OP_FDIV = 136,
+    /* Compute modules need integer, logical and control-flow operations too. */
+    SPV_OP_TYPE_BOOL = 20,
+    SPV_OP_TYPE_RUNTIME_ARRAY = 29,
+    SPV_OP_CONSTANT_TRUE = 41,
+    SPV_OP_CONSTANT_FALSE = 42,
+    SPV_OP_CONVERT_F_TO_U = 109,
+    SPV_OP_CONVERT_U_TO_F = 112,
+    SPV_OP_IADD = 128,
+    SPV_OP_ISUB = 130,
+    SPV_OP_IMUL = 132,
+    SPV_OP_UMOD = 137,
+    SPV_OP_LOGICAL_OR = 166,
+    SPV_OP_LOGICAL_AND = 167,
+    SPV_OP_LOGICAL_NOT = 168,
+    SPV_OP_SELECT = 169,
+    SPV_OP_IEQUAL = 170,
+    SPV_OP_INOT_EQUAL = 171,
+    SPV_OP_UGREATER_THAN_EQUAL = 174,
+    SPV_OP_ULESS_THAN = 176,
+    SPV_OP_FORD_EQUAL = 180,
+    SPV_OP_FORD_LESS_THAN = 184,
+    SPV_OP_FORD_LESS_THAN_EQUAL = 188,
+    SPV_OP_FORD_GREATER_THAN_EQUAL = 190,
+    SPV_OP_SHIFT_RIGHT_LOGICAL = 194,
+    SPV_OP_BITWISE_AND = 199,
+    SPV_OP_SELECTION_MERGE = 247,
+    SPV_OP_LABEL = 248,
+    SPV_OP_BRANCH = 249,
+    SPV_OP_BRANCH_CONDITIONAL = 250,
+    SPV_OP_RETURN = 253,
+};
+
+enum {
+    SPV_DECORATION_BLOCK = 2,
+    SPV_DECORATION_BUFFER_BLOCK = 3,    /* a storage buffer, as SPIR-V 1.0 declares one */
+    SPV_DECORATION_ARRAY_STRIDE = 6,
+    SPV_DECORATION_BUILT_IN = 11,
+    SPV_DECORATION_NO_PERSPECTIVE = 13,
+    SPV_DECORATION_LOCATION = 30,
+    SPV_DECORATION_BINDING = 33,
+    SPV_DECORATION_DESCRIPTOR_SET = 34,
+    SPV_DECORATION_OFFSET = 35,
+    SPV_BUILT_IN_POSITION = 0,
+    SPV_BUILT_IN_FRAG_COORD = 15,
+    SPV_IMAGE_OPERAND_LOD = 2,
+    SPV_STORAGE_UNIFORM_CONSTANT = 0,
+    SPV_STORAGE_INPUT = 1,
+    SPV_STORAGE_UNIFORM = 2,
+    SPV_STORAGE_OUTPUT = 3,
+    SPV_STORAGE_PRIVATE = 6,
+    SPV_STORAGE_FUNCTION = 7,
+    SPV_STORAGE_STORAGE_BUFFER = 12,
+    SPV_DECORATION_NON_WRITABLE = 24,
+    SPV_BUILT_IN_GLOBAL_INVOCATION_ID = 28,
+    SPV_MODEL_VERTEX = 0,
+    SPV_MODEL_FRAGMENT = 4,
+    SPV_MODEL_GLCOMPUTE = 5,
+    SPV_MODE_ORIGIN_UPPER_LEFT = 7,
+    SPV_MODE_LOCAL_SIZE = 17,
+    SPV_CAPABILITY_SHADER = 1,
+    SPV_DIM_2D = 1,
+    GLSL_FABS = 4,
+    GLSL_FLOOR = 8,
+    GLSL_EXP2 = 29,
+    GLSL_LOG2 = 30,
+    GLSL_INVERSE_SQRT = 32,
+    GLSL_FMIN = 37,
+    GLSL_FMAX = 40,
+    GLSL_FCLAMP = 43,
+    GLSL_PACK_UNORM4X8 = 55,
+    GLSL_PACK_HALF2X16 = 58,
+    GLSL_UNPACK_HALF2X16 = 62,
+    GLSL_UNPACK_UNORM4X8 = 64,
+};
+
+/* Sections in the order of the module's logical layout. */
+enum { SPV_PREAMBLE, SPV_ANNOTATIONS, SPV_GLOBALS, SPV_CODE, SPV_SECTIONS };
+
+/* Entry point interface variables: the vertex stage has up to 9 inputs and 17 outputs. */
+#define SPV_INTERFACE_MAX 32
+
+typedef struct SpvConstant {
+    uint32_t type, value, id;
+} SpvConstant;
+
+typedef struct SpvModule {
+    GArray *section[SPV_SECTIONS];
+    GArray *constants;
+    uint32_t interface[SPV_INTERFACE_MAX];
+    unsigned interfaces;
+    uint32_t bound, glsl, main;
+    uint32_t type_void, type_function, type_int, type_uint, type_float;
+    uint32_t type_vec2, type_vec4, undef_uint, undef_float;
+} SpvModule;
+
+#define SPV_WORDS(...) ((const uint32_t[]){ __VA_ARGS__ })
+#define SPV_COUNT(...) (sizeof(SPV_WORDS(__VA_ARGS__)) / sizeof(uint32_t))
+#define SPV_EMIT(m, section, opcode, ...) \
+    spv_emit((m), (section), (opcode), SPV_WORDS(__VA_ARGS__), SPV_COUNT(__VA_ARGS__))
+#define SPV_OP(m, opcode, type, ...) \
+    spv_op((m), (opcode), (type), SPV_WORDS(__VA_ARGS__), SPV_COUNT(__VA_ARGS__))
+
+static uint32_t spv_id(SpvModule *m)
+{
+    return m->bound++;
+}
+
+static void spv_emit(SpvModule *m, unsigned section, uint32_t opcode,
+                     const uint32_t *operand, unsigned count)
+{
+    uint32_t head = (count + 1) << 16 | opcode;
+
+    g_array_append_val(m->section[section], head);
+    g_array_append_vals(m->section[section], operand, count);
+}
+
+/* A function-body instruction with a result. */
+static uint32_t spv_op(SpvModule *m, uint32_t opcode, uint32_t type,
+                       const uint32_t *operand, unsigned count)
+{
+    uint32_t head[3] = { (count + 3) << 16 | opcode, type, spv_id(m) };
+
+    g_array_append_vals(m->section[SPV_CODE], head, 3);
+    g_array_append_vals(m->section[SPV_CODE], operand, count);
+    return head[2];
+}
+
+static void spv_init(SpvModule *m)
+{
+    *m = (SpvModule){ .bound = 1 };
+    for (unsigned i = 0; i < SPV_SECTIONS; i++) {
+        m->section[i] = g_array_new(FALSE, FALSE, sizeof(uint32_t));
+    }
+    m->constants = g_array_new(FALSE, FALSE, sizeof(SpvConstant));
+    m->glsl = spv_id(m);
+    m->main = spv_id(m);
+    m->type_void = spv_id(m);
+    m->type_function = spv_id(m);
+    m->type_int = spv_id(m);
+    m->type_uint = spv_id(m);
+    m->type_float = spv_id(m);
+    m->type_vec2 = spv_id(m);
+    m->type_vec4 = spv_id(m);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_VOID, m->type_void);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_FUNCTION, m->type_function, m->type_void);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_INT, m->type_int, 32, 1);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_INT, m->type_uint, 32, 0);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_FLOAT, m->type_float, 32);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_VECTOR, m->type_vec2, m->type_float, 2);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_VECTOR, m->type_vec4, m->type_float, 4);
+    SPV_EMIT(m, SPV_CODE, SPV_OP_FUNCTION, m->type_void, m->main, 0, m->type_function);
+    SPV_EMIT(m, SPV_CODE, SPV_OP_LABEL, spv_id(m));
+}
+
+static void spv_free(SpvModule *m)
+{
+    for (unsigned i = 0; i < SPV_SECTIONS; i++) {
+        g_array_unref(m->section[i]);
+    }
+    g_array_unref(m->constants);
+}
+
+static GArray *spv_finish(SpvModule *m, uint32_t model)
+{
+    /* "GLSL.std.450" and "main", NUL-terminated, in little-endian words. */
+    static const uint32_t glsl_name[] = { 0x4c534c47, 0x6474732e, 0x3035342e, 0 };
+    uint32_t entry[4 + SPV_INTERFACE_MAX] = { model, m->main, 0x6e69616d, 0 };
+    GArray *module = g_array_new(FALSE, FALSE, sizeof(uint32_t));
+    uint32_t header[5];
+
+    spv_emit(m, SPV_CODE, SPV_OP_RETURN, NULL, 0);
+    spv_emit(m, SPV_CODE, SPV_OP_FUNCTION_END, NULL, 0);
+    SPV_EMIT(m, SPV_PREAMBLE, SPV_OP_CAPABILITY, SPV_CAPABILITY_SHADER);
+    spv_emit(m, SPV_PREAMBLE, SPV_OP_EXT_INST_IMPORT,
+             SPV_WORDS(m->glsl, glsl_name[0], glsl_name[1], glsl_name[2], glsl_name[3]), 5);
+    memcpy(entry + 4, m->interface, m->interfaces * sizeof(uint32_t));
+    spv_emit(m, SPV_PREAMBLE, SPV_OP_ENTRY_POINT, entry, 4 + m->interfaces);
+    if (model == SPV_MODEL_FRAGMENT) {
+        SPV_EMIT(m, SPV_PREAMBLE, SPV_OP_EXECUTION_MODE, m->main, SPV_MODE_ORIGIN_UPPER_LEFT);
+    } else if (model == SPV_MODEL_GLCOMPUTE) {
+        SPV_EMIT(m, SPV_PREAMBLE, SPV_OP_EXECUTION_MODE, m->main, SPV_MODE_LOCAL_SIZE,
+                 SGX_VERTEX_LOCAL_SIZE, 1, 1);
+    }
+    header[0] = 0x07230203;
+    header[1] = 0x00010000;
+    header[2] = 0;
+    header[3] = m->bound;
+    header[4] = 0;
+    g_array_append_vals(module, header, 5);
+    for (unsigned i = 0; i < SPV_SECTIONS; i++) {
+        g_array_append_vals(module, m->section[i]->data, m->section[i]->len);
+    }
+    spv_free(m);
+    return module;
+}
+
+static uint32_t spv_constant(SpvModule *m, uint32_t type, uint32_t value)
+{
+    SpvConstant constant = { type, value, 0 };
+
+    for (guint i = 0; i < m->constants->len; i++) {
+        const SpvConstant *known = &g_array_index(m->constants, SpvConstant, i);
+
+        if (known->type == type && known->value == value) {
+            return known->id;
+        }
+    }
+    constant.id = spv_id(m);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_CONSTANT, type, constant.id, value);
+    g_array_append_val(m->constants, constant);
+    return constant.id;
+}
+
+static uint32_t spv_float(SpvModule *m, float value)
+{
+    uint32_t bits;
+
+    memcpy(&bits, &value, sizeof(bits));
+    return spv_constant(m, m->type_float, bits);
+}
+
+static uint32_t spv_undef(SpvModule *m, uint32_t type, uint32_t *id)
+{
+    if (!*id) {
+        *id = spv_id(m);
+        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_UNDEF, type, *id);
+    }
+    return *id;
+}
+
+static uint32_t spv_undef_uint(SpvModule *m)
+{
+    return spv_undef(m, m->type_uint, &m->undef_uint);
+}
+
+static uint32_t spv_undef_float(SpvModule *m)
+{
+    return spv_undef(m, m->type_float, &m->undef_float);
+}
+
+static uint32_t spv_variable(SpvModule *m, uint32_t storage, uint32_t type)
+{
+    uint32_t pointer = spv_id(m), variable = spv_id(m);
+
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_POINTER, pointer, storage, type);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_VARIABLE, pointer, variable, storage);
+    if (storage == SPV_STORAGE_INPUT || storage == SPV_STORAGE_OUTPUT) {
+        assert(m->interfaces < SPV_INTERFACE_MAX);
+        m->interface[m->interfaces++] = variable;
+    }
+    return variable;
+}
+
+static uint32_t spv_located(SpvModule *m, uint32_t storage, uint32_t type,
+                            uint32_t location)
+{
+    uint32_t variable = spv_variable(m, storage, type);
+
+    SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, variable, SPV_DECORATION_LOCATION, location);
+    return variable;
+}
+
+GArray *sgx_vertex_passthrough(unsigned sets)
+{
+    SpvModule m;
+    uint32_t position, output;
+
+    assert(sets <= SGX_VERTEX_SETS);
+    spv_init(&m);
+    position = spv_located(&m, SPV_STORAGE_INPUT, m.type_vec4, 0);
+    output = spv_variable(&m, SPV_STORAGE_OUTPUT, m.type_vec4);
+    SPV_EMIT(&m, SPV_ANNOTATIONS, SPV_OP_DECORATE, output, SPV_DECORATION_BUILT_IN,
+             SPV_BUILT_IN_POSITION);
+    SPV_EMIT(&m, SPV_CODE, SPV_OP_STORE, output,
+             SPV_OP(&m, SPV_OP_LOAD, m.type_vec4, position));
+    for (unsigned n = 0; n < sets; n++) {
+        uint32_t input = spv_located(&m, SPV_STORAGE_INPUT, m.type_vec4, n + 1);
+        uint32_t value = SPV_OP(&m, SPV_OP_LOAD, m.type_vec4, input);
+
+        output = spv_located(&m, SPV_STORAGE_OUTPUT, m.type_vec4, n * 2);
+        SPV_EMIT(&m, SPV_CODE, SPV_OP_STORE, output, value);
+        output = spv_located(&m, SPV_STORAGE_OUTPUT, m.type_vec4, n * 2 + 1);
+        SPV_EMIT(&m, SPV_ANNOTATIONS, SPV_OP_DECORATE, output, SPV_DECORATION_NO_PERSPECTIVE);
+        SPV_EMIT(&m, SPV_CODE, SPV_OP_STORE, output, value);
+    }
+    return spv_finish(&m, SPV_MODEL_VERTEX);
+}
+
+GArray *sgx_fragment_background(void)
+{
+    SpvModule m;
+    uint32_t image, sampled, ivec2, texture, coord, output, value, texel;
+
+    spv_init(&m);
+    image = spv_id(&m);
+    sampled = spv_id(&m);
+    ivec2 = spv_id(&m);
+    SPV_EMIT(&m, SPV_GLOBALS, SPV_OP_TYPE_IMAGE, image, m.type_float, SPV_DIM_2D, 0, 0, 0, 1, 0);
+    SPV_EMIT(&m, SPV_GLOBALS, SPV_OP_TYPE_SAMPLED_IMAGE, sampled, image);
+    SPV_EMIT(&m, SPV_GLOBALS, SPV_OP_TYPE_VECTOR, ivec2, m.type_int, 2);
+    texture = spv_variable(&m, SPV_STORAGE_UNIFORM_CONSTANT, sampled);
+    SPV_EMIT(&m, SPV_ANNOTATIONS, SPV_OP_DECORATE, texture, SPV_DECORATION_DESCRIPTOR_SET, 0);
+    SPV_EMIT(&m, SPV_ANNOTATIONS, SPV_OP_DECORATE, texture, SPV_DECORATION_BINDING, 1);
+    coord = spv_variable(&m, SPV_STORAGE_INPUT, m.type_vec4);
+    SPV_EMIT(&m, SPV_ANNOTATIONS, SPV_OP_DECORATE, coord, SPV_DECORATION_BUILT_IN,
+             SPV_BUILT_IN_FRAG_COORD);
+    output = spv_located(&m, SPV_STORAGE_OUTPUT, m.type_vec4, 0);
+    value = SPV_OP(&m, SPV_OP_LOAD, m.type_vec4, coord);
+    value = SPV_OP(&m, SPV_OP_VECTOR_SHUFFLE, m.type_vec2, value, value, 0, 1);
+    value = SPV_OP(&m, SPV_OP_CONVERT_F_TO_S, ivec2, value);
+    texel = SPV_OP(&m, SPV_OP_LOAD, sampled, texture);
+    texel = SPV_OP(&m, SPV_OP_IMAGE, image, texel);
+    texel = SPV_OP(&m, SPV_OP_IMAGE_FETCH, m.type_vec4, texel, value, SPV_IMAGE_OPERAND_LOD,
+                   spv_constant(&m, m.type_int, 0));
+    SPV_EMIT(&m, SPV_CODE, SPV_OP_STORE, output, texel);
+    return spv_finish(&m, SPV_MODEL_FRAGMENT);
+}
+
+/*
+ * Fragment tasks
+ *
+ * Supports straight-line F16 SA colour moves, texture sampling and
+ * multiplication, U8 packing and the SOP2 and SOPWM blends, which are lowered
+ * to fixed-function Vulkan blending with the same factors: the patched
+ * program's final blend, and the fx8 SOP2s a program composites its own layers
+ * over the target with, whose chain becomes one premultiplied source-over.
+ * Other vector
+ * instructions are lowered lane by lane from sgx_vec_decode(), with word copies,
+ * dependent texture reads and an F16 output. This is not a generic USSE
+ * compiler: branches, predicates and other instruction classes fail. A register
+ * word read before any write is undefined in the shell forms. In the vector path
+ * only temporaries are, as the unified store is not cleared. Undefined lanes can
+ * reach the stored colour, where they become OpUndef; as a texture coordinate or
+ * a blend input they fail.
+ */
+typedef struct FragmentState {
+    SpvModule m;
+    uint32_t pa[SGX_USSE_REGISTERS], r[SGX_USSE_REGISTERS], o[SGX_USSE_REGISTERS];
+    bool initialized[SGX_USSE_REGISTERS], r_initialized[SGX_USSE_REGISTERS];
+    bool o_initialized[SGX_USSE_REGISTERS];
+    /*
+     * F16 halves (bit 0 low, bit 1 high) with no defined value in a word that is
+     * not initialized; a write computed them from an unwritten FPINTERNAL lane or
+     * temporary word.
+     */
+    uint8_t pa_undefined[SGX_USSE_REGISTERS], r_undefined[SGX_USSE_REGISTERS];
+    uint8_t o_undefined[SGX_USSE_REGISTERS];
+    bool packed[SGX_USSE_REGISTERS], packed_output[SGX_USSE_REGISTERS];
+    bool packed_temp[SGX_USSE_REGISTERS];   /* U8 pack destinations among the temporaries */
+    uint8_t o_packed_undefined[SGX_USSE_REGISTERS];     /* U8 pack lanes, bit 0 = x */
+    /*
+     * The colour an fx8 SOP2 chain has composited over the target, by bank
+     * (SGX_VEC_TEMP, SGX_VEC_OUTPUT or SGX_VEC_PRIMARY) and word: a vec4 already
+     * scaled by its own coverage, which the target's colour joins with one minus
+     * its alpha lane. Zero where a word holds no such colour.
+     */
+    uint32_t over[SGX_VEC_SECONDARY][SGX_USSE_REGISTERS];
+    uint32_t fpi[16];           /* FPINTERNAL lanes as float values, 0 while undefined */
+    uint32_t secondary[SGX_FRAGMENT_SECONDARY_WORDS];
+    uint32_t sa_block, sa_word, texture[SGX_FRAGMENT_TEXTURES], texture_type, unit[2];
+    uint32_t varying[SGX_VERTEX_SETS][2];   /* perspective-correct, then linear */
+} FragmentState;
+
+static uint32_t frag_word(FragmentState *f, const uint32_t *bank, unsigned index)
+{
+    return bank[index] ? bank[index] : spv_undef_uint(&f->m);
+}
+
+static uint32_t frag_pack_half(FragmentState *f, uint32_t pair)
+{
+    return SPV_OP(&f->m, SPV_OP_EXT_INST, f->m.type_uint, f->m.glsl, GLSL_PACK_HALF2X16, pair);
+}
+
+static uint32_t frag_unpack_half(FragmentState *f, uint32_t word)
+{
+    return SPV_OP(&f->m, SPV_OP_EXT_INST, f->m.type_vec2, f->m.glsl, GLSL_UNPACK_HALF2X16, word);
+}
+
+static uint32_t frag_lane(FragmentState *f, uint32_t vector, unsigned lane)
+{
+    return SPV_OP(&f->m, SPV_OP_COMPOSITE_EXTRACT, f->m.type_float, vector, lane);
+}
+
+/* xy (first = 0) or zw (first = 2) of a vec4. */
+static uint32_t frag_pair(FragmentState *f, uint32_t vector, unsigned first)
+{
+    return SPV_OP(&f->m, SPV_OP_VECTOR_SHUFFLE, f->m.type_vec2, vector, vector, first, first + 1);
+}
+
+static uint32_t frag_float(FragmentState *f, uint32_t word)
+{
+    return SPV_OP(&f->m, SPV_OP_BITCAST, f->m.type_float, word);
+}
+
+static uint32_t frag_bits(FragmentState *f, uint32_t value)
+{
+    return SPV_OP(&f->m, SPV_OP_BITCAST, f->m.type_uint, value);
+}
+
+/* Constant vec4 of 0.0 or 1.0, the clamp bounds of normalized packing. */
+static uint32_t frag_unit(FragmentState *f, bool one)
+{
+    if (!f->unit[one]) {
+        uint32_t lane = spv_float(&f->m, one ? 1.0f : 0.0f);
+
+        f->unit[one] = spv_id(&f->m);
+        SPV_EMIT(&f->m, SPV_GLOBALS, SPV_OP_CONSTANT_COMPOSITE, f->m.type_vec4, f->unit[one],
+                 lane, lane, lane, lane);
+    }
+    return f->unit[one];
+}
+
+/*
+ * An SA word from the uniform block at set 0, binding 0. std140 aligns array
+ * elements to 16 bytes, so the block holds the words as uvec4 elements.
+ */
+static uint32_t frag_secondary(FragmentState *f, unsigned word)
+{
+    SpvModule *m = &f->m;
+
+    if (!f->sa_block) {
+        uint32_t uvec4 = spv_id(m), array = spv_id(m), block = spv_id(m);
+
+        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_VECTOR, uvec4, m->type_uint, 4);
+        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_ARRAY, array, uvec4,
+                 spv_constant(m, m->type_uint, SGX_FRAGMENT_SECONDARY_WORDS / 4));
+        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_STRUCT, block, array);
+        SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, array, SPV_DECORATION_ARRAY_STRIDE, 16);
+        SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, block, SPV_DECORATION_BLOCK);
+        SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_MEMBER_DECORATE, block, 0, SPV_DECORATION_OFFSET, 0);
+        f->sa_block = spv_variable(m, SPV_STORAGE_UNIFORM, block);
+        SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, f->sa_block,
+                 SPV_DECORATION_DESCRIPTOR_SET, 0);
+        SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, f->sa_block, SPV_DECORATION_BINDING, 0);
+        f->sa_word = spv_id(m);
+        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_POINTER, f->sa_word, SPV_STORAGE_UNIFORM,
+                 m->type_uint);
+    }
+    if (!f->secondary[word]) {
+        uint32_t pointer = SPV_OP(m, SPV_OP_ACCESS_CHAIN, f->sa_word, f->sa_block,
+                                  spv_constant(m, m->type_int, 0),
+                                  spv_constant(m, m->type_int, word / 4),
+                                  spv_constant(m, m->type_int, word % 4));
+
+        f->secondary[word] = SPV_OP(m, SPV_OP_LOAD, m->type_uint, pointer);
+    }
+    return f->secondary[word];
+}
+
+/*
+ * Texture coordinate set n as a vec4: perspective-correct at input location 2n,
+ * linear in screen space at 2n + 1.
+ */
+static uint32_t frag_varying(FragmentState *f, unsigned set, bool linear)
+{
+    if (!f->varying[set][linear]) {
+        uint32_t input = spv_located(&f->m, SPV_STORAGE_INPUT, f->m.type_vec4,
+                                     set * 2 + linear);
+
+        if (linear) {
+            SPV_EMIT(&f->m, SPV_ANNOTATIONS, SPV_OP_DECORATE, input,
+                     SPV_DECORATION_NO_PERSPECTIVE);
+        }
+        f->varying[set][linear] = SPV_OP(&f->m, SPV_OP_LOAD, f->m.type_vec4, input);
+    }
+    return f->varying[set][linear];
+}
+
+static uint32_t frag_sample(FragmentState *f, unsigned binding, uint32_t coordinate)
+{
+    SpvModule *m = &f->m;
+    uint32_t sampler;
+
+    if (!f->texture_type) {
+        uint32_t image = spv_id(m);
+
+        f->texture_type = spv_id(m);
+        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_IMAGE, image, m->type_float, SPV_DIM_2D,
+                 0, 0, 0, 1, 0);
+        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_SAMPLED_IMAGE, f->texture_type, image);
+    }
+    if (!f->texture[binding]) {
+        f->texture[binding] = spv_variable(m, SPV_STORAGE_UNIFORM_CONSTANT, f->texture_type);
+        SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, f->texture[binding],
+                 SPV_DECORATION_DESCRIPTOR_SET, 0);
+        SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, f->texture[binding],
+                 SPV_DECORATION_BINDING, binding + 1);
+    }
+    sampler = SPV_OP(m, SPV_OP_LOAD, f->texture_type, f->texture[binding]);
+    return SPV_OP(m, SPV_OP_IMAGE_SAMPLE_IMPLICIT_LOD, m->type_vec4, sampler, coordinate);
+}
+
+/* The SSA words and written flags of the temporary, output or primary bank. */
+static uint32_t *frag_bank(FragmentState *f, unsigned bank, bool **written, uint8_t **undefined)
+{
+    switch (bank) {
+    case SGX_VEC_TEMP:
+        *written = f->r_initialized;
+        *undefined = f->r_undefined;
+        return f->r;
+    case SGX_VEC_OUTPUT:
+        *written = f->o_initialized;
+        *undefined = f->o_undefined;
+        return f->o;
+    default:
+        *written = f->initialized;
+        *undefined = f->pa_undefined;
+        return f->pa;
+    }
+}
+
+/* Stores a word whose undefined F16 halves leave it uninitialized. */
+static void frag_store(FragmentState *f, unsigned bank, unsigned word, uint32_t bits,
+                       uint8_t undefined)
+{
+    bool *written;
+    uint8_t *halves;
+    uint32_t *words = frag_bank(f, bank, &written, &halves);
+
+    words[word] = bits;
+    written[word] = !undefined;
+    halves[word] = undefined;
+    if (bank < SGX_VEC_SECONDARY) {
+        f->over[bank][word] = 0;
+    }
+    if (bank == SGX_VEC_PRIMARY) {
+        f->packed[word] = false;
+    } else if (bank == SGX_VEC_OUTPUT) {
+        f->packed_output[word] = false;
+    } else if (bank == SGX_VEC_TEMP) {
+        f->packed_temp[word] = false;
+    }
+}
+
+/*
+ * Loads a word a vector write or the interface defined, with its undefined halves.
+ * The unified store is not cleared, so a temporary nothing wrote is wholly
+ * undefined; primary and output words nothing wrote fail.
+ */
+static bool frag_load(FragmentState *f, unsigned bank, unsigned word, uint32_t *bits,
+                      uint8_t *undefined, Error **errp)
+{
+    const uint32_t *words;
+    uint8_t *halves;
+    bool *written;
+
+    *undefined = 0;
+    if (bank == SGX_VEC_SECONDARY) {
+        if (word >= SGX_FRAGMENT_SECONDARY_WORDS) {
+            error_setg(errp, "SA word %u is beyond the uniform block", word);
+            return false;
+        }
+        *bits = frag_secondary(f, word);
+        return true;
+    }
+    words = frag_bank(f, bank, &written, &halves);
+    if (word < SGX_USSE_REGISTERS && bank == SGX_VEC_TEMP && !written[word] && !halves[word]) {
+        *bits = spv_undef_uint(&f->m);
+        *undefined = 3;
+        return true;
+    }
+    if (word >= SGX_USSE_REGISTERS || (!written[word] && !halves[word])) {
+        error_setg(errp, "read of unwritten word %u in bank %u", word, bank);
+        return false;
+    }
+    *bits = words[word];
+    *undefined = written[word] ? 0 : halves[word];
+    return true;
+}
+
+/*
+ * The halves of a stored F16 word as float lanes, low half first. A half with no
+ * defined value reads as 0.0 and sets its bit in the result.
+ */
+static uint8_t frag_halves(FragmentState *f, uint32_t bits, bool written, uint8_t halves,
+                           uint32_t *lane)
+{
+    const uint8_t undefined = written ? 0 : halves;
+    const uint32_t pair = undefined == 3 ? 0 : frag_unpack_half(f, bits);
+
+    for (unsigned k = 0; k < 2; k++) {
+        lane[k] = (undefined & (1u << k)) ? spv_float(&f->m, 0) : frag_lane(f, pair, k);
+    }
+    return undefined;
+}
+
+/*
+ * The stored colour, with OpUndef in the lanes (bit 0 = x) that have no defined
+ * value. They become OpUndef only here, so no arithmetic or packing combines
+ * them with defined lanes.
+ */
+static uint32_t frag_color(FragmentState *f, uint32_t color, uint8_t undefined)
+{
+    for (unsigned lane = 0; lane < 4; lane++) {
+        if (undefined & (1u << lane)) {
+            color = SPV_OP(&f->m, SPV_OP_COMPOSITE_INSERT, f->m.type_vec4,
+                           spv_undef_float(&f->m), color, lane);
+        }
+    }
+    return color;
+}
+
+/*
+ * A source lane as a float value, as vec_read() evaluates it, or 0 when the lane
+ * has no defined value: an unwritten FPINTERNAL lane or temporary word, or a value
+ * computed from one.
+ */
+static bool frag_vec_read(FragmentState *f, const SgxVecOperand *op, unsigned lane,
+                          uint32_t *value, Error **errp)
+{
+    SpvModule *m = &f->m;
+    const unsigned channel = op->lane[lane];
+    uint32_t bits;
+    uint8_t undefined;
+    float constant;
+
+    if (op->u8) {
+        error_setg(errp, "U8 unpack in a fragment program not modelled");
+        return false;
+    }
+    if (channel >= CH_ZERO) {
+        *value = spv_float(m, usse_constant[channel]);
+    } else if (op->bank == SGX_VEC_INTERNAL) {
+        *value = f->fpi[op->number * 4 + channel];
+    } else if (op->bank == SGX_VEC_CONSTANT) {
+        if (!vec_constant_value(op, channel, &constant, errp)) {
+            return false;
+        }
+        *value = spv_float(m, constant);
+    } else if (!frag_load(f, op->bank, op->number + (op->f16 ? channel / 2 : channel),
+                          &bits, &undefined, errp)) {
+        return false;
+    } else if (op->f16 ? undefined & (1u << (channel & 1)) : undefined) {
+        *value = 0;
+    } else {
+        *value = op->f16 ? frag_lane(f, frag_unpack_half(f, bits), channel & 1) :
+                           frag_float(f, bits);
+    }
+    if (!*value) {
+        return true;
+    }
+    if (op->modifier & SGX_VEC_ABS) {
+        *value = SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl, GLSL_FABS, *value);
+    }
+    if (op->modifier & SGX_VEC_NEGATE) {
+        *value = SPV_OP(m, SPV_OP_FNEGATE, m->type_float, *value);
+    }
+    return true;
+}
+
+/* Writes the destination lanes from results computed before any of them. */
+static bool frag_vec_write(FragmentState *f, const SgxVecInsn *vec, const uint32_t *result,
+                           Error **errp)
+{
+    SpvModule *m = &f->m;
+    const SgxVecOperand *dest = &vec->dest;
+
+    for (unsigned lane = 0; lane < 4; lane++) {
+        const unsigned word = dest->number + (dest->f16 ? lane / 2 : lane);
+        const unsigned pair = lane & ~1u;
+        uint32_t half[2], bits, *words;
+        uint8_t undefined = 0, *halves;
+        bool *written;
+
+        if (!(vec->mask & (1u << lane))) {
+            continue;
+        }
+        if (dest->bank == SGX_VEC_INTERNAL) {
+            f->fpi[dest->number * 4 + lane] = result[lane];
+            continue;
+        }
+        if (dest->bank != SGX_VEC_TEMP && dest->bank != SGX_VEC_OUTPUT &&
+            dest->bank != SGX_VEC_PRIMARY) {
+            error_setg(errp, "vector write to bank %u", dest->bank);
+            return false;
+        }
+        if (word >= SGX_USSE_REGISTERS) {
+            error_setg(errp, "vector write beyond unified-store word %u", word);
+            return false;
+        }
+        if (!dest->f16) {
+            frag_store(f, dest->bank, word,
+                       result[lane] ? frag_bits(f, result[lane]) : spv_undef_uint(m),
+                       result[lane] ? 0 : 3);
+            continue;
+        }
+        if (lane != pair && (vec->mask & (1u << pair))) {
+            continue;       /* written with the low half of its word */
+        }
+        /*
+         * A half the instruction does not write keeps its previous value, which
+         * is undefined in a word nothing wrote; keeping it is not a read.
+         */
+        words = frag_bank(f, dest->bank, &written, &halves);
+        for (unsigned k = 0; k < 2; k++) {
+            if (vec->mask & (1u << (pair + k))) {
+                half[k] = result[pair + k];
+            } else if (written[word] || (halves[word] && !(halves[word] & (1u << k)))) {
+                half[k] = frag_lane(f, frag_unpack_half(f, words[word]), k);
+            } else {
+                half[k] = 0;
+            }
+            if (!half[k]) {
+                half[k] = spv_float(m, 0);
+                undefined |= 1u << k;
+            }
+        }
+        bits = SPV_OP(m, SPV_OP_COMPOSITE_CONSTRUCT, m->type_vec2, half[0], half[1]);
+        frag_store(f, dest->bank, word, frag_pack_half(f, bits), undefined);
+    }
+    return true;
+}
+
+/* The written lanes of a decoded vector operation, as sgx_vec_execute() computes them. */
+static bool frag_vec_compute(FragmentState *f, const SgxVecInsn *vec, uint32_t *result,
+                             Error **errp)
+{
+    SpvModule *m = &f->m;
+
+    if (vec->predicate >= 0) {
+        error_setg(errp, "predicated vector instruction");
+        return false;
+    }
+    if (!vec->mask) {
+        /* A zero word is such a VECMAD; compiled programs write something. */
+        error_setg(errp, "vector instruction writes no lane");
+        return false;
+    }
+    if (vec->op == SGX_VEC_MOVC) {
+        error_setg(errp, "conditional vector move in a fragment program not modelled");
+        return false;
+    }
+    for (unsigned lane = 0; lane < 4; lane++) {
+        uint32_t a, b, c = 0;
+
+        if (!(vec->mask & (1u << lane))) {
+            continue;
+        }
+        /* A lane computed from an undefined value stays undefined (0). */
+        switch (vec->op) {
+        case SGX_VEC_MOV:
+            if (!frag_vec_read(f, &vec->src[vec->source[lane]], lane, &result[lane], errp)) {
+                return false;
+            }
+            break;
+        case SGX_VEC_DOT:
+            for (unsigned k = 0; k < vec->dot_lanes; k++) {
+                if (!frag_vec_read(f, &vec->src[0], k, &a, errp) ||
+                    !frag_vec_read(f, &vec->src[1], k, &b, errp)) {
+                    return false;
+                }
+                if (!a || !b || (k && !result[lane])) {
+                    result[lane] = 0;
+                    continue;
+                }
+                a = SPV_OP(m, SPV_OP_FMUL, m->type_float, a, b);
+                result[lane] = k ? SPV_OP(m, SPV_OP_FADD, m->type_float, result[lane], a) : a;
+            }
+            break;
+        case SGX_VEC_RSQ:
+        case SGX_VEC_RCP:
+        case SGX_VEC_LOG:
+        case SGX_VEC_EXP:
+            if (!frag_vec_read(f, &vec->src[0], lane, &a, errp)) {
+                return false;
+            }
+            if (!a) {
+                result[lane] = 0;
+            } else if (vec->op == SGX_VEC_RCP) {
+                result[lane] = SPV_OP(m, SPV_OP_FDIV, m->type_float, spv_float(m, 1.0f), a);
+            } else {
+                result[lane] = SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl,
+                                      vec->op == SGX_VEC_RSQ ? GLSL_INVERSE_SQRT :
+                                      vec->op == SGX_VEC_LOG ? GLSL_LOG2 : GLSL_EXP2, a);
+            }
+            break;
+        default:
+            if (!frag_vec_read(f, &vec->src[0], lane, &a, errp) ||
+                !frag_vec_read(f, &vec->src[1], lane, &b, errp) ||
+                (vec->op == SGX_VEC_MAD && !frag_vec_read(f, &vec->src[2], lane, &c, errp))) {
+                return false;
+            }
+            if (!a || !b || (vec->op == SGX_VEC_MAD && !c)) {
+                result[lane] = 0;
+            } else if (vec->op == SGX_VEC_MAD || vec->op == SGX_VEC_MUL) {
+                a = SPV_OP(m, SPV_OP_FMUL, m->type_float, a, b);
+                result[lane] = vec->op == SGX_VEC_MUL ? a :
+                               SPV_OP(m, SPV_OP_FADD, m->type_float, a, c);
+            } else if (vec->op == SGX_VEC_ADD) {
+                result[lane] = SPV_OP(m, SPV_OP_FADD, m->type_float, a, b);
+            } else if (vec->op == SGX_VEC_MIN || vec->op == SGX_VEC_MAX) {
+                result[lane] = SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl,
+                                      vec->op == SGX_VEC_MIN ? GLSL_FMIN : GLSL_FMAX, a, b);
+            } else {
+                b = SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl, GLSL_FLOOR, b);
+                result[lane] = SPV_OP(m, SPV_OP_FSUB, m->type_float, a, b);
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+/* Decoded vector operations on SSA values: every operation reads before any writes. */
+static bool frag_vector(FragmentState *f, const SgxVecInsn *vec, unsigned count,
+                        Error **errp)
+{
+    uint32_t result[SGX_VEC_OPS][4] = { { 0 } };
+
+    for (unsigned n = 0; n < count; n++) {
+        if (!frag_vec_compute(f, &vec[n], result[n], errp)) {
+            return false;
+        }
+    }
+    for (unsigned n = 0; n < count; n++) {
+        if (!frag_vec_write(f, &vec[n], result[n], errp)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+typedef struct UsseWordCopy {
+    uint8_t dest_bank, dest, source_bank, source;
+} UsseWordCopy;
+
+/*
+ * VBW OR with a zero immediate, the compiler's word copy in pixel and vertex
+ * programs, in the field layout of the interpreter's sgx_vbw(): no predicate,
+ */
+static bool usse_word_copy(uint64_t insn, UsseWordCopy *copy)
+{
+    static const uint8_t dest_banks[3] = { SGX_VEC_TEMP, SGX_VEC_OUTPUT, SGX_VEC_PRIMARY };
+    static const uint8_t source_banks[4] = {
+        SGX_VEC_TEMP, SGX_VEC_OUTPUT, SGX_VEC_PRIMARY, SGX_VEC_SECONDARY,
+    };
+    const uint32_t hi = insn >> 32, lo = insn;
+
+    if ((insn >> 59) != 0x0a || (hi & 0xc) != 0x8 || ((hi >> 24) & 7) ||
+        ((hi >> 16) & 15) != 1 || (hi & 0xfff0) || (hi & 3) == 3 ||
+        ((lo >> 28) & 3) != 2 || (lo & 0x1fc07f)) {
+        return false;
+    }
+    copy->dest_bank = dest_banks[hi & 3];
+    copy->dest = (lo >> 21) & 127;
+    copy->source_bank = source_banks[lo >> 30];
+    copy->source = (lo >> 7) & 127;
+    /*
+     * The top four temporary numbers alias FPINTERNAL i0..i3, and a copy moves
+     * lane x: InitialSetup's 50c10008efc03880 is Sony's "or.u32 i2.x, sa113.x, 0x0".
+     */
+    if (copy->dest_bank == SGX_VEC_TEMP && copy->dest >= 124) {
+        copy->dest_bank = SGX_VEC_INTERNAL;
+        copy->dest -= 124;
+    }
+    if (copy->source_bank == SGX_VEC_TEMP && copy->source >= 124) {
+        copy->source_bank = SGX_VEC_INTERNAL;
+        copy->source -= 124;
+    }
+    return true;
+}
+
+typedef struct UssePack {
+    uint8_t dest_bank, dest;        /* the packed word; its number counts words */
+    uint8_t source_bank, source;    /* the first of the source's two F16 words */
+    bool end;
+} UssePack;
+
+/*
+ * VPCK U8 <- F16 with the scale flag, Sony's "pack.u8.f16.scl": the four half
+ * floats of a register pair become the four bytes of one destination word, the
+ * low byte from the lane the first component select names. libpaf's glow
+ * program (the GXP at libpaf.elf offset 0x301660, which the initial setup's
+ * date and time page draws) packs into temporaries with 40810a3c201d8000,
+ * which psp2shaderperf lists as "pack.u8.f16.scl r0.xyzw, r0.xyzw"; the
+ * patcher's output pack 40a40a3da01d8000 is the same conversion into o0.
+ *
+ * The fields:
+ * USE1 bits 11..9 hold the source format (5, F16), 8..6 the destination format
+ * (0, U8), 5..2 the destination mask and 1..0 its bank; USE0 bit 18 is the
+ * scale flag, bits 27..21 the destination word, 13..8 the doubled source pair
+ * and bits 1..0, 17..16, 15..14 and 20..19 the source component each
+ * destination lane takes. The scale flag makes the integer side normalised,
+ * and is the only combination the assembler accepts for a float and an integer
+ * format (SCALE applies only when converting between integer and
+ * floating point). Normalised U8 is also one of the
+ * conversions the hardware runs over a whole vector, four channels with a
+ * sparse swizzle, so the selects
+ * name destination lanes directly. Unscaled U8 instead converts two channels
+ * and replicates them into both halves of the destination, which no program
+ * here needs.
+ *
+ * An F16 source leaves source 2 undecoded, so its bank, number and extension
+ * bit carry whatever the assembler left there. USE1 bit 21 is ignored:
+ * Sony's compiler sets it in the patcher's
+ * packs and clears it in libpaf's.
+ */
+static bool usse_pack_decode(uint64_t insn, UssePack *pck)
+{
+    static const uint8_t dest_banks[3] = { SGX_VEC_TEMP, SGX_VEC_OUTPUT, SGX_VEC_PRIMARY };
+    static const uint8_t source_banks[4] = {
+        SGX_VEC_TEMP, SGX_VEC_OUTPUT, SGX_VEC_PRIMARY, SGX_VEC_SECONDARY,
+    };
+    const uint32_t hi = insn >> 32, lo = insn;
+
+    /* PCKUNPCK, unpredicated, unrepeated, no destination or source 1 bank extension. */
+    if ((insn >> 59) != 0x08 || ((hi >> 24) & 7) || (hi & 0x000a0000) || ((hi >> 12) & 15) ||
+        ((hi >> 9) & 7) != 5 || ((hi >> 6) & 7) != 0 || ((hi >> 2) & 15) != 15 ||
+        (hi & 3) == 3) {
+        return false;
+    }
+    /* The scale flag, and the identity component selection x, y, z, w. */
+    if (!(lo & (UINT32_C(1) << 18)) || (lo & 3) || ((lo >> 16) & 3) != 1 ||
+        ((lo >> 14) & 3) != 2 || ((lo >> 19) & 3) != 3) {
+        return false;
+    }
+    pck->dest_bank = dest_banks[hi & 3];
+    pck->dest = (lo >> 21) & 127;
+    pck->source_bank = source_banks[lo >> 30];
+    pck->source = ((lo >> 8) & 63) * 2;
+    pck->end = insn & USSE_END;
+    return true;
+}
+
+/*
+ * The factor a SOP2 selector names, once its complement bit is added: a
+ * complement turns ZERO into ONE and source 1's alpha into one minus it, and
+ * takes anything else out of the modelled range.
+ */
+enum { SOP2_ZERO, SOP2_ONE, SOP2_ALPHA, SOP2_ONE_MINUS_ALPHA, SOP2_OTHER };
+
+typedef struct UsseSop2 {
+    uint64_t insn;
+    uint8_t dest_bank, dest;            /* every number counts words */
+    uint8_t source_bank[2], source[2];  /* source 1, a layer's colour, then source 2 */
+    uint8_t color[2], alpha[2];         /* the factor each source is scaled by */
+    bool modifier;                      /* a complemented source 1 or a negated alpha */
+    uint8_t color_op, alpha_op;         /* ADD, SUB, MIN, MAX */
+    bool end;
+} UsseSop2;
+
+/*
+ * SOP2, the integer unit's two-source blend.
+ * One word holds both halves
+ * of the operation: USE1 bits 8..6 and 5..3 select the factor the colour
+ * channels scale source 1 and source 2 by, complemented by bits 24 and 15, and
+ * bits 21..20 and 10..9 select the alpha factors, complemented by bits 11 and 2.
+ * USE0 bits 19..18 and 17..16 hold the colour and alpha operations, bits 20, 15
+ * and 14 complement a source or negate the alpha result, and the destination and
+ * two sources are the usual undoubled 7-bit numbers. psp2shaderperf prints the
+ * alpha half as a second "+add.fx8" line under the same entry number, not as a
+ * second instruction word.
+ *
+ * Only the ZERO and SRC1ALPHA selectors are decoded, which with their complement
+ * bits give the four factors 0, 1, source 1's alpha and one minus it. Everything
+ * else (SRC1, SRC2, SRC2ALPHA, MINSRC1A1MSRC2A, the doubled and offset
+ * selectors, a predicate, a repeat, a bank extension or a secondary-bank
+ * destination) is left to the fixed-function blend path and its message. NOSCHED
+ * and SKIPINV are ignored: neither changes a result.
+ */
+static bool usse_sop2_decode(uint64_t insn, UsseSop2 *sop)
+{
+    static const uint8_t color_select[8] = {
+        SOP2_ZERO, SOP2_OTHER, SOP2_OTHER, SOP2_ALPHA,
+        SOP2_OTHER, SOP2_OTHER, SOP2_OTHER, SOP2_OTHER,
+    };
+    static const uint8_t alpha_select[4] = { SOP2_ZERO, SOP2_ALPHA, SOP2_OTHER, SOP2_OTHER };
+    static const uint8_t banks[4] = {
+        SGX_VEC_TEMP, SGX_VEC_OUTPUT, SGX_VEC_PRIMARY, SGX_VEC_SECONDARY,
+    };
+    const uint32_t hi = insn >> 32, lo = insn;
+
+    /* SOP2, unpredicated, unrepeated, no bank extension, unified-store destination. */
+    if ((insn >> 59) != 16 || ((hi >> 25) & 3) || (hi & 0x000b7000) || (hi & 3) == 3) {
+        return false;
+    }
+    sop->insn = insn;
+    sop->dest_bank = banks[hi & 3];
+    sop->dest = (lo >> 21) & 127;
+    sop->source_bank[0] = banks[lo >> 30];
+    sop->source[0] = (lo >> 7) & 127;
+    sop->source_bank[1] = banks[(lo >> 28) & 3];
+    sop->source[1] = lo & 127;
+    sop->color[0] = color_select[(hi >> 6) & 7] + ((hi >> 24) & 1);
+    sop->color[1] = color_select[(hi >> 3) & 7] + ((hi >> 15) & 1);
+    sop->alpha[0] = alpha_select[(hi >> 20) & 3] + ((hi >> 11) & 1);
+    sop->alpha[1] = alpha_select[(hi >> 9) & 3] + ((hi >> 2) & 1);
+    sop->modifier = lo & 0x0010c000;
+    sop->color_op = (lo >> 18) & 3;
+    sop->alpha_op = (lo >> 16) & 3;
+    sop->end = insn & USSE_END;
+    return true;
+}
+
+/* One source's contribution: its lane, scaled by the factor its selector named. */
+static uint32_t frag_sop2_term(FragmentState *f, uint8_t factor, const uint32_t *scale,
+                               uint32_t color, unsigned lane)
+{
+    uint32_t value;
+
+    if (factor == SOP2_ZERO) {
+        return 0;
+    }
+    value = frag_lane(f, color, lane);
+    return factor == SOP2_ONE ? value :
+           SPV_OP(&f->m, SPV_OP_FMUL, f->m.type_float, value, scale[factor]);
+}
+
+/*
+ * An fx8 SOP2 that composites a packed layer over the target's colour and
+ * carries on, which libpaf's glow program (the GXP at libpaf.elf offset
+ * 0x301660) blends its three layers with: 80808ade10200000 is Sony's
+ *   "add.fx8 pa1.xyz, r0.www * r0.xyz, (1.0 - r0.www) * o0.xyz"
+ *   "+add.fx8 pa1.---w, r0.---w, (1.0 - r0.---w) * o0.---w".
+ * fx8 is the unit's unsigned 8-bit fixed-point format: each byte of a register
+ * is a channel from 0 to 1, x in the low byte, exactly what the scaled VPCK
+ * before it wrote, so a layer arrives as UnpackUnorm4x8 of its packed word.
+ *
+ * The target's own colour is never a value here. o0 holds it until the program
+ * writes o0 (psp2shaderperf's User's Guide, "Output Registers": o0 and o1
+ * "contain the current color value and can be considered as read/write"), and
+ * the target's contribution is left to the blend state. So each register a chain
+ * writes keeps only the part that does not depend on the target, premultiplied,
+ * and the target follows it with the factor one minus that colour's alpha.
+ *
+ * That invariant holds for the two factor combinations accepted here, and for
+ * the zero colour standing for an unwritten o0. With source 1's alpha a, the
+ * target's factor t and the alpha half's factors g1 and g2, one step gives
+ * alpha g1 * a + g2 * A over a chain whose alpha is A and factor 1 - A, so the
+ * new factor t = g2 * (1 - A) equals one minus the new alpha only when t = g2
+ * and g2 = 1 - g1 * a: either g1 = 1 and g2 = 1 - a (a layer over what is
+ * already there) or g1 = 0 and g2 = 1 (an additive pass that keeps the alpha).
+ * The colour factor for source 1 is free.
+ *
+ * Not modelled, and unreachable in this program: the hardware's saturation and
+ * 8-bit rounding of each step, which cannot apply to a colour the target's part
+ * has not been added to yet. A composite that never leaves 0..1 is exact, and
+ * Vulkan clamps source, destination and factors for a fixed-point attachment
+ * before it blends.
+ */
+static bool frag_sop2_over(FragmentState *f, const UsseSop2 *sop, bool output_f16,
+                           uint32_t *output, SgxBlend *blend, Error **errp)
+{
+    SpvModule *m = &f->m;
+    uint32_t scale[SOP2_OTHER] = { 0 }, lane[4], bits = 0, color, target, result;
+    uint8_t undefined = 0, *halves;
+    bool packed = false, *written;
+    uint32_t *words;
+
+    if (sop->modifier) {
+        error_setg(errp, "fx8 SOP2 source complement or negated alpha not modelled");
+        return false;
+    }
+    if (sop->color_op || sop->alpha_op) {
+        error_setg(errp, "fx8 SOP2 SUB, MIN or MAX not modelled");
+        return false;
+    }
+    if (sop->color[0] >= SOP2_OTHER || sop->color[1] >= SOP2_OTHER ||
+        sop->alpha[0] >= SOP2_OTHER || sop->alpha[1] >= SOP2_OTHER) {
+        error_setg(errp, "fx8 SOP2 factor selectors %08x not modelled",
+                   (uint32_t)(sop->insn >> 32));
+        return false;
+    }
+    /* The target keeps the same factor on every channel, and it is one minus the alpha. */
+    if (sop->color[1] != sop->alpha[1] ||
+        sop->alpha[1] != (sop->alpha[0] == SOP2_ONE ? SOP2_ONE_MINUS_ALPHA :
+                          sop->alpha[0] == SOP2_ZERO ? SOP2_ONE : SOP2_OTHER)) {
+        error_setg(errp, "fx8 SOP2 does not composite over the target");
+        return false;
+    }
+    /* Source 1 is a layer the program packed; the target is never a layer. */
+    if (sop->source_bank[0] == SGX_VEC_TEMP) {
+        packed = f->packed_temp[sop->source[0]];
+        bits = f->r[sop->source[0]];
+    } else if (sop->source_bank[0] == SGX_VEC_PRIMARY) {
+        packed = f->packed[sop->source[0]];
+        bits = f->pa[sop->source[0]];
+    } else if (sop->source_bank[0] == SGX_VEC_OUTPUT) {
+        packed = f->packed_output[sop->source[0]];
+        bits = f->o[sop->source[0]];
+        undefined = f->o_packed_undefined[sop->source[0]];
+    }
+    if (!packed) {
+        error_setg(errp, "fx8 SOP2 source 1 is not a packed colour");
+        return false;
+    }
+    if (undefined) {
+        error_setg(errp, "fx8 SOP2 blends undefined lanes");
+        return false;
+    }
+    color = SPV_OP(m, SPV_OP_EXT_INST, m->type_vec4, m->glsl, GLSL_UNPACK_UNORM4X8, bits);
+    /* Source 2 is an earlier step's colour, or the target's own in an unwritten o0. */
+    target = sop->source_bank[1] < SGX_VEC_SECONDARY ?
+             f->over[sop->source_bank[1]][sop->source[1]] : 0;
+    if (!target) {
+        if (sop->source_bank[1] != SGX_VEC_OUTPUT || sop->source[1] || f->o_initialized[0] ||
+            f->o_undefined[0] || f->packed_output[0]) {
+            error_setg(errp, "fx8 SOP2 source 2 is not a colour over the target");
+            return false;
+        }
+        target = frag_unit(f, false);
+    }
+    scale[SOP2_ALPHA] = frag_lane(f, color, 3);
+    scale[SOP2_ONE_MINUS_ALPHA] = SPV_OP(m, SPV_OP_FSUB, m->type_float, spv_float(m, 1.0f),
+                                         scale[SOP2_ALPHA]);
+    for (unsigned k = 0; k < 4; k++) {
+        const uint8_t *factor = k == 3 ? sop->alpha : sop->color;
+        uint32_t a = frag_sop2_term(f, factor[0], scale, color, k);
+        uint32_t b = frag_sop2_term(f, factor[1], scale, target, k);
+
+        lane[k] = a && b ? SPV_OP(m, SPV_OP_FADD, m->type_float, a, b) :
+                  a ? a : b ? b : spv_float(m, 0);
+    }
+    result = SPV_OP(m, SPV_OP_COMPOSITE_CONSTRUCT, m->type_vec4, lane[0], lane[1], lane[2],
+                    lane[3]);
+    /*
+     * The destination holds an fx8 colour, neither halves nor bytes, so the word
+     * itself is left uninitialized: a later F16 read of it fails or reads
+     * undefined, as a pack's destination does.
+     */
+    words = frag_bank(f, sop->dest_bank, &written, &halves);
+    words[sop->dest] = 0;
+    written[sop->dest] = false;
+    halves[sop->dest] = 0;
+    if (sop->dest_bank == SGX_VEC_PRIMARY) {
+        f->packed[sop->dest] = false;
+    } else if (sop->dest_bank == SGX_VEC_OUTPUT) {
+        f->packed_output[sop->dest] = false;
+        f->o_packed_undefined[sop->dest] = 0;
+    } else {
+        f->packed_temp[sop->dest] = false;
+    }
+    f->over[sop->dest_bank][sop->dest] = result;
+    if (!sop->end) {
+        return true;
+    }
+    if (sop->dest_bank != SGX_VEC_OUTPUT || sop->dest) {
+        error_setg(errp, "end instruction does not write output zero");
+        return false;
+    }
+    if (output_f16) {
+        error_setg(errp, "U8 output into an F16 target");
+        return false;
+    }
+    /*
+     * The composited colour is the shader's, and the target joins it with one
+     * minus its alpha: VkBlendFactor ONE and ONE_MINUS_SRC_ALPHA with
+     * VK_BLEND_OP_ADD on both colour and alpha.
+     */
+    *output = result;
+    *blend = (SgxBlend){
+        .enable = true,
+        .src_color = 1,
+        .dst_color = 7,
+        .src_alpha = 1,
+        .dst_alpha = 7,
+        .write_mask = 15,
+    };
+    return true;
+}
+
+typedef struct FragmentMove {
+    uint64_t insn;
+    uint8_t dest, source;       /* the destination is a temporary */
+    bool source_pa;
+} FragmentMove;
+
+/* Scalar copies and F32 moves observed in shell programs. */
+static const FragmentMove fragment_moves[] = {
+    { 0x5001000820000300, 0, 6, false },
+    { 0x50010008a0000000, 0, 0, true },
+    { 0x3800050802000080, 1, 5, false },
+    { 0x38000508020800c0, 5, 7, false },
+    { 0x38000508020000c0, 1, 7, false },
+    { 0x3800050882080000, 5, 1, true },
+    { 0x38000508820c0000, 7, 1, true },
+};
+
+typedef struct FragmentHalfAdd {
+    uint64_t insn;
+    uint8_t dest;               /* PA word; its y lane is kept */
+    bool pa[2];                 /* left, right: PA or temporary */
+    uint8_t word[2], lane[2];
+} FragmentHalfAdd;
+
+/* VF16ADD forms observed in shell programs. */
+static const FragmentHalfAdd fragment_half_adds[] = {
+    { 0x10a43086006d9001, 2, { false, false }, { 1, 3 }, { 1, 1 } },
+    { 0x1080308280401040, 2, { true, false }, { 2, 1 }, { 0, 1 } },
+    { 0x1080308280001040, 0, { true, false }, { 2, 1 }, { 0, 1 } },
+    { 0x1080308280401000, 2, { true, false }, { 0, 1 }, { 0, 1 } },
+    { 0x10803082a0001040, 0, { true, true }, { 2, 1 }, { 0, 1 } },
+    { 0x10803082a0001001, 0, { true, true }, { 0, 3 }, { 0, 1 } },
+};
+
+/*
+ * The framebuffer blend that ends a patched fragment program: an SOP2 or SOPWM
+ * of the colour packed into PA0 (source 1) and the target's colour in o0
+ * (source 2), into o0: o0 holds the destination and PA0 the source, both in
+ * 8888 format.
+ *
+ * Each source is scaled by the factor its selector names, complemented by its
+ * modifier, and the operation adds the scaled sources or subtracts source 2's
+ * from source 1's. GL's ONE is a complemented ZERO. SOP2 selects its alpha
+ * factors apart; SOPWM's selectors
+ * scale all four channels, which alpha-only writes need.
+ * alpha-only writes. Doubled or offset selectors, SOPWM's MINSRC1A1MSRC2A,
+ * source complements, negated alpha, repeats, partial write masks, MIN and MAX
+ * are not modelled.
+ */
+static bool frag_blend_decode(uint64_t insn, SgxBlend *blend, Error **errp)
+{
+    /* The VkBlendFactor each selector names; a complement is the ONE_MINUS_ factor after it. */
+    static const uint8_t sop2_color[8] = { 0, 2, 4, 6, 8, 14, UINT8_MAX, UINT8_MAX };
+    static const uint8_t sop2_alpha[4] = { 0, 6, 8, UINT8_MAX };
+    static const uint8_t sopwm[8] = { 0, UINT8_MAX, 2, 6, UINT8_MAX, UINT8_MAX, 4, 8 };
+    const uint32_t hi = insn >> 32, lo = insn;
+    const bool wm = (hi >> 27) == 18;
+    const char *name = wm ? "SOPWM" : "SOP2";
+    uint8_t select[4], complement[4], op[2];
+    bool swapped;
+
+    /* SPRED, NOSCHED, DBEXT, S1BEXT and S2BEXT, SOP2's repeat count and SOPWM's bit 2. */
+    if ((hi & 0x064b0000) || (hi & (wm ? 4 : 0x7000))) {
+        error_setg(errp, "%s predicate, repeat or bank extension not modelled", name);
+        return false;
+    }
+    if (!(hi & 0x00040000)) {
+        error_setg(errp, "%s without END not modelled", name);
+        return false;
+    }
+    /* A D1BANK of OUTPUT. The usual sources are PA0 then o0; reverse
+     * subtract swaps them because SGX SOP2 only encodes source 1 minus source 2. */
+    swapped = !wm && (lo & 0xffe03fff) == 0x60000000;
+    if ((hi & 3) != 1 || (!swapped &&
+        (lo & (wm ? 0xffffffff : 0xffe03fff)) != 0x90000000)) {
+        error_setg(errp, "%s registers %x/%08x not modelled", name, hi & 3, lo);
+        return false;
+    }
+    if (wm) {
+        select[0] = select[2] = sopwm[(hi >> 6) & 7];
+        select[1] = select[3] = sopwm[(hi >> 3) & 7];
+        complement[0] = complement[2] = (hi >> 24) & 1;
+        complement[1] = complement[3] = (hi >> 15) & 1;
+        op[0] = (hi >> 20) & 3;
+        op[1] = (hi >> 9) & 3;
+    } else {
+        /* SRC1MOD, ASRC1MOD and ADSTMOD. */
+        if (lo & 0x0010c000) {
+            error_setg(errp, "SOP2 source complement or negated alpha not modelled");
+            return false;
+        }
+        select[0] = sop2_color[(hi >> 6) & 7];
+        select[1] = sop2_color[(hi >> 3) & 7];
+        select[2] = sop2_alpha[(hi >> 20) & 3];
+        select[3] = sop2_alpha[(hi >> 9) & 3];
+        complement[0] = (hi >> 24) & 1;
+        complement[1] = (hi >> 15) & 1;
+        complement[2] = (hi >> 11) & 1;
+        complement[3] = (hi >> 2) & 1;
+        op[0] = (lo >> 18) & 3;
+        op[1] = (lo >> 16) & 3;
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        if (select[k] == UINT8_MAX || (complement[k] && select[k] > 8)) {
+            error_setg(errp, "%s factor selectors %08x not modelled", name, hi);
+            return false;
+        }
+    }
+    /* ADD and SUB are VK_BLEND_OP_ADD and VK_BLEND_OP_SUBTRACT. */
+    if (op[0] > 1 || op[1] > 1) {
+        error_setg(errp, "%s MIN or MAX not modelled", name);
+        return false;
+    }
+    *blend = (SgxBlend){
+        .enable = true,
+        .src_color = select[swapped ? 1 : 0] + complement[swapped ? 1 : 0],
+        .dst_color = select[swapped ? 0 : 1] + complement[swapped ? 0 : 1],
+        .color_op = op[0] && swapped ? 2 : op[0],
+        .src_alpha = select[swapped ? 3 : 2] + complement[swapped ? 3 : 2],
+        .dst_alpha = select[swapped ? 2 : 3] + complement[swapped ? 2 : 3],
+        .alpha_op = op[1] && swapped ? 2 : op[1],
+        .write_mask = wm ? (hi >> 11) & 15 : 15,
+    };
+    return true;
+}
+
+bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
+                          const SgxFragmentInterface *interface,
+                          SgxFragmentProgram *program, Error **errp)
+{
+    const bool output_f16 = interface->output_f16;
+    g_autofree FragmentState *f = g_new0(FragmentState, 1);
+    SpvModule *m = &f->m;
+    Error *local = NULL;
+    uint32_t output = 0;
+    unsigned count = 0, words = 0, issued = 0, phase_end = 0;
+    int texture_state[SGX_FRAGMENT_TEXTURES];
+    SgxBlend blend = { .write_mask = 15 };
+
+    for (unsigned t = 0; t < SGX_FRAGMENT_TEXTURES; t++) {
+        texture_state[t] = -1;
+    }
+
+#define FRAG_FAIL(...) do { error_setg(errp, __VA_ARGS__); goto fail; } while (0)
+
+    spv_init(m);
+    if (interface->issues > SGX_FRAGMENT_ISSUES) {
+        FRAG_FAIL("%u PDS issues not modelled", interface->issues);
+    }
+    /*
+     * Issues fill the PA words in PDS order, a DOUTI's USE iterator before its
+     * texture result: one F32 lane or two F16 lanes a word, then the sample's two
+     * F16 or four F32 words. An odd F16 lane takes a word of its own (SceDbRecovery's
+     * DOUTI 0x2e00100f is USEDIM_1D with ITRSIZE 1). psp2cgc's TEXCOORD0 F32 iterator with an F16 sample
+     * issues PA0..PA3 in that order, and libpaf's blur reads its F32 sample in
+     * PA0..PA3 and a second DOUTI's F16 iterator in PA4 (psp2shaderperf).
+     */
+    for (unsigned i = 0; i < interface->issues; i++) {
+        const SgxFragmentIssue *issue = &interface->issue[i];
+
+        if ((!issue->use_lanes && !issue->texture_words) ||
+            (issue->use_lanes && (issue->use_lanes > 4 ||
+                                  issue->use_set >= SGX_VERTEX_SETS)) ||
+            (issue->texture_words && ((issue->texture_words != 2 &&
+                                       issue->texture_words != 4) ||
+                                      issue->texture_set >= SGX_VERTEX_SETS))) {
+            FRAG_FAIL("PDS issue %u not modelled", i);
+        }
+        if (issue->use_lanes) {
+            const uint32_t use = frag_varying(f, issue->use_set, issue->use_linear);
+
+            for (unsigned lane = 0; lane < issue->use_lanes; lane += issue->use_f16 ? 2 : 1) {
+                uint32_t word = issue->use_f16 ? frag_pack_half(f, frag_pair(f, use, lane)) :
+                                frag_bits(f, frag_lane(f, use, lane));
+
+                /* An odd last F16 lane has the word to itself, in its low half. */
+                if (issue->use_f16 && lane + 1 == issue->use_lanes) {
+                    word = SPV_OP(m, SPV_OP_BITWISE_AND, m->type_uint, word,
+                                  spv_constant(m, m->type_uint, 0xffff));
+                }
+                f->pa[words++] = word;
+            }
+        }
+        if (issue->texture_words) {
+            uint32_t texel;
+
+            if (issued >= SGX_FRAGMENT_TEXTURES) {
+                FRAG_FAIL("more than %u PDS texture issues", SGX_FRAGMENT_TEXTURES);
+            }
+            uint32_t coordinate = frag_pair(f, frag_varying(f, issue->texture_set, false), 0);
+
+            if (issue->texture_project) {
+                const uint32_t t = frag_lane(f, frag_varying(f, issue->texture_set, false), 3);
+
+                coordinate = SPV_OP(m, SPV_OP_FDIV, m->type_vec2, coordinate,
+                                    SPV_OP(m, SPV_OP_COMPOSITE_CONSTRUCT, m->type_vec2, t, t));
+            }
+            /* Issues take the low texture units in PDS order; dependent reads follow them. */
+            texel = frag_sample(f, issued++, coordinate);
+            for (unsigned lane = 0; lane < 4; lane += 4 / issue->texture_words) {
+                f->pa[words++] = issue->texture_words == 4 ?
+                                 frag_bits(f, frag_lane(f, texel, lane)) :
+                                 frag_pack_half(f, frag_pair(f, texel, lane));
+            }
+        }
+    }
+    for (unsigned word = 0; word < words; word++) {
+        f->initialized[word] = true;
+    }
+    /*
+     * A PHAS at the entry hands over to a successor phase, which the shell's textured
+     * programs use: the first phase leaves its result in the PA bank and the successor,
+     * whose own PHAS is the final one, writes the colour. RATE_SELECTIVE (1) lets the
+     * hardware run a phase per sample where it matters; the host raster runs one fragment
+     * invocation a pixel, so such a phase is evaluated at pixel rate here, and RATE_SAMPLE
+     * is refused rather than approximated. A successor is an absolute instruction index,
+     * so it has to land in the window this entry opened.
+     */
+    if (usse_phas_imm(code[0]) && code[0] != USSE_PHAS) {
+        const unsigned rate = (code[0] >> 43) & 3, wait = (code[0] >> 40) & 7;
+        const unsigned temps = ((code[0] >> 32) & 0xff) * 4;
+        const uint32_t successor = code[0] & 0xfffff;
+
+        if (rate > 1 || wait || temps || ((code[0] >> 45) & 1) || ((code[0] >> 51) & 1)) {
+            FRAG_FAIL("phase %016" PRIx64 " not modelled", code[0]);
+        }
+        if (successor <= entry_pc || successor - entry_pc >= SGX_USSE_WINDOW) {
+            FRAG_FAIL("phase successor 0x%05x outside the window at 0x%05x",
+                      successor, entry_pc);
+        }
+        phase_end = successor - entry_pc;
+    }
+    for (unsigned n = 0; n < SGX_USSE_WINDOW && !output; n++) {
+        /* The END that closes the first phase continues at its successor. */
+        const uint64_t insn = n + 1 == phase_end ? code[n] & ~USSE_END : code[n];
+        const uint32_t lo = insn, hi = insn >> 32;
+        const unsigned src1_swizzle = ((lo >> 15) & 0x7f) | ((hi >> 2) & 3) << 7 |
+                                      ((hi >> 18) & 1) << 9 | ((hi >> 21) & 3) << 10;
+        const uint64_t vmov_f16 = (63ULL << 18) | (63ULL << 6) | (1ULL << 43) | USSE_END;
+        const uint64_t vf16mul = (63ULL << 22) | (63ULL << 6) | 63 | (1ULL << 43);
+        const FragmentMove *move = NULL;
+        const FragmentHalfAdd *add = NULL;
+        UssePack pck;
+
+        count = n + 1;
+        if (insn == USSE_PHAS || insn == USSE_NOP || (!n && phase_end)) {
+            continue;
+        }
+        if ((insn >> 59) == 1 && ((lo >> 12) & 7) == 1 && ((hi >> 7) & 15) == 3 &&
+            src1_swizzle == 0x688 && ((hi >> 12) & 15) == 4 && (hi & 3) == 0 &&
+            !(hi & (1 << 19)) && (lo >> 30) == 2 && !(hi & (1 << 17)) &&
+            ((lo >> 28) & 3) == 3 && !(hi & (1 << 16)) && ((hi >> 5) & 3) == 0) {
+            /* VADD.f32, identity swizzles, PA + SA -> temporary, XY unified-store mask. */
+            unsigned dest = ((lo >> 22) & 63) * 2, primary = ((lo >> 6) & 63) * 2;
+            unsigned secondary = (lo & 63) * 2;
+            uint32_t sum[2];
+
+            if (!f->initialized[primary] || !f->initialized[primary + 1] ||
+                secondary + 1 >= SGX_FRAGMENT_SECONDARY_WORDS) {
+                FRAG_FAIL("VADD source outside initialized interface");
+            }
+            for (unsigned lane = 0; lane < 2; lane++) {
+                sum[lane] = SPV_OP(m, SPV_OP_FADD, m->type_float,
+                                   frag_float(f, f->pa[primary + lane]),
+                                   frag_float(f, frag_secondary(f, secondary + lane)));
+            }
+            for (unsigned lane = 0; lane < 2; lane++) {
+                f->r[dest + lane] = frag_bits(f, sum[lane]);
+                f->r_initialized[dest + lane] = true;
+            }
+            continue;
+        }
+        if ((insn >> 59) == 0x1c) {
+            /*
+             * F32-coordinate 2D sample with an F16 (FCONV 2, two words) or F32
+             * (FCONV 3, four words) result. The descriptor was validated by the
+             * PDS frontend and is represented by the bound Vulkan sampler.
+             */
+            SmpInsn smp;
+            uint32_t coordinate[2], sample;
+            unsigned index = 0;
+
+            if (!smp_decode(insn, &smp, &local)) {
+                goto unsupported;
+            }
+            if (smp.lod_mode) {
+                FRAG_FAIL("SMP2D LOD mode %u not modelled", smp.lod_mode);
+            }
+            if (smp.coord.bank != SGX_VEC_TEMP && smp.coord.bank != SGX_VEC_PRIMARY) {
+                FRAG_FAIL("SMP2D coordinate bank %u not modelled", smp.coord.bank);
+            }
+            if (smp.coord.number + !smp.coord.f16 >= SGX_USSE_REGISTERS) {
+                FRAG_FAIL("SMP2D coordinate outside register bank");
+            }
+            /* F32 coordinates occupy two words, F16 coordinates the halves of one. */
+            for (unsigned k = 0; k < 2; k++) {
+                if (!frag_vec_read(f, &smp.coord, k, &coordinate[k], &local)) {
+                    goto unsupported;
+                }
+                if (!coordinate[k]) {
+                    FRAG_FAIL("SMP2D coordinate lane is undefined");
+                }
+            }
+            /*
+             * A USSE sample is a dependent read: its state source names four texture
+             * state words in the SA bank. The PDS-issued texture is texture 0, and
+             * dependent reads take the next textures in first-read order.
+             */
+            if (smp.state.bank != SGX_VEC_SECONDARY || smp.state.number + 4 > SGX_USSE_REGISTERS) {
+                FRAG_FAIL("dependent SMP2D state is not in the SA bank");
+            }
+            while (index < SGX_FRAGMENT_TEXTURES && texture_state[index] >= 0 &&
+                   texture_state[index] != smp.state.number) {
+                index++;
+            }
+            if (index + issued >= SGX_FRAGMENT_TEXTURES) {
+                FRAG_FAIL("dependent SMP2D reads more than %u textures",
+                          SGX_FRAGMENT_TEXTURES - issued);
+            }
+            texture_state[index] = smp.state.number;
+            if (smp.dest + (smp.f32 ? 3 : 1) >= SGX_USSE_REGISTERS) {
+                FRAG_FAIL("SMP2D destination outside register bank");
+            }
+            sample = frag_sample(f, index + issued,
+                                 SPV_OP(m, SPV_OP_COMPOSITE_CONSTRUCT, m->type_vec2,
+                                        coordinate[0], coordinate[1]));
+            if (smp.f32) {
+                for (unsigned lane = 0; lane < 4; lane++) {
+                    frag_store(f, smp.dest_bank, smp.dest + lane,
+                               frag_bits(f, frag_lane(f, sample, lane)), 0);
+                }
+            } else {
+                frag_store(f, smp.dest_bank, smp.dest, frag_pack_half(f, frag_pair(f, sample, 0)), 0);
+                frag_store(f, smp.dest_bank, smp.dest + 1,
+                           frag_pack_half(f, frag_pair(f, sample, 2)), 0);
+            }
+            continue;
+        }
+        if ((insn & ~(UINT64_C(0x800) << 32)) == UINT64_C(0xf920000000000000) ||
+            (insn & ~(UINT64_C(0x800) << 32)) == UINT64_C(0xf920000100000000)) {
+            /* WDF, with or without nosched, after the synchronous Vulkan sample. */
+            continue;
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(fragment_moves); i++) {
+            if (fragment_moves[i].insn == insn) {
+                move = &fragment_moves[i];
+            }
+        }
+        if (move) {
+            if (!(move->source_pa ? f->initialized : f->r_initialized)[move->source]) {
+                FRAG_FAIL("scalar move source is uninitialized");
+            }
+            f->r[move->dest] = (move->source_pa ? f->pa : f->r)[move->source];
+            f->r_initialized[move->dest] = true;
+            continue;
+        }
+        for (unsigned i = 0; i < ARRAY_SIZE(fragment_half_adds); i++) {
+            if (fragment_half_adds[i].insn == insn) {
+                add = &fragment_half_adds[i];
+            }
+        }
+        if (add) {
+            uint32_t value[2], old;
+
+            for (unsigned side = 0; side < 2; side++) {
+                if (!(add->pa[side] ? f->initialized : f->r_initialized)[add->word[side]]) {
+                    FRAG_FAIL("VF16ADD source is uninitialized");
+                }
+            }
+            old = frag_unpack_half(f, frag_word(f, f->pa, add->dest));
+            for (unsigned side = 0; side < 2; side++) {
+                const uint32_t *bank = add->pa[side] ? f->pa : f->r;
+
+                value[side] = frag_lane(f, frag_unpack_half(f, bank[add->word[side]]),
+                                        add->lane[side]);
+            }
+            value[0] = SPV_OP(m, SPV_OP_FADD, m->type_float, value[0], value[1]);
+            f->pa[add->dest] = frag_pack_half(f, SPV_OP(m, SPV_OP_COMPOSITE_CONSTRUCT,
+                                                        m->type_vec2, value[0],
+                                                        frag_lane(f, old, 1)));
+            f->initialized[add->dest] = true;
+            continue;
+        }
+        if (insn == UINT64_C(0x10800402b0400004)) {
+            /* VF16MUL pa2.w, pa0.x, sa8.x */
+            uint32_t old, product;
+
+            if (!f->initialized[0]) {
+                FRAG_FAIL("VF16MUL primary source is uninitialized");
+            }
+            old = frag_unpack_half(f, frag_word(f, f->pa, 3));
+            product = SPV_OP(m, SPV_OP_FMUL, m->type_float,
+                             frag_lane(f, frag_unpack_half(f, f->pa[0]), 0),
+                             frag_lane(f, frag_unpack_half(f, frag_secondary(f, 8)), 0));
+            f->pa[3] = frag_pack_half(f, SPV_OP(m, SPV_OP_COMPOSITE_CONSTRUCT, m->type_vec2,
+                                                frag_lane(f, old, 0), product));
+            f->initialized[3] = true;
+            continue;
+        }
+        if ((insn & ~vmov_f16) == (UINT64_C(0x38800422c5000000) & ~vmov_f16)) {
+            /* VMOV.f16, unconditional SA -> PA, identity swizzle, all four lanes. */
+            unsigned dest = ((insn >> 18) & 63) * 2, source = ((insn >> 6) & 63) * 2;
+
+            if (source + 1 >= 4) {
+                FRAG_FAIL("VMOV.f16 SA source beyond the modelled words");
+            }
+            for (unsigned word = 0; word < 2; word++) {
+                f->pa[dest + word] = frag_secondary(f, source + word);
+                f->initialized[dest + word] = true;
+                f->packed[dest + word] = false;
+                f->over[SGX_VEC_PRIMARY][dest + word] = 0;
+            }
+            if (insn & USSE_END) {
+                FRAG_FAIL("F16 output requires a native PBE format interface");
+            }
+            continue;
+        }
+        if ((insn & ~vf16mul) == (UINT64_C(0x10a44786e0040000) & ~vf16mul)) {
+            /* VF16MUL: identity swizzles, unmodified SA * PA -> PA, all lanes. */
+            unsigned dest = ((insn >> 22) & 63) * 2, secondary = ((insn >> 6) & 63) * 2;
+            unsigned primary = (insn & 63) * 2;
+            uint32_t product[2];
+
+            if (secondary + 1 >= 4 || !f->initialized[primary] || !f->initialized[primary + 1]) {
+                FRAG_FAIL("VF16MUL source outside initialized interface");
+            }
+            /* Read both source pairs before writing either destination word. */
+            for (unsigned word = 0; word < 2; word++) {
+                product[word] = SPV_OP(m, SPV_OP_FMUL, m->type_vec2,
+                                       frag_unpack_half(f, frag_secondary(f, secondary + word)),
+                                       frag_unpack_half(f, f->pa[primary + word]));
+            }
+            for (unsigned word = 0; word < 2; word++) {
+                f->pa[dest + word] = frag_pack_half(f, product[word]);
+                f->initialized[dest + word] = true;
+                f->packed[dest + word] = false;
+                f->over[SGX_VEC_PRIMARY][dest + word] = 0;
+            }
+            continue;
+        }
+        if (usse_pack_decode(insn, &pck)) {
+            /* VPCK.scl F16 -> U8: four half floats become the bytes of one word. */
+            const bool to_output = pck.dest_bank == SGX_VEC_OUTPUT;
+            uint32_t lane[4], color, word;
+            uint8_t undefined = 0;
+
+            /* The top unified-store words alias FPINTERNAL, whose lanes are not words. */
+            if ((pck.dest_bank == SGX_VEC_TEMP && pck.dest >= SGX_USSE_REGISTERS - 4) ||
+                (pck.source_bank == SGX_VEC_TEMP && pck.source >= SGX_USSE_REGISTERS - 8)) {
+                FRAG_FAIL("VPCK through FPINTERNAL not modelled");
+            }
+            for (unsigned k = 0; k < 2; k++) {
+                uint32_t bits;
+                uint8_t halves;
+
+                if (!frag_load(f, pck.source_bank, pck.source + k, &bits, &halves, &local)) {
+                    goto unsupported;
+                }
+                undefined |= frag_halves(f, bits, !halves, halves, lane + k * 2) << (k * 2);
+            }
+            if (undefined && !to_output) {
+                FRAG_FAIL("packing undefined lanes into %s",
+                          pck.dest_bank == SGX_VEC_PRIMARY ? "PA" : "a temporary");
+            }
+            color = SPV_OP(m, SPV_OP_COMPOSITE_CONSTRUCT, m->type_vec4,
+                           lane[0], lane[1], lane[2], lane[3]);
+            color = SPV_OP(m, SPV_OP_EXT_INST, m->type_vec4, m->glsl, GLSL_FCLAMP, color,
+                           frag_unit(f, false), frag_unit(f, true));
+            word = SPV_OP(m, SPV_OP_EXT_INST, m->type_uint, m->glsl, GLSL_PACK_UNORM4X8, color);
+            /*
+             * A packed word holds bytes, not halves, so its destination is left
+             * uninitialized: a later F16 read of it takes the undefined path
+             * instead of reading bytes as lanes.
+             */
+            f->over[pck.dest_bank][pck.dest] = 0;
+            if (to_output) {
+                f->o[pck.dest] = word;
+                f->packed_output[pck.dest] = true;
+                f->o_packed_undefined[pck.dest] = undefined;
+            } else if (pck.dest_bank == SGX_VEC_PRIMARY) {
+                f->pa[pck.dest] = word;
+                f->packed[pck.dest] = true;
+                f->initialized[pck.dest] = false;
+                f->pa_undefined[pck.dest] = 0;
+            } else {
+                f->r[pck.dest] = word;
+                f->packed_temp[pck.dest] = true;
+                f->r_initialized[pck.dest] = false;
+                f->r_undefined[pck.dest] = 0;
+            }
+            if (pck.end) {
+                if (!to_output || pck.dest != 0) {
+                    FRAG_FAIL("end instruction does not write output zero");
+                }
+                if (output_f16) {
+                    FRAG_FAIL("U8 output into an F16 target");
+                }
+                output = frag_color(f, SPV_OP(m, SPV_OP_EXT_INST, m->type_vec4, m->glsl,
+                                              GLSL_UNPACK_UNORM4X8, f->o[0]),
+                                    f->o_packed_undefined[0]);
+            }
+            continue;
+        }
+        if ((insn >> 59) == 16 || (insn >> 59) == 18) {
+            /* SOP2 or SOPWM, lowered to the target's blend state. */
+            const char *name = (insn >> 59) == 16 ? "SOP2" : "SOPWM";
+            UsseSop2 sop;
+
+            if (!frag_blend_decode(insn, &blend, &local)) {
+                /*
+                 * Not the patched program's final blend: libpaf's glow blends
+                 * its own layers with fx8 SOP2s that write a register and carry
+                 * on. Where that is what the instruction is, its message is the
+                 * one worth keeping.
+                 */
+                if (!usse_sop2_decode(insn, &sop)) {
+                    goto unsupported;
+                }
+                error_free(local);
+                local = NULL;
+                if (!frag_sop2_over(f, &sop, output_f16, &output, &blend, &local)) {
+                    goto unsupported;
+                }
+                continue;
+            }
+            if (!f->packed[0] && !f->packed_output[0]) {
+                FRAG_FAIL("%s input has not been packed", name);
+            }
+            if (!f->packed[0] && f->o_packed_undefined[0]) {
+                FRAG_FAIL("%s blends undefined lanes", name);
+            }
+            if (output_f16) {
+                FRAG_FAIL("U8 output into an F16 target");
+            }
+            output = SPV_OP(m, SPV_OP_EXT_INST, m->type_vec4, m->glsl, GLSL_UNPACK_UNORM4X8,
+                            f->packed[0] ? f->pa[0] : f->o[0]);
+            continue;
+        }
+        {
+            const unsigned op1 = insn >> 59;
+            UsseWordCopy copy;
+            SgxVecInsn vec[SGX_VEC_OPS];
+            unsigned operations;
+            uint32_t bits, lane[4];
+            uint8_t undefined = 0;
+
+            if (usse_word_copy(insn, &copy)) {
+                if (copy.source_bank == SGX_VEC_INTERNAL || copy.dest_bank == SGX_VEC_INTERNAL) {
+                    FRAG_FAIL("FPINTERNAL word copy at +0x%x not modelled", n * 8);
+                }
+                if (!frag_load(f, copy.source_bank, copy.source, &bits, &undefined, &local)) {
+                    goto unsupported;
+                }
+                frag_store(f, copy.dest_bank, copy.dest, bits, undefined);
+                continue;
+            }
+            if (op1 <= 0x08) {
+                operations = sgx_vec_decode(insn, vec, &local);
+                if (!operations || !frag_vector(f, vec, operations, &local)) {
+                    goto unsupported;
+                }
+                if (vec->end) {
+                    /* The PBE orders lanes x..w, red to alpha, as its swizzle says. */
+                    if (!output_f16) {
+                        FRAG_FAIL("vector end instruction needs an F16 target");
+                    }
+                    for (unsigned k = 0; k < 2; k++) {
+                        if (!f->o_initialized[k] && !f->o_undefined[k]) {
+                            FRAG_FAIL("F16 output words are unwritten");
+                        }
+                        undefined |= frag_halves(f, f->o[k], f->o_initialized[k],
+                                                 f->o_undefined[k], lane + k * 2) << (k * 2);
+                    }
+                    output = frag_color(f, SPV_OP(m, SPV_OP_COMPOSITE_CONSTRUCT, m->type_vec4,
+                                                  lane[0], lane[1], lane[2], lane[3]),
+                                        undefined);
+                }
+                continue;
+            }
+        }
+        FRAG_FAIL("unsupported USSE at +0x%x: %016" PRIx64, n * 8, insn);
+    }
+    if (!output) {
+        FRAG_FAIL("no supported shader end instruction");
+    }
+#undef FRAG_FAIL
+    SPV_EMIT(m, SPV_CODE, SPV_OP_STORE, spv_located(m, SPV_STORAGE_OUTPUT, m->type_vec4, 0),
+             output);
+    program->spirv = spv_finish(m, SPV_MODEL_FRAGMENT);
+    program->blend = blend;
+    program->instructions = count;
+    memcpy(program->texture_state, texture_state, sizeof(texture_state));
+    return true;
+
+unsupported:
+    error_propagate_prepend(errp, local, "unsupported USSE at +0x%x: %016" PRIx64 ": ",
+                            (count - 1) * 8, code[count - 1]);
+fail:
+    spv_free(m);
+    return false;
+}
+
+/*
+ * Vector instructions
+ *
+ * Doubled register numbers count words. An
+ * F32 register holds x and y in its two words, and reads of z and w continue
+ * into the next register; an F16 register holds x and y in the low and high
+ * halves of its first word, z and w in its second. The top temporary words
+ * alias the four FPINTERNAL registers.
+ */
+#define VEC_BITS(value, hi, lo) (((value) >> (lo)) & ((UINT32_C(2) << ((hi) - (lo))) - 1))
+#define VEC_NONE            0xff
+#define VEC_SW(a, b, c, d)  { CH_##a, CH_##b, CH_##c, CH_##d }
+#define VEC_UNDEFINED       { VEC_NONE, VEC_NONE, VEC_NONE, VEC_NONE }
+
+enum { PCK_U8 = 0, PCK_F16 = 5, PCK_F32 = 6 };
+
+static const uint8_t vec_dest_bank[2][4] = {
+    { SGX_VEC_TEMP, SGX_VEC_OUTPUT, SGX_VEC_PRIMARY, VEC_NONE },
+    { SGX_VEC_SECONDARY, VEC_NONE, VEC_NONE, VEC_NONE },
+};
+static const uint8_t vec_src_bank[2][4] = {
+    { SGX_VEC_TEMP, SGX_VEC_OUTPUT, SGX_VEC_PRIMARY, SGX_VEC_SECONDARY },
+    { VEC_NONE, SGX_VEC_CONSTANT, VEC_NONE, VEC_NONE },
+};
+static const uint8_t vec_src0_bank[2] = { SGX_VEC_TEMP, SGX_VEC_PRIMARY };
+
+/* Predicate codes: 0 none, 1..4 p0..p3, 5..8 negated, VEC_NONE for pn or per channel. */
+static const uint8_t vec_predicate_generic[8] = { 0, 1, 2, 3, 4, 5, 6, VEC_NONE };
+static const uint8_t vec_predicate_extended[8] = { 0, 1, 2, 3, 5, 6, 7, VEC_NONE };
+static const uint8_t vec_predicate_short[4] = { 0, 1, 5, VEC_NONE };
+
+static const uint8_t vec_mad_swizzle[3][8][4] = {
+    {
+        VEC_SW(X, X, X, X), VEC_SW(Y, Y, Y, Y), VEC_SW(Z, Z, Z, Z), VEC_SW(W, W, W, W),
+        VEC_SW(X, Y, Z, W), VEC_SW(Y, Z, X, W), VEC_SW(X, Y, W, W), VEC_SW(Z, W, X, Y),
+    }, {
+        VEC_SW(X, X, X, X), VEC_SW(Y, Y, Y, Y), VEC_SW(Z, Z, Z, Z), VEC_SW(W, W, W, W),
+        VEC_SW(X, Y, Z, W), VEC_SW(X, Y, Y, Z), VEC_SW(Y, Y, W, W), VEC_SW(W, Y, Z, W),
+    }, {
+        VEC_SW(X, X, X, X), VEC_SW(Y, Y, Y, Y), VEC_SW(Z, Z, Z, Z), VEC_SW(W, W, W, W),
+        VEC_SW(X, Y, Z, W), VEC_SW(X, Z, W, W), VEC_SW(X, X, Y, Z), VEC_SW(X, Y, Z, Z),
+    },
+};
+
+/* Standard and extended single-issue vec3 swizzles; their w lane is never read. */
+static const uint8_t vec3_swizzle[2][16][4] = {
+    {
+        VEC_SW(X, X, X, X), VEC_SW(Y, Y, Y, X), VEC_SW(Z, Z, Z, X), VEC_SW(W, W, W, X),
+        VEC_SW(X, Y, Z, X), VEC_SW(Y, Z, W, X), VEC_SW(X, X, Y, X), VEC_SW(X, Y, X, X),
+        VEC_SW(Y, Y, X, X), VEC_SW(Y, Y, Z, X), VEC_SW(Z, X, Y, X), VEC_SW(X, Z, Y, X),
+        VEC_SW(Y, Z, X, X), VEC_SW(Z, Y, X, X), VEC_SW(Z, Z, Y, X), VEC_SW(X, Y, ONE, X),
+    }, {
+        VEC_SW(X, Y, Y, X), VEC_SW(Y, X, Y, X), VEC_SW(X, X, Z, X), VEC_SW(Y, X, X, X),
+        VEC_SW(X, Y, ZERO, X), VEC_SW(X, ONE, ZERO, X), VEC_SW(ZERO, ZERO, ZERO, X),
+        VEC_SW(ONE, ONE, ONE, X), VEC_SW(HALF, HALF, HALF, X), VEC_SW(TWO, TWO, TWO, X),
+        VEC_SW(X, ZERO, ZERO, X), VEC_UNDEFINED, VEC_UNDEFINED, VEC_UNDEFINED,
+        VEC_UNDEFINED, VEC_UNDEFINED,
+    },
+};
+
+/* Extended vec4 swizzles; the standard set is usse_vec34_swizzle. */
+static const uint8_t vec4_swizzle_extended[16][4] = {
+    VEC_SW(Y, Z, X, W), VEC_SW(Z, W, X, Y), VEC_SW(X, Z, W, Y), VEC_SW(Y, Y, W, W),
+    VEC_SW(W, Y, Z, W), VEC_SW(W, Z, W, Z), VEC_SW(X, Y, Z, X), VEC_SW(Z, Z, W, W),
+    VEC_SW(X, W, Z, X), VEC_SW(Y, Y, Y, X), VEC_SW(Y, Y, Y, Z), VEC_SW(X, Z, Y, W),
+    VEC_SW(X, X, X, Y), VEC_SW(Z, Y, X, W), VEC_SW(Y, Y, Z, Z), VEC_SW(Z, Z, Z, Y),
+};
+
+/*
+ * FPCONSTANT entries as two words: F32 operands read x and y from the words,
+ * F16 operands the four halves. The Taylor-series entries 28..31,
+ * 48 and 49 hold the sine expansion terms 1/(7!*128) .. 1;
+ * shaderperf lists entry 29 as 0.00026042. The reserved entries
+ * from 50 and the integer masks after them are rejected.
+ */
+static const uint32_t vec_constant[2][50] = {
+    {
+        0x00000000, 0x00000000, 0x3f800000, 0x3f800000, 0x40000000, 0x41000000,
+        0x42000000, 0x43000000, 0x44000000, 0x45000000, 0x46000000, 0x47000000,
+        0x3f000000, 0x3e000000, 0x3d000000, 0x3c000000, 0x3b000000, 0x3a000000,
+        0x39000000, 0x38000000, 0x402df854, 0x3fb504f3, 0x40490fdb, 0x3f490fdb,
+        0x40c90fdb, 0x41c90fdb, 0x37800000, 0x37800080, 0x35d00d01, 0x39888889,
+        0x3caaaaab, 0x3f000000, 0x00000000, 0x00000000, 0x3c003c00, 0x44004000,
+        0x54005000, 0x64006000, 0x74007000, 0x34003800, 0x24002800, 0x14001800,
+        0x04000800, 0x35e2416f, 0x39a83da8, 0x3e484248, 0x4a484648, 0x00000000,
+        0x00000000, 0x30002555,
+    }, {
+        0x00000000, 0x3f800000, 0x00000000, 0x3f800000, 0x40800000, 0x41800000,
+        0x42800000, 0x43800000, 0x44800000, 0x45800000, 0x46800000, 0x47800000,
+        0x3e800000, 0x3d800000, 0x3c800000, 0x3b800000, 0x3a800000, 0x39800000,
+        0x38800000, 0x37800000, 0x3ebc5ab2, 0x3f3504f3, 0x3fc90fdb, 0x3ec90fdb,
+        0x41490fdb, 0x00000000, 0x38000000, 0x38000100, 0x37b60b61, 0x3b2aaaab,
+        0x3e000000, 0x3f800000, 0x3c000000, 0x00000000, 0x3c003c00, 0x4c004800,
+        0x5c005800, 0x6c006800, 0x00007800, 0x2c003000, 0x1c002000, 0x0c001000,
+        0x00000000, 0x00000000, 0x00000000, 0x36483a48, 0x00004e48, 0x00000000,
+        0x19550c44, 0x3c003800,
+    },
+};
+
+static bool vec_predicate(SgxVecInsn *vec, uint8_t code, Error **errp)
+{
+    if (code == VEC_NONE) {
+        error_setg(errp, "vector predicate pn or per channel not modelled");
+        return false;
+    }
+    vec->predicate = code ? (code - 1) % 4 : -1;
+    vec->negate_predicate = code > 4;
+    return true;
+}
+
+/*
+ * A register field. Doubled numbers count register pairs; space is the
+ * number range whose top eight words, or four undoubled numbers, alias
+ * FPINTERNAL. The special bank is the constant table without doubling.
+ */
+static bool vec_register(SgxVecOperand *op, uint8_t bank, unsigned number, bool doubled,
+                         unsigned space, bool f16, Error **errp)
+{
+    const unsigned aliased = doubled ? 8 : 4;
+
+    *op = (SgxVecOperand){ .bank = bank, .f16 = f16 };
+    if (bank == VEC_NONE) {
+        /* Only a read of a register lane needs the bank: sgx_vec_decode() checks it. */
+        return true;
+    }
+    if (bank == SGX_VEC_CONSTANT) {
+        if (number >= 64) {
+            error_setg(errp, "global register %u not modelled", number & 63);
+            return false;
+        }
+        op->number = number;
+        return true;
+    }
+    number <<= doubled;
+    if (bank == SGX_VEC_TEMP && number >= space - aliased) {
+        op->bank = SGX_VEC_INTERNAL;
+        number = (number - (space - aliased)) >> doubled;
+        if (number >= 4) {
+            error_setg(errp, "FPINTERNAL register %u out of range", number);
+            return false;
+        }
+    }
+    op->number = number;
+    return true;
+}
+
+static bool vec_lanes(SgxVecOperand *op, const uint8_t *lanes, Error **errp)
+{
+    if (lanes[0] == VEC_NONE) {
+        error_setg(errp, "undefined vector swizzle");
+        return false;
+    }
+    memcpy(op->lane, lanes, sizeof(op->lane));
+    return true;
+}
+
+static const uint8_t *vec_single_swizzle(bool vec4, bool extended, unsigned index)
+{
+    if (vec4) {
+        return extended ? vec4_swizzle_extended[index] : usse_vec34_swizzle[index];
+    }
+    return vec3_swizzle[extended][index];
+}
+
+/*
+ * Write mask bits name lanes for FPINTERNAL destinations and for forms with
+ * per-lane masks. Otherwise
+ * F32 unified-store bits 0 and 1 write x and y and F16 bits 0 and 2 write the
+ * x/y and z/w halves. Other unified-store bits are rejected.
+ */
+static bool vec_mask(SgxVecInsn *vec, unsigned mask, bool lanes, Error **errp)
+{
+    const SgxVecOperand *dest = &vec->dest;
+
+    if (dest->bank == SGX_VEC_INTERNAL || (dest->f16 && lanes)) {
+        vec->mask = mask;
+    } else if (!dest->f16 && !(mask & 12)) {
+        vec->mask = mask;
+    } else if (dest->f16 && !(mask & 10)) {
+        vec->mask = (mask & 1 ? 3 : 0) | (mask & 4 ? 12 : 0);
+    } else {
+        error_setg(errp, "vector write mask 0x%x not modelled", mask);
+        return false;
+    }
+    return true;
+}
+
+static bool vec_decode_mad(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **errp)
+{
+    const bool f16 = VEC_BITS(hi, 26, 26);
+
+    vec->op = SGX_VEC_MAD;
+    if (!vec_predicate(vec, vec_predicate_short[VEC_BITS(hi, 25, 24)], errp) ||
+        !vec_register(&vec->dest, vec_dest_bank[VEC_BITS(hi, 19, 19)][VEC_BITS(hi, 1, 0)],
+                      VEC_BITS(lo, 27, 22), true, 128, f16, errp) ||
+        !vec_register(&vec->src[0], vec_src0_bank[VEC_BITS(hi, 2, 2)],
+                      VEC_BITS(lo, 17, 12), true, 128, f16, errp) ||
+        !vec_lanes(&vec->src[0],
+                   vec_mad_swizzle[0][VEC_BITS(lo, 19, 18) | VEC_BITS(hi, 21, 21) << 2], errp) ||
+        !vec_register(&vec->src[1], vec_src_bank[VEC_BITS(hi, 17, 17)][VEC_BITS(lo, 31, 30)],
+                      VEC_BITS(lo, 11, 6), true, 128, f16, errp) ||
+        !vec_lanes(&vec->src[1],
+                   vec_mad_swizzle[1][VEC_BITS(lo, 21, 20) | VEC_BITS(hi, 12, 12) << 2], errp) ||
+        !vec_register(&vec->src[2], vec_src_bank[VEC_BITS(hi, 16, 16)][VEC_BITS(lo, 29, 28)],
+                      VEC_BITS(lo, 5, 0), true, 128, f16, errp) ||
+        !vec_lanes(&vec->src[2], vec_mad_swizzle[2][VEC_BITS(hi, 15, 13)], errp)) {
+        return false;
+    }
+    vec->src[0].modifier = VEC_BITS(hi, 18, 18) ? SGX_VEC_ABS : 0;
+    vec->src[1].modifier = VEC_BITS(hi, 6, 5);
+    vec->src[2].modifier = VEC_BITS(hi, 4, 3);
+    return vec_mask(vec, VEC_BITS(hi, 10, 7), false, errp);
+}
+
+static bool vec_decode_nonmad(uint32_t hi, uint32_t lo, bool f16, SgxVecInsn *vec,
+                              Error **errp)
+{
+    /* DSX and DSY are not modelled. */
+    static const uint8_t ops[8] = {
+        SGX_VEC_MUL, SGX_VEC_ADD, SGX_VEC_FRC, VEC_NONE,
+        VEC_NONE, SGX_VEC_MIN, SGX_VEC_MAX, SGX_VEC_DOT,
+    };
+    /* Three bits per lane: x, y, z, w, 0, 1, 2 or 0.5. */
+    const unsigned swizzle = VEC_BITS(lo, 21, 15) | VEC_BITS(hi, 3, 2) << 7 |
+                             VEC_BITS(hi, 18, 18) << 9 | VEC_BITS(hi, 22, 21) << 10;
+    const unsigned op2 = VEC_BITS(lo, 14, 12);
+
+    vec->op = ops[op2];
+    if (vec->op == VEC_NONE) {
+        error_setg(errp, "vector non-MAD operation %u not modelled", op2);
+        return false;
+    }
+    /*
+     * VDP dots all four lanes: its sources are live in XYZW and its result is
+     * replicated into every written lane.
+     * psp2shaderperf lists a three-lane dot as dot.f16 pa2.x, r2.xyz0, sa18.xyz1.
+     */
+    if (vec->op == SGX_VEC_DOT) {
+        vec->dot_lanes = 4;
+    }
+    if (!vec_predicate(vec, vec_predicate_extended[VEC_BITS(hi, 26, 24)], errp) ||
+        !vec_register(&vec->dest, vec_dest_bank[VEC_BITS(hi, 19, 19)][VEC_BITS(hi, 1, 0)],
+                      VEC_BITS(lo, 27, 22), true, 128, f16, errp) ||
+        !vec_register(&vec->src[0], vec_src_bank[VEC_BITS(hi, 17, 17)][VEC_BITS(lo, 31, 30)],
+                      VEC_BITS(lo, 11, 6), true, 128, f16, errp) ||
+        !vec_register(&vec->src[1], vec_src_bank[VEC_BITS(hi, 16, 16)][VEC_BITS(lo, 29, 28)],
+                      VEC_BITS(lo, 5, 0), true, 128, f16, errp) ||
+        !vec_lanes(&vec->src[1], usse_vec34_swizzle[VEC_BITS(hi, 15, 12)], errp)) {
+        return false;
+    }
+    for (unsigned lane = 0; lane < 4; lane++) {
+        vec->src[0].lane[lane] = (swizzle >> (lane * 3)) & 7;
+    }
+    vec->src[0].modifier = VEC_BITS(hi, 6, 5);
+    vec->src[1].modifier = VEC_BITS(hi, 4, 4) ? SGX_VEC_ABS : 0;
+    /* F16 masks name lanes: psp2shaderperf lists mask 1 as r0.x and mask 6 as pa0.-yz. */
+    return vec_mask(vec, VEC_BITS(hi, 10, 7), true, errp);
+}
+
+/* VDP3/VDP4 and VMAD3/VMAD4: a unified-store source with FPINTERNAL operands. */
+static bool vec_decode_single(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **errp)
+{
+    const unsigned op2 = VEC_BITS(hi, 21, 20), mask = VEC_BITS(hi, 10, 7);
+    const bool vec4 = op2 & 1, mad = op2 >= 2;
+
+    if (!vec_predicate(vec, vec_predicate_extended[VEC_BITS(hi, 26, 24)], errp)) {
+        return false;
+    }
+    if (VEC_BITS(hi, 13, 12)) {
+        error_setg(errp, "repeated vector instruction not modelled");
+        return false;
+    }
+    if (!mad && VEC_BITS(hi, 22, 22)) {
+        error_setg(errp, "clip-plane dot product not modelled");
+        return false;
+    }
+    if (mad && !vec4 && (mask & 8)) {
+        error_setg(errp, "VMAD3 write to w");
+        return false;
+    }
+    vec->op = mad ? SGX_VEC_MAD : SGX_VEC_DOT;
+    vec->dot_lanes = vec4 ? 4 : 3;
+    vec->end = VEC_BITS(hi, 18, 18);
+    if (!vec_register(&vec->dest, vec_dest_bank[VEC_BITS(hi, 19, 19)][VEC_BITS(hi, 1, 0)],
+                      VEC_BITS(lo, 27, 22), true, 128, false, errp) ||
+        !vec_register(&vec->src[0], vec_src_bank[VEC_BITS(hi, 17, 17)][VEC_BITS(lo, 31, 30)],
+                      VEC_BITS(lo, 5, 0), true, 128, false, errp)) {
+        return false;
+    }
+    if (mad) {
+        if (!vec_lanes(&vec->src[0], vec_single_swizzle(vec4, VEC_BITS(lo, 10, 10),
+                                                        VEC_BITS(lo, 9, 6)), errp)) {
+            return false;
+        }
+    } else {
+        for (unsigned lane = 0; lane < 4; lane++) {
+            vec->src[0].lane[lane] = VEC_BITS(lo, 8 + lane * 3, 6 + lane * 3);
+        }
+    }
+    vec->src[0].modifier = (VEC_BITS(hi, 6, 6) ? SGX_VEC_NEGATE : 0) |
+                           (VEC_BITS(hi, 5, 5) ? SGX_VEC_ABS : 0);
+    vec->src[1] = (SgxVecOperand){
+        .bank = SGX_VEC_INTERNAL, .number = VEC_BITS(lo, 29, 28),
+        .modifier = VEC_BITS(hi, 14, 14) ? SGX_VEC_ABS : 0,
+    };
+    if (!vec_lanes(&vec->src[1], vec_single_swizzle(vec4, mad && VEC_BITS(hi, 2, 2),
+                                                    VEC_BITS(lo, 21, 18)), errp)) {
+        return false;
+    }
+    if (mad) {
+        vec->src[2] = (SgxVecOperand){
+            .bank = SGX_VEC_INTERNAL, .number = VEC_BITS(lo, 13, 12),
+            .modifier = (VEC_BITS(hi, 4, 4) ? SGX_VEC_NEGATE : 0) |
+                        (VEC_BITS(hi, 3, 3) ? SGX_VEC_ABS : 0),
+        };
+        if (!vec_lanes(&vec->src[2], vec_single_swizzle(vec4, VEC_BITS(hi, 22, 22),
+                                                        VEC_BITS(lo, 17, 14)), errp)) {
+            return false;
+        }
+    }
+    return vec_mask(vec, mask, false, errp);
+}
+
+/*
+ * VECCOMPLEX: one source channel through a scalar function into every written
+ * lane. OP2 is RCP, RSQ, LOG or EXP. EXP is
+ * base 2, and LOG is its inverse.
+ */
+static bool vec_decode_complex(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **errp)
+{
+    static const uint8_t ops[4] = { SGX_VEC_RCP, SGX_VEC_RSQ, SGX_VEC_LOG, SGX_VEC_EXP };
+    const unsigned dest_type = VEC_BITS(hi, 22, 21), source_type = VEC_BITS(hi, 8, 7);
+    const unsigned op2 = VEC_BITS(hi, 10, 9), channel = VEC_BITS(hi, 4, 3);
+
+    if (!vec_predicate(vec, vec_predicate_generic[VEC_BITS(hi, 26, 24)], errp)) {
+        return false;
+    }
+    if (VEC_BITS(hi, 15, 12)) {
+        error_setg(errp, "repeated vector instruction not modelled");
+        return false;
+    }
+    if (dest_type > 1 || source_type > 1) {
+        error_setg(errp, "C10 vector complex operand not modelled");
+        return false;
+    }
+    vec->op = ops[op2];
+    vec->end = VEC_BITS(hi, 18, 18);
+    if (!vec_register(&vec->dest, vec_dest_bank[VEC_BITS(hi, 19, 19)][VEC_BITS(hi, 1, 0)],
+                      VEC_BITS(lo, 28, 21), true, 256, dest_type, errp) ||
+        !vec_register(&vec->src[0], vec_src_bank[VEC_BITS(hi, 17, 17)][VEC_BITS(lo, 31, 30)],
+                      VEC_BITS(lo, 14, 7), true, 256, source_type, errp)) {
+        return false;
+    }
+    memset(vec->src[0].lane, channel, sizeof(vec->src[0].lane));
+    vec->src[0].modifier = VEC_BITS(hi, 6, 5);
+    return vec_mask(vec, VEC_BITS(lo, 3, 0), true, errp);
+}
+
+/*
+ * A conditional VMOVC: the
+ * destination takes source 1 where source 0 passes the test and source 2
+ * elsewhere. With
+ * TESTCCEXT, TESTCC selects LTZERO (non-zero AND negative) or
+ * LTEZERO (zero OR negative), without it EQZERO or NEQZERO. Each lane tests
+ * source 0's own channel: the instruction's one swizzle selects sources 1 and
+ * 2 only. Sony lists InitialSetup's
+ * 38c04d0051f03001 as cmov.ltzero.f32 i0.x, r6.x, o0.x, o2.x.
+ */
+static bool vec_decode_movc(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **errp)
+{
+    const unsigned type = VEC_BITS(hi, 10, 8);
+    const bool ext = VEC_BITS(hi, 22, 22), cc = VEC_BITS(hi, 7, 7);
+    const uint8_t *lanes = usse_vec34_swizzle[VEC_BITS(hi, 6, 3)];
+
+    *vec = (SgxVecInsn){
+        .op = SGX_VEC_MOVC, .end = VEC_BITS(hi, 18, 18),
+        .zero = ext == cc ? 1 : 2, .sign = ext, .crcomb_and = !(ext && cc),
+    };
+    if (!vec_predicate(vec, vec_predicate_generic[VEC_BITS(hi, 26, 24)], errp)) {
+        return false;
+    }
+    /* RCNT, S0ULSEL and data types other than F16 and F32. */
+    if (VEC_BITS(hi, 13, 12) || VEC_BITS(hi, 21, 21) || (type != 4 && type != 5)) {
+        error_setg(errp, "conditional vector move modifiers not modelled");
+        return false;
+    }
+    if (!vec_register(&vec->dest, vec_dest_bank[VEC_BITS(hi, 19, 19)][VEC_BITS(hi, 1, 0)],
+                      VEC_BITS(lo, 23, 18), true, 128, type == 4, errp) ||
+        !vec_register(&vec->src[0], vec_src0_bank[VEC_BITS(hi, 2, 2)], VEC_BITS(lo, 17, 12),
+                      true, 128, type == 4, errp) ||
+        !vec_register(&vec->src[1], vec_src_bank[VEC_BITS(hi, 17, 17)][VEC_BITS(lo, 31, 30)],
+                      VEC_BITS(lo, 11, 6), true, 128, type == 4, errp) ||
+        !vec_register(&vec->src[2], vec_src_bank[VEC_BITS(hi, 16, 16)][VEC_BITS(lo, 29, 28)],
+                      VEC_BITS(lo, 5, 0), true, 128, type == 4, errp) ||
+        !vec_mask(vec, VEC_BITS(lo, 27, 24), false, errp)) {
+        return false;
+    }
+    for (unsigned lane = 0; lane < 4; lane++) {
+        vec->src[0].lane[lane] = lane;
+    }
+    memcpy(vec->src[1].lane, lanes, sizeof(vec->src[1].lane));
+    memcpy(vec->src[2].lane, lanes, sizeof(vec->src[2].lane));
+    return true;
+}
+
+/*
+ * VMOVC. RCNT repeats the move RCNT + 1 times, each
+ * time on the next destination and source registers: Sony lists
+ * 38801521c3080000, with RCNT 1, as mov.f32 o4.xy, sa0.xy and
+ * mov.f32 o6.xy, sa2.xy. Repeats run in order, so one that reads a register an
+ * earlier repeat wrote, or that passes FPINTERNAL or constants, is rejected.
+ *
+ * An SMLSI can replace source 1's increment with a swizzle, the offset each
+ * iteration adds to the source register:
+ * libpaf's fa10000201010e01 before 3880252183080080 moves sa4, sa5 and sa2.
+ */
+static unsigned vec_decode_move(uint32_t hi, uint32_t lo, const uint8_t *offsets,
+                                SgxVecInsn vec[SGX_VEC_OPS], Error **errp)
+{
+    const unsigned type = VEC_BITS(hi, 10, 8), count = VEC_BITS(hi, 13, 12) + 1;
+    const unsigned dest = VEC_BITS(lo, 23, 18), source = VEC_BITS(lo, 11, 6);
+    SgxVecInsn move = { .op = SGX_VEC_MOV, .end = VEC_BITS(hi, 18, 18) };
+
+    if (VEC_BITS(hi, 15, 14) == 1) {
+        return vec_decode_movc(hi, lo, vec, errp) ? 1 : 0;
+    }
+    if (VEC_BITS(hi, 15, 14)) {
+        error_setg(errp, "U8 conditional or reserved vector move not modelled");
+        return 0;
+    }
+    if (!vec_predicate(&move, vec_predicate_generic[VEC_BITS(hi, 26, 24)], errp)) {
+        return 0;
+    }
+    if (type != 4 && type != 5) {
+        error_setg(errp, "vector move data type %u not modelled", type);
+        return 0;
+    }
+    for (unsigned n = 0; n < count; n++) {
+        vec[n] = move;
+        if (!vec_register(&vec[n].dest, vec_dest_bank[VEC_BITS(hi, 19, 19)][VEC_BITS(hi, 1, 0)],
+                          dest + n, true, 128, type == 4, errp) ||
+            !vec_register(&vec[n].src[0],
+                          vec_src_bank[VEC_BITS(hi, 17, 17)][VEC_BITS(lo, 31, 30)],
+                          source + (offsets ? offsets[n] : n), true, 128, type == 4,
+                          errp) ||
+            !vec_lanes(&vec[n].src[0], usse_vec34_swizzle[VEC_BITS(hi, 6, 3)], errp) ||
+            !vec_mask(&vec[n], VEC_BITS(lo, 27, 24), false, errp)) {
+            return 0;
+        }
+        if (count == 1) {
+            break;
+        }
+        if (dest + n > 63 || source + (offsets ? offsets[n] : n) > 63 || vec[n].dest.bank >= SGX_VEC_INTERNAL ||
+            vec[n].src[0].bank >= SGX_VEC_INTERNAL) {
+            error_setg(errp, "repeated vector move through FPINTERNAL or constants not modelled");
+            return 0;
+        }
+        /* A register's lanes span its two words, and z and w reach into the next. */
+        for (unsigned k = 0; k < n; k++) {
+            if (vec[k].dest.bank == vec[n].src[0].bank &&
+                vec[k].dest.number + 2 > vec[n].src[0].number &&
+                vec[n].src[0].number + 4 > vec[k].dest.number) {
+                error_setg(errp, "repeated vector move reads an earlier repeat's destination");
+                return 0;
+            }
+        }
+    }
+    return count;
+}
+
+/*
+ * VPCK between float formats selects a source channel for each destination
+ * lane. An F32 unified-store source takes x and y from source 1 and z and w
+ * from source 2; source 2 is decoded only when a written lane selects z or w,
+ * as libpaf's pack.f16.f32 of x alone encodes it as an immediate. An FPINTERNAL
+ * source 1 holds all four lanes: the lighting pass's pack.f16.f32 pa0.xyzw,
+ * i0.xyzw carries source 2 as the assembler's unused-source immediate.
+ * The assembler rejects a GPI source 2 only after a
+ * unified-store source 1.
+ */
+static bool vec_decode_pack(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **errp)
+{
+    const unsigned source = VEC_BITS(hi, 11, 9), dest = VEC_BITS(hi, 8, 6);
+    const unsigned select[4] = {
+        source == PCK_F32 ? VEC_BITS(lo, 0, 0) | VEC_BITS(lo, 7, 7) << 1 : VEC_BITS(lo, 1, 0),
+        VEC_BITS(lo, 17, 16), VEC_BITS(lo, 15, 14), VEC_BITS(lo, 20, 19),
+    };
+    bool split, second = false;
+
+    if (!vec_predicate(vec, vec_predicate_generic[VEC_BITS(hi, 26, 24)], errp)) {
+        return false;
+    }
+    if (VEC_BITS(hi, 15, 12)) {
+        error_setg(errp, "repeated vector instruction not modelled");
+        return false;
+    }
+    if ((source != PCK_U8 && source != PCK_F16 && source != PCK_F32) ||
+        (dest != PCK_F16 && dest != PCK_F32)) {
+        error_setg(errp, "vector pack format %u to %u not modelled", source, dest);
+        return false;
+    }
+    /*
+     * A U8 source is one unified-store word of four bytes under an undoubled
+     * source 1 number, and with SCALE each byte reads as
+     * byte / 255 through a sparse swizzle. A
+     * colour program unpacks its colour attribute with 40a0018ea0c70202 and
+     * 40a4018ea0850200: o6.xy from pa4.zw, then o4.xy from pa4.xy.
+     */
+    if (VEC_BITS(lo, 18, 18) != (source == PCK_U8)) {
+        error_setg(errp, source == PCK_U8 ? "unscaled U8 unpack not modelled" :
+                                            "scaled float pack not modelled");
+        return false;
+    }
+    vec->op = SGX_VEC_MOV;
+    vec->end = VEC_BITS(hi, 18, 18);
+    if (!vec_register(&vec->dest, vec_dest_bank[VEC_BITS(hi, 19, 19)][VEC_BITS(hi, 1, 0)],
+                      VEC_BITS(lo, 27, 21), false, 128, dest == PCK_F16, errp) ||
+        !vec_mask(vec, VEC_BITS(hi, 5, 2), true, errp) ||
+        !vec_register(&vec->src[0], vec_src_bank[VEC_BITS(hi, 17, 17)][VEC_BITS(lo, 31, 30)],
+                      source == PCK_U8 ? VEC_BITS(lo, 13, 7) : VEC_BITS(lo, 13, 8),
+                      source != PCK_U8, 128, source == PCK_F16, errp)) {
+        return false;
+    }
+    if (source == PCK_U8) {
+        if (vec->src[0].bank == SGX_VEC_INTERNAL || vec->src[0].bank == SGX_VEC_CONSTANT) {
+            error_setg(errp, "U8 unpack from bank %u not modelled", vec->src[0].bank);
+            return false;
+        }
+        vec->src[0].u8 = true;
+    }
+    split = source == PCK_F32 && vec->src[0].bank != SGX_VEC_INTERNAL;
+    for (unsigned lane = 0; lane < 4; lane++) {
+        second |= split && select[lane] >= 2 && (vec->mask & (1u << lane));
+    }
+    if (second &&
+        !vec_register(&vec->src[1], vec_src_bank[VEC_BITS(hi, 16, 16)][VEC_BITS(lo, 29, 28)],
+                      VEC_BITS(lo, 6, 1), true, 128, false, errp)) {
+        return false;
+    }
+    for (unsigned lane = 0; lane < 4; lane++) {
+        if (split && select[lane] >= 2) {
+            vec->source[lane] = 1;
+            vec->src[1].lane[lane] = select[lane] - 2;
+        } else {
+            vec->src[0].lane[lane] = select[lane];
+        }
+    }
+    return true;
+}
+
+/*
+ * Dual-issue swizzles, by vec4, then extended. They
+ * differ from the single-issue sets; vec3 w lanes are never read.
+ */
+static const uint8_t vec_dual_swizzle[2][2][16][4] = {
+    {
+        {
+            VEC_SW(X, X, X, X), VEC_SW(Y, Y, Y, X), VEC_SW(Z, Z, Z, X), VEC_SW(W, W, W, X),
+            VEC_SW(X, Y, Z, X), VEC_SW(Y, Z, W, X), VEC_SW(X, X, Y, X), VEC_SW(X, Y, X, X),
+            VEC_SW(Y, Y, X, X), VEC_SW(Y, Y, Z, X), VEC_SW(Z, X, Y, X), VEC_SW(X, Z, Y, X),
+            VEC_SW(ZERO, ZERO, ZERO, X), VEC_SW(HALF, HALF, HALF, X),
+            VEC_SW(ONE, ONE, ONE, X), VEC_SW(TWO, TWO, TWO, X),
+        }, {
+            VEC_SW(X, Y, Y, X), VEC_SW(Y, X, Y, X), VEC_SW(X, X, Z, X), VEC_SW(Y, X, X, X),
+            VEC_SW(X, Y, ZERO, X), VEC_SW(X, ONE, ZERO, X), VEC_SW(X, Z, Y, X),
+            VEC_SW(Y, Z, X, X), VEC_SW(Z, Y, X, X), VEC_SW(Z, Z, Y, X),
+            VEC_SW(X, Y, ONE, X), VEC_UNDEFINED, VEC_UNDEFINED, VEC_UNDEFINED,
+            VEC_UNDEFINED, VEC_UNDEFINED,
+        },
+    }, {
+        {
+            VEC_SW(X, X, X, X), VEC_SW(Y, Y, Y, Y), VEC_SW(Z, Z, Z, Z), VEC_SW(W, W, W, W),
+            VEC_SW(X, Y, Z, W), VEC_SW(Y, Z, W, W), VEC_SW(X, Y, Z, Z), VEC_SW(X, X, Y, Z),
+            VEC_SW(X, Y, X, Y), VEC_SW(X, Y, W, Z), VEC_SW(Z, X, Y, W), VEC_SW(Z, W, Z, W),
+            VEC_SW(ZERO, ZERO, ZERO, ZERO), VEC_SW(HALF, HALF, HALF, HALF),
+            VEC_SW(ONE, ONE, ONE, ONE), VEC_SW(TWO, TWO, TWO, TWO),
+        }, {
+            VEC_SW(Y, Z, X, W), VEC_SW(Z, W, X, Y), VEC_SW(X, Z, W, Y), VEC_SW(Y, Y, W, W),
+            VEC_SW(W, Y, Z, W), VEC_SW(W, Z, W, Z), VEC_SW(X, Y, Z, X), VEC_SW(Z, Z, W, W),
+            VEC_SW(X, W, Z, X), VEC_SW(Y, Y, Y, X), VEC_SW(Y, Y, Y, Z), VEC_SW(Z, W, Z, W),
+            VEC_SW(Y, Z, X, Z), VEC_SW(X, X, Y, Y), VEC_SW(X, Z, W, W), VEC_SW(X, Y, Z, ONE),
+        },
+    },
+};
+
+/* Dual-issue source slots: the unified store and FPINTERNAL operands GPI0..GPI2. */
+enum { DV_U, DV_G0, DV_G1, DV_G2 };
+#define DV_INVALID { VEC_NONE }
+
+/*
+ * The dual-issue source maps:
+ * the slot of each source by operation source counts and SRCCFG.
+ */
+static const uint8_t vec_dual_primary[3][4][3] = {
+    { { DV_U }, { DV_G0 }, { DV_G1 }, { DV_G2 } },
+    { { DV_U, DV_G1 }, { DV_G0, DV_U }, { DV_G0, DV_G1 }, DV_INVALID },
+    {
+        { DV_U, DV_G1, DV_G2 }, { DV_G0, DV_U, DV_G2 }, { DV_G0, DV_G1, DV_U },
+        { DV_G0, DV_G1, DV_G2 },
+    },
+};
+static const uint8_t vec_dual_secondary[3][3][4][3] = {
+    {
+        { { DV_G0 }, { DV_U }, { DV_U }, { DV_U } },
+        { { DV_G0, DV_G1 }, { DV_U, DV_G1 }, { DV_G0, DV_U }, { DV_G0, DV_U } },
+        {
+            { DV_G0, DV_G1, DV_G2 }, { DV_U, DV_G1, DV_G2 }, { DV_G0, DV_U, DV_G2 },
+            { DV_G0, DV_U, DV_G1 },
+        },
+    }, {
+        { { DV_G0 }, { DV_G1 }, { DV_U }, DV_INVALID },
+        { { DV_G0, DV_G2 }, { DV_G1, DV_G2 }, { DV_G2, DV_U }, DV_INVALID },
+        { DV_INVALID, DV_INVALID, DV_INVALID, DV_INVALID },
+    }, {
+        { { DV_G0 }, { DV_G1 }, { DV_G2 }, { DV_U } },
+        { DV_INVALID, DV_INVALID, DV_INVALID, DV_INVALID },
+        { DV_INVALID, DV_INVALID, DV_INVALID, DV_INVALID },
+    },
+};
+
+typedef struct VecDualOp {
+    uint8_t op, sources;    /* no sources: reserved */
+    bool vector_source;     /* sources read lanewise and count register pairs */
+    bool vector_result;     /* otherwise one lane, counting single registers */
+} VecDualOp;
+
+/*
+ * The dual-issue operation codes, which OP2 shares: VMAD, VDP,
+ * VSSQ, VMUL, VADD, VMOV, FRSQ, FRCP, then FMAD, FADD, FMUL, FSUBFLR, FEXP and
+ * FLOG. OP2's standard code 0 is reserved.
+ */
+static const VecDualOp vec_dual_ops[2][8] = {
+    {
+        { SGX_VEC_MAD, 3, true, true }, { SGX_VEC_DOT, 2, true, false },
+        { SGX_VEC_DOT, 1, true, false }, { SGX_VEC_MUL, 2, true, true },
+        { SGX_VEC_ADD, 2, true, true }, { SGX_VEC_MOV, 1, true, true },
+        { SGX_VEC_RSQ, 1, false, false }, { SGX_VEC_RCP, 1, false, false },
+    }, {
+        { SGX_VEC_MAD, 3, false, false }, { SGX_VEC_ADD, 2, false, false },
+        { SGX_VEC_MUL, 2, false, false }, { SGX_VEC_FRC, 2, false, false },
+        { SGX_VEC_EXP, 1, false, false }, { SGX_VEC_LOG, 1, false, false },
+    },
+};
+
+static bool vec_dual_source(uint32_t hi, uint32_t lo, bool vec4, unsigned sources1,
+                            const VecDualOp *op, unsigned slot, SgxVecOperand *src,
+                            Error **errp)
+{
+    unsigned swizzle = 4;       /* identity */
+    bool extended = false;
+
+    switch (slot) {
+    case DV_U:
+        if (!vec_register(src, vec_src_bank[0][VEC_BITS(lo, 31, 30)], VEC_BITS(lo, 6, 0),
+                          op->vector_source, op->vector_source ? 256 : 128,
+                          VEC_BITS(hi, 21, 21), errp)) {
+            return false;
+        }
+        /* With fewer than two OP1 sources, GPI2NUM's bits are USSWIZEXT and USABS. */
+        src->modifier = (VEC_BITS(hi, 15, 15) ? SGX_VEC_NEGATE : 0) |
+                        (sources1 < 2 && VEC_BITS(lo, 14, 14) ? SGX_VEC_ABS : 0);
+        swizzle = VEC_BITS(hi, 19, 16);
+        extended = sources1 < 2 && VEC_BITS(lo, 15, 15);
+        break;
+    case DV_G0:
+        *src = (SgxVecOperand){ .bank = SGX_VEC_INTERNAL, .number = VEC_BITS(lo, 11, 10) };
+        swizzle = VEC_BITS(hi, 9, 6);
+        break;
+    case DV_G1:
+        *src = (SgxVecOperand){
+            .bank = SGX_VEC_INTERNAL, .number = VEC_BITS(lo, 13, 12),
+            .modifier = VEC_BITS(hi, 26, 26) ? SGX_VEC_NEGATE : 0,
+        };
+        swizzle = VEC_BITS(hi, 5, 2);
+        extended = VEC_BITS(hi, 20, 20);
+        break;
+    default:
+        *src = (SgxVecOperand){
+            .bank = SGX_VEC_INTERNAL, .number = sources1 >= 2 ? VEC_BITS(lo, 15, 14) : 2,
+        };
+        break;
+    }
+    if (!vec_lanes(src, vec_dual_swizzle[vec4][extended][swizzle], errp)) {
+        return false;
+    }
+    if (!op->vector_source) {
+        memset(src->lane, src->lane[0], sizeof(src->lane));
+    }
+    return true;
+}
+
+/*
+ * DVEC3/DVEC4: two
+ * operations, one writing FPINTERNAL register GPIDNUM and the other the
+ * unified-store destination, as DCFG_PRIWRITETOUS assigns them. Sources are
+ * the unified store and GPI0..GPI2. Scalar operations read the first lane of
+ * their swizzle. A unified-store destination writes xy for vector results and
+ * x for scalar ones, or xyz(w) when it aliases FPINTERNAL. DVEC_F16
+ * formats the unified-store operands as F16 without changing register units,
+ * so the implied masks double in lanes: xyzw for a vector result and xy for a
+ * scalar one.
+ *
+ * Nothing states the order of the two operations. Paired operations appear
+ * not to depend on each other, and the lighting pass pairs
+ * exp.f32 i2.x, i0.x with mul.f32 pa0.x, i2.x, sa89.x, whose i2.x is the
+ * earlier value: both read their sources before either writes. Scalar results
+ * into more than lane x, which F16 unified-store scalar results are, DVEC3 F16
+ * vector results into lane w and overlapping destinations appear in no program
+ * and are rejected.
+ */
+static bool vec_decode_dual(uint32_t hi, uint32_t lo, SgxVecInsn vec[2], Error **errp)
+{
+    const bool vec4 = VEC_BITS(hi, 31, 27) == 0x05, wide = VEC_BITS(hi, 22, 22);
+    const bool f16 = VEC_BITS(hi, 21, 21);
+    const unsigned op2 = VEC_BITS(lo, 20, 18), config = VEC_BITS(lo, 17, 16);
+    const VecDualOp *ops[2] = {
+        /* DVEC3 bit 22 is OP1EXT, DVEC4 bit 22 WMSKW. */
+        &vec_dual_ops[!vec4 && wide][VEC_BITS(hi, 14, 12)],
+        &vec_dual_ops[VEC_BITS(hi, 11, 11)][op2],
+    };
+    SgxVecInsn shared = { .predicate = -1 };
+    const uint8_t *slots[2];
+
+    if (!ops[0]->sources || !ops[1]->sources || (!VEC_BITS(hi, 11, 11) && !op2)) {
+        error_setg(errp, "reserved dual-issue vector operation");
+        return false;
+    }
+    slots[0] = vec_dual_primary[ops[0]->sources - 1][config];
+    slots[1] = vec_dual_secondary[ops[0]->sources - 1][ops[1]->sources - 1][config];
+    if (slots[0][0] == VEC_NONE || slots[1][0] == VEC_NONE) {
+        error_setg(errp, "invalid dual-issue source configuration %u", config);
+        return false;
+    }
+    if (!vec_predicate(&shared, vec_predicate_short[VEC_BITS(hi, 25, 24)], errp)) {
+        return false;
+    }
+    for (unsigned n = 0; n < 2; n++) {
+        const VecDualOp *op = ops[n];
+        SgxVecInsn *insn = &vec[n];
+
+        *insn = (SgxVecInsn){
+            .op = op->op, .dot_lanes = vec4 ? 4 : 3,
+            .predicate = shared.predicate, .negate_predicate = shared.negate_predicate,
+        };
+        if (VEC_BITS(hi, 10, 10) == !n) {
+            if (!vec_register(&insn->dest, vec_dest_bank[0][VEC_BITS(hi, 1, 0)],
+                              VEC_BITS(lo, 27, 21), op->vector_result,
+                              op->vector_result ? 256 : 128, f16, errp)) {
+                return false;
+            }
+            insn->mask = insn->dest.bank == SGX_VEC_INTERNAL ? (vec4 ? 15 : 7) :
+                         op->vector_result ? (f16 ? 15 : 3) : (f16 ? 3 : 1);
+            if (!vec4 && insn->dest.bank != SGX_VEC_INTERNAL && insn->mask == 15) {
+                error_setg(errp, "DVEC3 F16 vector result into lane w not modelled");
+                return false;
+            }
+        } else {
+            insn->dest = (SgxVecOperand){
+                .bank = SGX_VEC_INTERNAL, .number = VEC_BITS(lo, 29, 28),
+            };
+            insn->mask = VEC_BITS(lo, 9, 7) | (vec4 && wide ? 8 : 0);
+        }
+        if (!op->vector_result && insn->mask != 1) {
+            error_setg(errp, "dual-issue scalar result into lanes 0x%x not modelled",
+                       insn->mask);
+            return false;
+        }
+        for (unsigned k = 0; k < op->sources; k++) {
+            if (!vec_dual_source(hi, lo, vec4, ops[0]->sources, op, slots[n][k],
+                                 &insn->src[k], errp)) {
+                return false;
+            }
+        }
+        if (op->op == SGX_VEC_DOT && op->sources == 1) {
+            insn->src[1] = insn->src[0];        /* VSSQ */
+        }
+    }
+    if (vec[0].dest.bank == vec[1].dest.bank && vec[0].dest.number == vec[1].dest.number &&
+        (vec[0].mask & vec[1].mask)) {
+        error_setg(errp, "overlapping dual-issue destinations not modelled");
+        return false;
+    }
+    return true;
+}
+
+/* Calls check for each source lane an operation reads, as vec_compute() reads them. */
+static bool vec_each_read(const SgxVecInsn *vec,
+                          bool (*check)(const SgxVecOperand *op, unsigned lane, void *opaque,
+                                        Error **errp),
+                          void *opaque, Error **errp)
+{
+    for (unsigned lane = 0; lane < 4; lane++) {
+        if (!(vec->mask & (1u << lane))) {
+            continue;
+        }
+        switch (vec->op) {
+        case SGX_VEC_MOV:
+            if (!check(&vec->src[vec->source[lane]], lane, opaque, errp)) {
+                return false;
+            }
+            break;
+        case SGX_VEC_DOT:
+            for (unsigned k = 0; k < vec->dot_lanes; k++) {
+                if (!check(&vec->src[0], k, opaque, errp) ||
+                    !check(&vec->src[1], k, opaque, errp)) {
+                    return false;
+                }
+            }
+            break;
+        case SGX_VEC_RSQ:
+        case SGX_VEC_RCP:
+        case SGX_VEC_LOG:
+        case SGX_VEC_EXP:
+            if (!check(&vec->src[0], lane, opaque, errp)) {
+                return false;
+            }
+            break;
+        default:
+            if (!check(&vec->src[0], lane, opaque, errp) ||
+                !check(&vec->src[1], lane, opaque, errp) ||
+                ((vec->op == SGX_VEC_MAD || vec->op == SGX_VEC_MOVC) &&
+                 !check(&vec->src[2], lane, opaque, errp))) {
+                return false;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+/* A zero test and a sign test; an absent test passes. */
+static bool vec_condition(unsigned zero, unsigned sign, bool crcomb_and, float value)
+{
+    const bool zero_pass = !zero || (zero == 1) == (value == 0.0f);
+    const bool sign_pass = !sign || (sign == 1) == !!signbit(value);
+
+    return crcomb_and ? zero_pass && sign_pass : zero_pass || sign_pass;
+}
+
+static bool vec_bank_read(const SgxVecOperand *op, unsigned lane, void *opaque, Error **errp)
+{
+    if (op->bank == VEC_NONE && op->lane[lane] < CH_ZERO) {
+        error_setg(errp, "vector register bank not modelled");
+        return false;
+    }
+    return true;
+}
+
+unsigned sgx_vec_decode(uint64_t insn, SgxVecInsn vec[SGX_VEC_OPS], Error **errp)
+{
+    return sgx_vec_decode_moe(insn, NULL, vec, errp);
+}
+
+bool sgx_moe_decode(uint64_t insn, uint8_t offsets[SGX_VEC_OPS], bool *swizzle, Error **errp)
+{
+    const uint32_t hi = insn >> 32, lo = insn;
+
+    if ((hi >> 27) != 0x1f || VEC_BITS(hi, 21, 20) != 1) {
+        return false;
+    }
+    /* SMLSI without REGDAT; NOSCHED (bit 18) does not change what it sets. */
+    if (VEC_BITS(hi, 26, 24) != 2 || VEC_BITS(hi, 19, 19)) {
+        error_setg(errp, "MOE control other than SMLSI not modelled");
+        return true;
+    }
+    /* The register limits (bits 15..4) only bound the repeats; all unset here. */
+    if ((hi & 0xfffd) || (lo & 0xff0000ff) != 0x01000001 ||
+        (!(hi & 2) && (lo & 0x00ffff00) != 0x00010100) || VEC_BITS(lo, 23, 16) != 1) {
+        error_setg(errp, "SMLSI increments other than a source 1 swizzle not modelled");
+        return true;
+    }
+    *swizzle = hi & 2;
+    for (unsigned n = 0; n < SGX_VEC_OPS; n++) {
+        offsets[n] = *swizzle ? (lo >> (8 + n * 2)) & 3 : n;
+    }
+    return true;
+}
+
+unsigned sgx_vec_decode_moe(uint64_t insn, const uint8_t *offsets,
+                            SgxVecInsn vec[SGX_VEC_OPS], Error **errp)
+{
+    const uint32_t hi = insn >> 32, lo = insn;
+    unsigned count;
+
+    vec[0] = (SgxVecInsn){ .predicate = -1 };
+    switch (hi >> 27) {
+    case 0x00:
+        count = vec_decode_mad(hi, lo, vec, errp);
+        break;
+    case 0x01:
+    case 0x02:
+        count = vec_decode_nonmad(hi, lo, (hi >> 27) == 0x02, vec, errp);
+        break;
+    case 0x03:
+        count = vec_decode_single(hi, lo, vec, errp);
+        break;
+    case 0x04:
+    case 0x05:
+        count = vec_decode_dual(hi, lo, vec, errp) ? 2 : 0;
+        break;
+    case 0x06:
+        count = vec_decode_complex(hi, lo, vec, errp);
+        break;
+    case 0x07:
+        count = vec_decode_move(hi, lo, offsets, vec, errp);
+        break;
+    case 0x08:
+        count = vec_decode_pack(hi, lo, vec, errp);
+        break;
+    default:
+        error_setg(errp, "not a vector instruction");
+        return 0;
+    }
+    if (offsets && (hi >> 27) != 0x07) {
+        error_setg(errp, "instruction under an SMLSI swizzle not modelled");
+        return 0;
+    }
+    /*
+     * A lane that selects a constant reads no register, so its operand may name
+     * a bank that is not modelled. Sony lists 0883118190568001, whose source 1
+     * is in the extended immediate bank, as mul.f32 o2.xy, {1, 1}, {1, 1}.
+     */
+    for (unsigned n = 0; n < count; n++) {
+        if (vec[n].dest.bank == VEC_NONE) {
+            error_setg(errp, "vector register bank not modelled");
+            return 0;
+        }
+        if (!vec_each_read(&vec[n], vec_bank_read, NULL, errp)) {
+            return 0;
+        }
+    }
+    return count;
+}
+
+static float vec_from_half(uint16_t half)
+{
+    const int exponent = (half >> 10) & 31;
+    const unsigned mantissa = half & 1023;
+    float magnitude;
+
+    if (exponent == 31) {
+        magnitude = mantissa ? NAN : INFINITY;
+    } else if (exponent) {
+        magnitude = ldexpf(1024 + mantissa, exponent - 25);
+    } else {
+        magnitude = ldexpf(mantissa, -24);
+    }
+    return half & 0x8000 ? -magnitude : magnitude;
+}
+
+/* IEEE binary16 conversion: nearest, ties to even, overflowing to infinity. */
+static uint16_t vec_to_half(float value)
+{
+    const uint16_t sign = signbit(value) ? 0x8000 : 0;
+    const float magnitude = fabsf(value);
+    unsigned mantissa;
+    int exponent;
+
+    if (isnan(value)) {
+        return sign | 0x7e00;
+    }
+    if (magnitude < 0x1p-14f) {
+        return sign | (unsigned)nearbyintf(ldexpf(magnitude, 24));
+    }
+    mantissa = nearbyintf(ldexpf(frexpf(magnitude, &exponent), 11));
+    exponent += 14;
+    if (mantissa == 2048) {
+        mantissa = 1024;
+        exponent++;
+    }
+    if (exponent >= 31) {
+        return sign | 0x7c00;
+    }
+    return sign | exponent << 10 | (mantissa - 1024);
+}
+
+/* An FPCONSTANT lane: F32 x and y are the entry's words, F16 lanes their halves. */
+static bool vec_constant_value(const SgxVecOperand *op, unsigned channel, float *value,
+                               Error **errp)
+{
+    uint32_t bits;
+
+    if (op->number >= ARRAY_SIZE(vec_constant[0]) || (!op->f16 && channel > CH_Y)) {
+        error_setg(errp, "FPCONSTANT %u channel %u not modelled", op->number, channel);
+        return false;
+    }
+    bits = vec_constant[op->f16 ? channel / 2 : channel][op->number];
+    if (op->f16) {
+        *value = vec_from_half(bits >> (channel & 1 ? 16 : 0));
+    } else {
+        memcpy(value, &bits, sizeof(*value));
+    }
+    return true;
+}
+
+static bool vec_read(const SgxVecOperand *op, unsigned lane, const SgxVecRegisters *regs,
+                     float *value, Error **errp)
+{
+    const unsigned channel = op->lane[lane];
+    uint32_t bits;
+
+    if (channel >= CH_ZERO) {
+        *value = usse_constant[channel];
+    } else if (op->bank == SGX_VEC_CONSTANT) {
+        if (!vec_constant_value(op, channel, value, errp)) {
+            return false;
+        }
+    } else {
+        unsigned word;
+
+        switch (op->bank) {
+        case SGX_VEC_INTERNAL:
+            bits = regs->internal[op->number * 4 + channel];
+            break;
+        default:
+            word = op->number + (op->u8 ? 0 : op->f16 ? channel / 2 : channel);
+            if (word >= regs->words[op->bank]) {
+                error_setg(errp, "vector read beyond unified-store word %u", word);
+                return false;
+            }
+            bits = regs->bank[op->bank][word];
+            break;
+        }
+        if (op->u8) {
+            *value = ((bits >> (channel * 8)) & 0xff) / 255.0f;
+        } else if (op->f16 && op->bank != SGX_VEC_INTERNAL) {
+            *value = vec_from_half(bits >> (channel & 1 ? 16 : 0));
+        } else {
+            memcpy(value, &bits, sizeof(*value));
+        }
+    }
+    if (op->modifier & SGX_VEC_ABS) {
+        *value = fabsf(*value);
+    }
+    if (op->modifier & SGX_VEC_NEGATE) {
+        *value = -*value;
+    }
+    return true;
+}
+
+static bool vec_write(const SgxVecOperand *op, unsigned lane, float value,
+                      SgxVecRegisters *regs, Error **errp)
+{
+    const unsigned word = op->number + (op->f16 ? lane / 2 : lane);
+    uint32_t bits, *target;
+
+    memcpy(&bits, &value, sizeof(bits));
+    if (op->bank == SGX_VEC_INTERNAL) {
+        regs->internal[op->number * 4 + lane] = bits;
+        return true;
+    }
+    if (word >= regs->words[op->bank]) {
+        error_setg(errp, "vector write beyond unified-store word %u", word);
+        return false;
+    }
+    target = &regs->bank[op->bank][word];
+    if (op->f16) {
+        const unsigned shift = lane & 1 ? 16 : 0;
+
+        *target = (*target & ~(UINT32_C(0xffff) << shift)) |
+                  (uint32_t)vec_to_half(value) << shift;
+    } else {
+        *target = bits;
+    }
+    return true;
+}
+
+/* The written lanes of one decoded operation. */
+static bool vec_compute(const SgxVecInsn *vec, const SgxVecRegisters *regs, float *result,
+                        Error **errp)
+{
+    for (unsigned lane = 0; lane < 4; lane++) {
+        float a, b, c = 0.0f;
+        unsigned source;
+
+        if (!(vec->mask & (1u << lane))) {
+            continue;
+        }
+        switch (vec->op) {
+        case SGX_VEC_MOV:
+            if (!vec_read(&vec->src[vec->source[lane]], lane, regs, &result[lane], errp)) {
+                return false;
+            }
+            break;
+        case SGX_VEC_MOVC:
+            if (!vec_read(&vec->src[0], lane, regs, &a, errp)) {
+                return false;
+            }
+            source = vec_condition(vec->zero, vec->sign, vec->crcomb_and, a) ? 1 : 2;
+            if (!vec_read(&vec->src[source], lane, regs, &result[lane], errp)) {
+                return false;
+            }
+            break;
+        case SGX_VEC_DOT:
+            for (unsigned k = 0; k < vec->dot_lanes; k++) {
+                if (!vec_read(&vec->src[0], k, regs, &a, errp) ||
+                    !vec_read(&vec->src[1], k, regs, &b, errp)) {
+                    return false;
+                }
+                result[lane] = k ? result[lane] + a * b : a * b;
+            }
+            break;
+        case SGX_VEC_RSQ:
+        case SGX_VEC_RCP:
+        case SGX_VEC_LOG:
+        case SGX_VEC_EXP:
+            if (!vec_read(&vec->src[0], lane, regs, &a, errp)) {
+                return false;
+            }
+            result[lane] = vec->op == SGX_VEC_RSQ ? 1.0f / sqrtf(a) :
+                           vec->op == SGX_VEC_RCP ? 1.0f / a :
+                           vec->op == SGX_VEC_LOG ? log2f(a) : exp2f(a);
+            break;
+        default:
+            if (!vec_read(&vec->src[0], lane, regs, &a, errp) ||
+                !vec_read(&vec->src[1], lane, regs, &b, errp) ||
+                (vec->op == SGX_VEC_MAD && !vec_read(&vec->src[2], lane, regs, &c, errp))) {
+                return false;
+            }
+            result[lane] = vec->op == SGX_VEC_MAD ? a * b + c :
+                           vec->op == SGX_VEC_MUL ? a * b :
+                           vec->op == SGX_VEC_ADD ? a + b :
+                           vec->op == SGX_VEC_MIN ? fminf(a, b) :
+                           vec->op == SGX_VEC_MAX ? fmaxf(a, b) : a - floorf(b);
+            break;
+        }
+    }
+    return true;
+}
+
+bool sgx_vec_execute(const SgxVecInsn *vec, unsigned count, SgxVecRegisters *regs,
+                     Error **errp)
+{
+    float result[SGX_VEC_OPS][4] = { { 0 } };
+
+    assert(count && count <= SGX_VEC_OPS);
+    for (unsigned n = 0; n < count; n++) {
+        if (!vec_compute(&vec[n], regs, result[n], errp)) {
+            return false;
+        }
+    }
+    for (unsigned n = 0; n < count; n++) {
+        for (unsigned lane = 0; lane < 4; lane++) {
+            if ((vec[n].mask & (1u << lane)) &&
+                !vec_write(&vec[n].dest, lane, result[n][lane], regs, errp)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/*
+ * Texture samples
+ *
+ * SMP: the result goes to the temporary
+ * or PA words at an undoubled destination number, and the coordinate, state
+ * and LOD sources count doubled units in eight-bit ranges. Only 2D samples of
+ * F32 or F16 coordinates with an F16 or F32 result are
+ * modelled; vertex_read() rejects F16 coordinates in vertex tasks.
+ */
+static bool smp_decode(uint64_t insn, SmpInsn *smp, Error **errp)
+{
+    /* Source 0's standard banks and, with S0BEXT, its extended ones. */
+    static const uint8_t coord_bank[2][2] = {
+        { SGX_VEC_TEMP, SGX_VEC_PRIMARY }, { SGX_VEC_OUTPUT, SGX_VEC_SECONDARY },
+    };
+    const uint32_t hi = insn >> 32, lo = insn;
+    const unsigned fconv = VEC_BITS(hi, 15, 14);
+
+    *smp = (SmpInsn){
+        .dest_bank = VEC_BITS(hi, 7, 7) ? SGX_VEC_PRIMARY : SGX_VEC_TEMP,
+        .dest = VEC_BITS(lo, 27, 21),
+        .f32 = fconv == 3,
+        .lod_mode = VEC_BITS(hi, 9, 8),
+        .drc = VEC_BITS(hi, 1, 0),
+    };
+    if (VEC_BITS(hi, 31, 27) != 0x1c) {
+        error_setg(errp, "not a texture sample");
+        return false;
+    }
+    if (VEC_BITS(hi, 26, 24)) {
+        error_setg(errp, "predicated texture sample not modelled");
+        return false;
+    }
+    /* SYNCSTART, MINPACK, the repeat count and the raw-sample mode. */
+    if (VEC_BITS(hi, 20, 19) || VEC_BITS(hi, 13, 12) || VEC_BITS(hi, 6, 5)) {
+        error_setg(errp, "texture sample modifiers 0x%08x not modelled", hi & 0x00183060);
+        return false;
+    }
+    if (VEC_BITS(hi, 11, 10) != 1 || VEC_BITS(hi, 4, 3) > 1 || fconv < 2) {
+        error_setg(errp, "texture sample dimension %u, coordinate type %u or conversion %u "
+                   "not modelled", VEC_BITS(hi, 11, 10), VEC_BITS(hi, 4, 3), fconv);
+        return false;
+    }
+    if (!vec_register(&smp->coord, coord_bank[VEC_BITS(hi, 18, 18)][VEC_BITS(hi, 2, 2)],
+                      VEC_BITS(lo, 20, 14), true, 256, VEC_BITS(hi, 4, 3) == 1, errp) ||
+        !vec_register(&smp->state, vec_src_bank[VEC_BITS(hi, 17, 17)][VEC_BITS(lo, 31, 30)],
+                      VEC_BITS(lo, 13, 7), true, 256, false, errp) ||
+        (smp->lod_mode &&
+         !vec_register(&smp->lod, vec_src_bank[VEC_BITS(hi, 16, 16)][VEC_BITS(lo, 29, 28)],
+                       VEC_BITS(lo, 6, 0), true, 256, false, errp))) {
+        return false;
+    }
+    if (smp->state.bank == VEC_NONE || (smp->lod_mode && smp->lod.bank == VEC_NONE)) {
+        error_setg(errp, "texture sample source bank not modelled");
+        return false;
+    }
+    smp->coord.lane[1] = CH_Y;
+    return true;
+}
+
+/*
+ * Vertex tasks
+ *
+ * A vertex program is decoded once into operations, which every vertex then
+ * runs on its own PA, temporary, output, FPINTERNAL and predicate state.
+ * Decoding follows the words, lanes and predicates that instructions write
+ * along every path, so a read of one that some path leaves unwritten fails
+ * instead of producing a value.
+ */
+#define VERTEX_TEMPS 124        /* r124..r127 alias FPINTERNAL */
+
+static const uint64_t vertex_prefix[5] = {
+    0xf800094000000000, 0x48830282a00c0000, 0xe9833084a0000000,
+    0xf920000000000000, 0xf804014000000000,
+};
+
+/*
+ * A vector TEST with an F32 ALU operation:
+ * source 1 with swizzle xyzw, source 2 with
+ * xyzw or, with VSCOMP, xxxx, and zero and sign tests of the CHANCC channel
+ * combined into a predicate. The tests' meaning:
+ * GT_ZERO is NONZERO AND POSITIVE and SIGN_BIT_CLEAR is POSITIVE
+ * alone, so the sign test reads the sign bit and an absent test is true.
+ */
+typedef struct VertexTest {
+    SgxVecInsn alu;             /* the tested channel's operation, written nowhere */
+    uint8_t channel, zero, sign, predicate;
+    bool crcomb_and;
+} VertexTest;
+
+static bool vertex_test_decode(uint64_t insn, VertexTest *test, Error **errp)
+{
+    static const uint8_t xyzw[4] = VEC_SW(X, Y, Z, W), xxxx[4] = VEC_SW(X, X, X, X);
+    const uint32_t hi = insn >> 32, lo = insn;
+    const unsigned aluop = VEC_BITS(lo, 17, 14);
+    SgxVecInsn *alu = &test->alu;
+
+    *test = (VertexTest){
+        .alu = { .predicate = -1 },
+        .channel = VEC_BITS(hi, 6, 4), .zero = VEC_BITS(hi, 9, 8), .sign = VEC_BITS(hi, 11, 10),
+        .predicate = VEC_BITS(hi, 3, 2), .crcomb_and = VEC_BITS(hi, 7, 7),
+    };
+    /* EPRED, ONCEONLY, SYNCSTART, RCNT, WBEN, and ALUSEL or PREC other than F32. */
+    if (VEC_BITS(hi, 26, 24) || VEC_BITS(hi, 21, 20) || VEC_BITS(hi, 13, 12) ||
+        VEC_BITS(lo, 20, 18) || !VEC_BITS(hi, 15, 15)) {
+        error_setg(errp, "vector test modifiers not modelled");
+        return false;
+    }
+    if (test->channel > 3 || test->zero == 3 || test->sign == 3) {
+        error_setg(errp, "vector test channel combine %u or reserved test not modelled",
+                   test->channel);
+        return false;
+    }
+    switch (aluop) {
+    case 2:     /* VADD */
+    case 14:    /* VSUB: source 1 plus the negated source 2 */
+        alu->op = SGX_VEC_ADD;
+        break;
+    case 9:
+        alu->op = SGX_VEC_MIN;
+        break;
+    case 10:
+        alu->op = SGX_VEC_MAX;
+        break;
+    case 13:
+        alu->op = SGX_VEC_MUL;
+        break;
+    default:
+        error_setg(errp, "vector test operation %u not modelled", aluop);
+        return false;
+    }
+    alu->mask = 1u << test->channel;
+    /* Doubled numbers in eight bits. */
+    if (!vec_register(&alu->src[0], vec_src_bank[VEC_BITS(hi, 17, 17)][VEC_BITS(lo, 31, 30)],
+                      VEC_BITS(lo, 13, 7), true, 256, false, errp) ||
+        !vec_register(&alu->src[1], vec_src_bank[VEC_BITS(hi, 16, 16)][VEC_BITS(lo, 29, 28)],
+                      VEC_BITS(lo, 6, 0), true, 256, false, errp)) {
+        return false;
+    }
+    memcpy(alu->src[0].lane, xyzw, sizeof(xyzw));
+    memcpy(alu->src[1].lane, VEC_BITS(hi, 14, 14) ? xxxx : xyzw, sizeof(xyzw));
+    alu->src[0].modifier = VEC_BITS(hi, 18, 18) ? SGX_VEC_NEGATE : 0;  /* NEGATESRC1 */
+    alu->src[1].modifier = aluop == 14 ? SGX_VEC_NEGATE : 0;
+    return vec_each_read(alu, vec_bank_read, NULL, errp);
+}
+
+static bool vertex_test(const VertexTest *test, const SgxVecRegisters *regs, bool *predicate,
+                        Error **errp)
+{
+    float result[4] = { 0 };
+
+    if (!vec_compute(&test->alu, regs, result, errp)) {
+        return false;
+    }
+    predicate[test->predicate] = vec_condition(test->zero, test->sign, test->crcomb_and,
+                                               result[test->channel]);
+    return true;
+}
+
+/*
+ * An LD of 32-bit words:
+ * absolute addressing without increment, a unified-store
+ * base in source 0 and an immediate offset in source 1, counted in words. A
+ * fetch (no MOEEXPAND) moves RMSKCNT + 1 words to consecutive temporary or PA
+ * words, starting one word past base + offset: the implicit pre-offset of the
+ * microkernel's fetches (psp2-sgx-usse.c sgx_vldst). A load with MOEEXPAND and
+ * no repeat reads the one word at base + offset: psp2cgc compiles big[0].x of a
+ * uniform buffer whose LDST base is the buffer minus 4 into lda32 sa3, [sa0, 0x1]
+ * (e8a30085a0600080), and big[1] to big[3] into lda32.fetch12 sa4, [sa0, 0x4].
+ * As with a sample, the words are defined only after a WDF on the load's DRC.
+ * SceShell's instanced vertex program loads uniforms with
+ * lda32.fetch4 r0, [sa94, #0] (e8873004a0178000) and waits on drc0.
+ */
+typedef struct VertexLoad {
+    SgxVecOperand base;         /* one word, read as an address */
+    uint32_t offset;            /* bytes from the base to the first word */
+    uint8_t dest_bank, dest, count, drc;
+} VertexLoad;
+
+typedef struct VertexOp {
+    bool sample, copy, test, branch, load;
+    uint8_t count;              /* vector operations */
+    uint8_t texture;            /* a sample's index into the program's textures */
+    int8_t predicate;           /* a branch's p0..p3, or -1 */
+    bool negate_predicate;
+    unsigned target;            /* a branch's operation index */
+    SgxVecInsn vec[SGX_VEC_OPS];
+    SmpInsn smp;
+    UsseWordCopy word;
+    VertexTest cmp;
+    VertexLoad ld;
+} VertexOp;
+
+typedef struct VertexDecode {
+    SgxVertexProgram *program;
+    bool written[3][SGX_USSE_REGISTERS];    /* temporary, output and PA words */
+    uint8_t halves[3][SGX_USSE_REGISTERS];  /* F16 halves written into words not wholly written */
+    uint8_t pending[3][SGX_USSE_REGISTERS]; /* a sample or load result's DRC + 1 until its WDF */
+    uint8_t internal[4];                    /* written lanes of i0..i3 */
+    unsigned positions;                     /* written o0..o3 words */
+    unsigned predicates;                    /* written p0..p3 */
+} VertexDecode;
+
+static const char *const vertex_bank[] = { "temporary", "output", "PA" };
+
+static unsigned vertex_words(unsigned bank)
+{
+    return bank == SGX_VEC_TEMP ? VERTEX_TEMPS : SGX_USSE_REGISTERS;
+}
+
+static bool vertex_read(const SgxVecOperand *op, unsigned lane, void *opaque, Error **errp)
+{
+    VertexDecode *d = opaque;
+    /* F16 unified-store lanes pair up in words, as vec_read() reads them. */
+    const unsigned channel = op->lane[lane];
+    const unsigned word = op->number + (op->u8 ? 0 : op->f16 ? channel / 2 : channel);
+    float value;
+
+    if (channel >= CH_ZERO) {
+        return true;
+    }
+    if (op->bank == SGX_VEC_CONSTANT) {
+        return vec_constant_value(op, channel, &value, errp);
+    }
+    if (op->bank == SGX_VEC_INTERNAL) {
+        if (!(d->internal[op->number] & (1u << channel))) {
+            error_setg(errp, "vector reads uninitialized internal lane i%u.%s", op->number,
+                       usse_channel[channel]);
+            return false;
+        }
+        return true;
+    }
+    if (word >= vertex_words(op->bank)) {
+        error_setg(errp, "vector read beyond unified-store word %u", word);
+        return false;
+    }
+    if (op->bank == SGX_VEC_SECONDARY) {
+        return true;
+    }
+    if (d->pending[op->bank][word]) {
+        error_setg(errp, "dependent read result in %s word %u read before its WDF",
+                   vertex_bank[op->bank], word);
+        return false;
+    }
+    if (d->written[op->bank][word] ||
+        (op->f16 && (d->halves[op->bank][word] & (1u << (channel & 1))))) {
+        return true;
+    }
+    if (op->bank != SGX_VEC_PRIMARY) {
+        error_setg(errp, "vector reads uninitialized %s word %u", vertex_bank[op->bank], word);
+        return false;
+    }
+    /* An input word: the caller checks that the PDS program loads it. */
+    d->program->primary[word / 32] |= 1u << (word % 32);
+    return true;
+}
+
+static bool vertex_destination(const SgxVecInsn *vec, Error **errp)
+{
+    if (vec->predicate >= 0 || vec->end || !vec->mask) {
+        error_setg(errp, "predicated, ending or empty vertex vector instruction");
+        return false;
+    }
+    if (vec->dest.bank == SGX_VEC_SECONDARY) {
+        error_setg(errp, "vertex vector destination bank %u", vec->dest.bank);
+        return false;
+    }
+    return true;
+}
+
+/* F16 lanes pair up in words as vec_write() stores them; a word is written once both halves are. */
+static bool vertex_write(VertexDecode *d, const SgxVecOperand *dest, unsigned lane,
+                         Error **errp)
+{
+    const unsigned word = dest->number + (dest->f16 ? lane / 2 : lane);
+
+    if (dest->bank == SGX_VEC_INTERNAL) {
+        d->internal[dest->number] |= 1u << lane;
+        return true;
+    }
+    if (word >= vertex_words(dest->bank)) {
+        error_setg(errp, "vector write beyond unified-store word %u", word);
+        return false;
+    }
+    if (d->pending[dest->bank][word]) {
+        error_setg(errp, "dependent read result in %s word %u overwritten before its WDF",
+                   vertex_bank[dest->bank], word);
+        return false;
+    }
+    if (dest->f16 && (d->halves[dest->bank][word] |= 1u << (lane & 1)) != 3) {
+        return true;
+    }
+    d->written[dest->bank][word] = true;
+    if (dest->bank == SGX_VEC_OUTPUT && word < 4) {
+        d->positions |= 1u << word;
+    }
+    return true;
+}
+
+/* Every operation of an instruction reads its sources before any operation writes. */
+static bool vertex_vector(VertexDecode *d, const VertexOp *op, Error **errp)
+{
+    for (unsigned n = 0; n < op->count; n++) {
+        if (!vertex_destination(&op->vec[n], errp) ||
+            !vec_each_read(&op->vec[n], vertex_read, d, errp)) {
+            return false;
+        }
+    }
+    for (unsigned n = 0; n < op->count; n++) {
+        for (unsigned lane = 0; lane < 4; lane++) {
+            if ((op->vec[n].mask & (1u << lane)) &&
+                !vertex_write(d, &op->vec[n].dest, lane, errp)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/*
+ * A 2D sample with a replaced LOD. Its result is defined only after a WDF on its
+ * dependent read counter.
+ */
+static bool vertex_sample_decode(VertexDecode *d, VertexOp *op, Error **errp)
+{
+    const SmpInsn *smp = &op->smp;
+    const unsigned words = smp->f32 ? 4 : 2;
+    int *state = d->program->texture_state;
+    unsigned t = 0;
+
+    if (smp->lod_mode != 2) {
+        error_setg(errp, "vertex texture sample LOD mode %u not modelled", smp->lod_mode);
+        return false;
+    }
+    if (smp->state.bank != SGX_VEC_SECONDARY || smp->state.number + 4 > SGX_USSE_REGISTERS) {
+        error_setg(errp, "vertex texture state outside the SA bank");
+        return false;
+    }
+    if (!vertex_read(&smp->coord, 0, d, errp) || !vertex_read(&smp->coord, 1, d, errp) ||
+        !vertex_read(&smp->lod, 0, d, errp)) {
+        return false;
+    }
+    if (smp->dest + words > vertex_words(smp->dest_bank)) {
+        error_setg(errp, "texture result beyond unified-store word %u", smp->dest + words - 1);
+        return false;
+    }
+    for (unsigned k = 0; k < words; k++) {
+        if (d->pending[smp->dest_bank][smp->dest + k]) {
+            error_setg(errp, "texture result in %s word %u overwritten before its WDF",
+                       vertex_bank[smp->dest_bank], smp->dest + k);
+            return false;
+        }
+        d->pending[smp->dest_bank][smp->dest + k] = smp->drc + 1;
+    }
+    while (t < SGX_VERTEX_TEXTURES && state[t] >= 0 && state[t] != smp->state.number) {
+        t++;
+    }
+    if (t == SGX_VERTEX_TEXTURES) {
+        error_setg(errp, "vertex program reads more than %u textures", SGX_VERTEX_TEXTURES);
+        return false;
+    }
+    state[t] = smp->state.number;
+    op->texture = t;
+    return true;
+}
+
+static bool vertex_load_decode(VertexDecode *d, uint64_t insn, VertexLoad *ld, Error **errp)
+{
+    static const uint8_t base_bank[2][2] = {
+        { SGX_VEC_TEMP, SGX_VEC_PRIMARY }, { SGX_VEC_OUTPUT, SGX_VEC_SECONDARY },
+    };
+    const uint32_t hi = insn >> 32, lo = insn;
+    const bool fetch = !VEC_BITS(hi, 21, 21);
+
+    /*
+     * EPRED, SYNCSTART, DCCTLEXT, AMODE, IMODE, RANGEENABLE, DTYPE, INCSGN and
+     * FCLFILL, and a repeat without fetch (MOEEXPAND).
+     */
+    if (VEC_BITS(hi, 26, 24) || VEC_BITS(hi, 20, 19) || VEC_BITS(hi, 11, 8) || (hi & 0x7a) ||
+        (!fetch && VEC_BITS(hi, 15, 12))) {
+        error_setg(errp, "vertex load modifiers not modelled");
+        return false;
+    }
+    /* S1BEXT bank 2 is the immediate, as sgx_vldst's src12_banks has it. */
+    if (!VEC_BITS(hi, 17, 17) || VEC_BITS(lo, 31, 30) != 2) {
+        error_setg(errp, "vertex load offset register not modelled");
+        return false;
+    }
+    *ld = (VertexLoad){
+        .base = {
+            .bank = base_bank[VEC_BITS(hi, 18, 18)][VEC_BITS(hi, 2, 2)],
+            .number = VEC_BITS(lo, 20, 14), .lane = { CH_X },
+        },
+        .offset = (VEC_BITS(lo, 13, 7) + fetch) * 4,
+        .dest_bank = VEC_BITS(hi, 7, 7) ? SGX_VEC_PRIMARY : SGX_VEC_TEMP,
+        .dest = VEC_BITS(lo, 27, 21), .count = VEC_BITS(hi, 15, 12) + 1,
+        .drc = VEC_BITS(hi, 0, 0),
+    };
+    if (!vertex_read(&ld->base, 0, d, errp)) {
+        return false;
+    }
+    if (ld->dest + ld->count > vertex_words(ld->dest_bank)) {
+        error_setg(errp, "load result beyond unified-store word %u", ld->dest + ld->count - 1);
+        return false;
+    }
+    for (unsigned k = 0; k < ld->count; k++) {
+        if (d->pending[ld->dest_bank][ld->dest + k]) {
+            error_setg(errp, "dependent read result in %s word %u overwritten before its WDF",
+                       vertex_bank[ld->dest_bank], ld->dest + k);
+            return false;
+        }
+        d->pending[ld->dest_bank][ld->dest + k] = ld->drc + 1;
+    }
+    d->program->loads = true;
+    return true;
+}
+
+/*
+ * A WDF completes the samples on its dependent read counter. It deschedules the
+ * instance, so FPINTERNAL registers do not survive it.
+ */
+static void vertex_wait(VertexDecode *d, unsigned drc)
+{
+    for (unsigned bank = 0; bank < ARRAY_SIZE(d->pending); bank++) {
+        for (unsigned word = 0; word < SGX_USSE_REGISTERS; word++) {
+            if (d->pending[bank][word] == drc + 1) {
+                d->pending[bank][word] = 0;
+                d->written[bank][word] = true;
+            }
+        }
+    }
+    memset(d->internal, 0, sizeof(d->internal));
+}
+
+/* A word copy moves the bits of one word, whatever precision later reads them. */
+static bool vertex_copy_decode(VertexDecode *d, const UsseWordCopy *copy, Error **errp)
+{
+    const SgxVecOperand source = {
+        .bank = copy->source_bank, .number = copy->source, .lane = { CH_X },
+    };
+    const SgxVecOperand dest = { .bank = copy->dest_bank, .number = copy->dest };
+
+    return vertex_read(&source, 0, d, errp) && vertex_write(d, &dest, 0, errp);
+}
+
+/*
+ * A forward branch's target keeps the decode state that every path to it
+ * shares: a word, F16 half, lane or predicate counts as written only when all
+ * paths wrote it.
+ */
+static bool vertex_join(VertexDecode *into, const VertexDecode *from, Error **errp)
+{
+    if (memcmp(into->pending, from->pending, sizeof(into->pending))) {
+        error_setg(errp, "dependent read pending on only some paths to a branch target");
+        return false;
+    }
+    for (unsigned bank = 0; bank < ARRAY_SIZE(into->written); bank++) {
+        for (unsigned word = 0; word < SGX_USSE_REGISTERS; word++) {
+            const uint8_t halves =
+                (into->written[bank][word] ? 3 : into->halves[bank][word]) &
+                (from->written[bank][word] ? 3 : from->halves[bank][word]);
+
+            into->written[bank][word] = halves == 3;
+            into->halves[bank][word] = halves;
+        }
+    }
+    for (unsigned n = 0; n < ARRAY_SIZE(into->internal); n++) {
+        into->internal[n] &= from->internal[n];
+    }
+    into->positions &= from->positions;
+    into->predicates &= from->predicates;
+    return true;
+}
+
+/*
+ * BR: EPRED, then an offset from
+ * the branch itself in SGX543's 20 PC bits.
+ * Sony lists InitialSetup's f900004000000009 as p0 br to the ninth instruction
+ * after it. Only forward branches inside the decoded window are modelled.
+ */
+static bool vertex_branch_decode(VertexDecode *d, uint64_t insn, unsigned offset, VertexOp *op,
+                                 VertexDecode **join, Error **errp)
+{
+    const uint32_t hi = insn >> 32, lo = insn;
+    const int32_t delta = sextract32(lo, 0, 20);
+    SgxVecInsn branch = { 0 };
+
+    /* BA, SYNCEND, EXCEPTION, PWAIT, SYNCEXT, NOSCHED, SAVELINK and the instance flags. */
+    if ((hi & ~0x07000000u) != 0xf8000040 || (lo & 0xfff00000)) {
+        error_setg(errp, "flow control instruction not modelled");
+        return false;
+    }
+    if (!vec_predicate(&branch, vec_predicate_generic[VEC_BITS(hi, 26, 24)], errp)) {
+        return false;
+    }
+    if (branch.predicate >= 0 && !(d->predicates & (1u << branch.predicate))) {
+        error_setg(errp, "branch on unwritten predicate p%d", branch.predicate);
+        return false;
+    }
+    if (delta <= 0 || offset + delta >= SGX_USSE_WINDOW) {
+        error_setg(errp, "branch by %d instructions not modelled", delta);
+        return false;
+    }
+    op->branch = true;
+    op->predicate = branch.predicate;
+    op->negate_predicate = branch.negate_predicate;
+    op->target = offset + delta;
+    if (!join[op->target]) {
+        join[op->target] = g_memdup2(d, sizeof(*d));
+        return true;
+    }
+    return vertex_join(join[op->target], d, errp);
+}
+
+bool sgx_vertex_decode(const uint64_t *code, uint32_t entry_pc, SgxVertexProgram *program,
+                       Error **errp)
+{
+    g_autofree VertexDecode *d = g_new0(VertexDecode, 1);
+    VertexDecode *join[SGX_USSE_WINDOW] = { NULL };
+    unsigned pc = 0, phase_end = 0, phase_next = 0, start[SGX_USSE_WINDOW];
+    bool emitted = false, reachable = true, per_instance = false, moe_swizzle = false;
+    uint8_t moe_offsets[SGX_VEC_OPS] = { 0, 1, 2, 3 };
+
+    *program = (SgxVertexProgram){
+        .ops = g_array_new(false, false, sizeof(VertexOp)),
+        .texture_state = { -1, -1 },
+    };
+    d->program = program;
+    if ((code[0] & ~(UINT64_C(0xfffff) | UINT64_C(1) << 45)) == UINT64_C(0xfa44000000000000)) {
+        /*
+         * VTST AND #0,#0 != 0 leaves p0 false, so the p0-predicated load does
+         * not execute. libgxm's patcher then either ends the phase with NOP.end
+         * or copies the GXP's own first-phase instructions, the last of which
+         * ends the phase; shell programs unpack F16 attributes there with VPCK.
+         * Either way the PHAS successor runs next. PHAS IMM MODE (USE1 bit 13)
+         * runs the successor phase in parallel (0) or per
+         * instance (1); each vertex runs the whole program on its own registers
+         * here, which gives both for programs without branches. InitialSetup's
+         * patched vertex tasks start with fa44200000000172.
+         */
+        const uint64_t successor = (code[0] & 0xfffff) - (uint64_t)entry_pc;
+        bool prefix = !memcmp(code + 1, vertex_prefix, 4 * sizeof(*code)) &&
+                      successor >= 6 && successor < SGX_USSE_WINDOW;
+
+        if (prefix && code[5] == vertex_prefix[4]) {
+            prefix = successor == 6;
+            pc = 6;
+        } else if (prefix) {
+            /*
+             * The copied instructions run to the first END. A colour
+             * program can have two and then a zero word before the successor, which
+             * the PHAS alignment leaves there and nothing executes.
+             */
+            prefix = code[successor] == USSE_PHAS;
+            for (unsigned n = 5; prefix && n < successor; n++) {
+                if (phase_end) {
+                    prefix = !code[n];
+                } else {
+                    prefix = (code[n] >> 59) <= 0x08;
+                    phase_end = (code[n] & USSE_END) ? n + 1 : 0;
+                }
+            }
+            prefix = prefix && phase_end;
+            pc = 5;
+            phase_next = successor;
+        }
+        if (!prefix) {
+            error_setg(errp, "unsupported phase prefix: cannot omit memory/control effects");
+            goto fail;
+        }
+        per_instance = (code[0] >> 45) & 1;
+    }
+    for (unsigned offset = pc; offset < SGX_USSE_WINDOW && !emitted; offset++) {
+        if (phase_end && offset == phase_end) {
+            offset = phase_next;
+        }
+        /* The END that closes the first phase continues at its successor. */
+        const uint64_t insn = offset + 1 == phase_end ? code[offset] & ~USSE_END : code[offset];
+        VertexOp op = { 0 };
+        Error *local = NULL;
+        bool ok;
+
+        start[offset] = program->ops->len;
+        if (join[offset]) {
+            if (reachable && !vertex_join(join[offset], d, &local)) {
+                error_propagate_prepend(errp, local, "vertex branch target +0x%x: ",
+                                        offset * 8);
+                goto fail;
+            }
+            memcpy(d, join[offset], sizeof(*d));
+            g_clear_pointer(&join[offset], g_free);
+            reachable = true;
+        }
+        if (!reachable) {
+            error_setg(errp, "unreachable vertex USSE at +0x%x: %016" PRIx64, offset * 8, insn);
+            goto fail;
+        }
+        if (insn == USSE_PHAS || insn == USSE_NOP) {
+            continue;
+        }
+        if (insn == USSE_EMIT) {
+            if ((d->positions & 3) != 3) {
+                error_setg(errp, "vertex emission before position is initialized");
+                goto fail;
+            }
+            emitted = true;
+            continue;
+        }
+        if ((insn & ~(UINT64_C(0x801) << 32)) == UINT64_C(0xf920000000000000)) {
+            /* WDF on DRC 0 or 1, with or without nosched. */
+            vertex_wait(d, (insn >> 32) & 1);
+            continue;
+        }
+        if (sgx_moe_decode(insn, moe_offsets, &moe_swizzle, &local)) {
+            if (local) {
+                error_propagate_prepend(errp, local, "unsupported vertex USSE at +0x%x: %016"
+                                        PRIx64 ": ", offset * 8, insn);
+                goto fail;
+            }
+            continue;
+        }
+        if (moe_swizzle && (insn >> 59) > 0x08) {
+            error_setg(errp, "vertex USSE at +0x%x under an SMLSI swizzle not modelled: %016"
+                       PRIx64, offset * 8, insn);
+            goto fail;
+        }
+        if ((insn >> 59) == 0x1c) {
+            op.sample = true;
+            ok = smp_decode(insn, &op.smp, &local) && vertex_sample_decode(d, &op, &local);
+        } else if (usse_word_copy(insn, &op.word)) {
+            op.copy = true;
+            ok = vertex_copy_decode(d, &op.word, &local);
+        } else if ((insn >> 59) <= 0x08) {
+            op.count = sgx_vec_decode_moe(insn, moe_swizzle ? moe_offsets : NULL, op.vec,
+                                          &local);
+            ok = op.count && vertex_vector(d, &op, &local);
+        } else if ((insn >> 59) == 0x1d) {
+            op.load = true;
+            ok = vertex_load_decode(d, insn, &op.ld, &local);
+        } else if ((insn >> 59) == 0x09) {
+            op.test = true;
+            ok = vertex_test_decode(insn, &op.cmp, &local) &&
+                 vec_each_read(&op.cmp.alu, vertex_read, d, &local);
+            d->predicates |= 1u << op.cmp.predicate;
+        } else if ((insn >> 59) == 0x1f && !VEC_BITS(insn >> 32, 22, 20)) {
+            /*
+             * BR's ALLINSTANCES and ANYINSTANCES flags couple the instances of
+             * a parallel phase; only per-instance phases are modelled.
+             */
+            if (per_instance) {
+                ok = vertex_branch_decode(d, insn, offset, &op, join, &local);
+                reachable = op.predicate >= 0;
+            } else {
+                error_setg(&local, "branch in a parallel phase not modelled");
+                ok = false;
+            }
+        } else {
+            error_setg(errp, "unsupported vertex USSE at +0x%x: %016" PRIx64, offset * 8, insn);
+            goto fail;
+        }
+        if (!ok) {
+            error_propagate_prepend(errp, local, "unsupported vertex USSE at +0x%x: %016"
+                                    PRIx64 ": ", offset * 8, insn);
+            goto fail;
+        }
+        g_array_append_val(program->ops, op);
+    }
+    if (!emitted) {
+        error_setg(errp, "missing vertex emission");
+        goto fail;
+    }
+    for (unsigned n = 0; n < SGX_USSE_WINDOW; n++) {
+        if (join[n]) {
+            error_setg(errp, "branch to +0x%x past the vertex emission not modelled", n * 8);
+            goto fail;
+        }
+    }
+    for (guint i = 0; i < program->ops->len; i++) {
+        VertexOp *op = &g_array_index(program->ops, VertexOp, i);
+
+        if (op->branch) {
+            op->target = start[op->target];
+            program->branches = true;
+        }
+        program->samples |= op->sample;
+    }
+    program->position_w = d->positions & 8;
+    return true;
+
+fail:
+    for (unsigned n = 0; n < SGX_USSE_WINDOW; n++) {
+        g_free(join[n]);
+    }
+    sgx_vertex_free(program);
+    return false;
+}
+
+/* One axis of a texel address: CLAMP holds the edge texels, REPEAT wraps. */
+static unsigned vertex_texel_address(double position, unsigned size, bool repeat)
+{
+    if (repeat) {
+        double wrapped = fmod(position, size);
+
+        return (unsigned)(wrapped < 0 ? wrapped + size : wrapped) % size;
+    }
+    return position <= 0 ? 0 : position >= size - 1 ? size - 1 : (unsigned)position;
+}
+
+static void vertex_texel(const SgxVertexTexture *texture, unsigned x, unsigned y,
+                         float rgba[4])
+{
+    const SgxTextureLayout *layout = &texture->layout;
+    const size_t texel = (size_t)y * layout->width + x;
+
+    for (unsigned k = 0; k < 4; k++) {
+        rgba[k] = layout->f16 ? vec_from_half(lduw_le_p(texture->texels + texel * 8 + k * 2)) :
+                                texture->texels[texel * 4 + k] / 255.0f;
+    }
+}
+
+/*
+ * A read at the LOD a sample replaces, filtered and addressed as OpenGL ES
+ * defines them. The modelled layouts adjust no LOD
+ * (DADJUST 31, no LODMIN) and have one filter for magnification and
+ * minification, so an LOD of 0 or less magnifies the top level ("Texture
+ * Minification" in OpenGL ES 2.0) and a single level is read at any LOD.
+ * Minifying a mip chain is not modelled.
+ */
+static bool vertex_texture_read(const SgxVertexTexture *texture, float u, float v, float lod,
+                                float rgba[4], Error **errp)
+{
+    const SgxTextureLayout *layout = &texture->layout;
+    const double s = (double)u * layout->width, t = (double)v * layout->height;
+    const double x = floor(s - 0.5), y = floor(t - 0.5);
+    const float fx = s - 0.5 - x, fy = t - 0.5 - y;
+    float corner[4][4];
+
+    if (layout->levels > 1 && !(lod <= 0)) {
+        error_setg(errp, "vertex texture read at LOD %g of %u mip levels not modelled",
+                   lod, layout->levels);
+        return false;
+    }
+    if (!isfinite(s) || !isfinite(t)) {
+        error_setg(errp, "non-finite vertex texture coordinate");
+        return false;
+    }
+    if (layout->nearest) {
+        vertex_texel(texture, vertex_texel_address(floor(s), layout->width, layout->repeat_u),
+                     vertex_texel_address(floor(t), layout->height, layout->repeat_v), rgba);
+        return true;
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        vertex_texel(texture, vertex_texel_address(x + (k & 1), layout->width, layout->repeat_u),
+                     vertex_texel_address(y + (k >> 1), layout->height, layout->repeat_v),
+                     corner[k]);
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        rgba[k] = (corner[0][k] * (1.0f - fx) + corner[1][k] * fx) * (1.0f - fy) +
+                  (corner[2][k] * (1.0f - fx) + corner[3][k] * fx) * fy;
+    }
+    return true;
+}
+
+/* The result lanes are red, green, blue and alpha; the LOD is an F32 lane. */
+static bool vertex_sample(const VertexOp *op, const SgxVertexTexture *texture,
+                          SgxVecRegisters *regs, Error **errp)
+{
+    const SmpInsn *smp = &op->smp;
+    uint32_t *bank = regs->bank[smp->dest_bank];
+    float coord[2], lod, rgba[4];
+
+    for (unsigned lane = 0; lane < 2; lane++) {
+        if (!vec_read(&smp->coord, lane, regs, &coord[lane], errp)) {
+            return false;
+        }
+    }
+    if (!vec_read(&smp->lod, 0, regs, &lod, errp) ||
+        !vertex_texture_read(texture, coord[0], coord[1], lod, rgba, errp)) {
+        return false;
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        if (smp->f32) {
+            memcpy(&bank[smp->dest + k], &rgba[k], sizeof(rgba[k]));
+        } else if (!(k & 1)) {
+            bank[smp->dest + k / 2] = vec_to_half(rgba[k]) |
+                                      (uint32_t)vec_to_half(rgba[k + 1]) << 16;
+        }
+    }
+    return true;
+}
+
+static bool vertex_load(const VertexLoad *ld, const SgxVertexMemory *memory,
+                        SgxVecRegisters *regs, Error **errp)
+{
+    const uint32_t address = regs->bank[ld->base.bank][ld->base.number] + ld->offset;
+
+    for (unsigned k = 0; k < ld->count; k++) {
+        if (!memory->read(memory->opaque, address + k * 4,
+                          &regs->bank[ld->dest_bank][ld->dest + k])) {
+            error_setg(errp, "vertex load of word %08x failed", address + k * 4);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool sgx_vertex_run(const SgxVertexProgram *program, const uint32_t *secondary,
+                    const uint32_t *primary, const SgxVertexTexture *textures,
+                    const SgxVertexMemory *memory, unsigned count, SgxVertexOutput *out,
+                    Error **errp)
+{
+    static const float one = 1.0f;
+    uint32_t temp[VERTEX_TEMPS] = { 0 }, output[SGX_USSE_REGISTERS];
+    uint32_t pa[SGX_USSE_REGISTERS], sa[SGX_USSE_REGISTERS], internal[16] = { 0 };
+    SgxVecRegisters regs = {
+        .bank = { temp, output, pa, sa },
+        .words = { VERTEX_TEMPS, SGX_USSE_REGISTERS, SGX_USSE_REGISTERS, SGX_USSE_REGISTERS },
+        .internal = internal,
+    };
+    float position[4];
+
+    for (unsigned t = 0; t < SGX_VERTEX_TEXTURES; t++) {
+        if (program->texture_state[t] >= 0 && (!textures || !textures[t].texels)) {
+            error_setg(errp, "vertex texture %u has no texels", t);
+            return false;
+        }
+    }
+    if (program->loads && !memory) {
+        error_setg(errp, "vertex program loads memory without a reader");
+        return false;
+    }
+    memcpy(sa, secondary, sizeof(sa));
+    for (unsigned n = 0; n < count; n++) {
+        bool predicate[4] = { false };
+
+        memcpy(pa, primary + n * SGX_USSE_REGISTERS, sizeof(pa));
+        memset(output, 0, sizeof(output));
+        /*
+         * 2-D programs commonly write only x/y of o0; SGX's position export
+         * supplies the homogeneous w = 1 that is not written.
+         */
+        if (!program->position_w) {
+            memcpy(&output[3], &one, sizeof(one));
+        }
+        for (guint i = 0; i < program->ops->len; i++) {
+            const VertexOp *op = &g_array_index(program->ops, VertexOp, i);
+
+            if (op->branch) {
+                /* A branch target is an operation after the branch. */
+                if (op->predicate < 0 || predicate[op->predicate] != op->negate_predicate) {
+                    i = op->target - 1;
+                }
+                continue;
+            }
+            if (op->copy) {
+                /* An FPINTERNAL register moves its x lane. */
+                const uint32_t bits = op->word.source_bank == SGX_VEC_INTERNAL ?
+                                      regs.internal[op->word.source * 4] :
+                                      regs.bank[op->word.source_bank][op->word.source];
+
+                if (op->word.dest_bank == SGX_VEC_INTERNAL) {
+                    regs.internal[op->word.dest * 4] = bits;
+                } else {
+                    regs.bank[op->word.dest_bank][op->word.dest] = bits;
+                }
+                continue;
+            }
+            if (op->test ? !vertex_test(&op->cmp, &regs, predicate, errp) :
+                op->sample ? !vertex_sample(op, &textures[op->texture], &regs, errp) :
+                op->load ? !vertex_load(&op->ld, memory, &regs, errp) :
+                !sgx_vec_execute(op->vec, op->count, &regs, errp)) {
+                return false;
+            }
+        }
+        memcpy(position, output, sizeof(position));
+        out[n] = (SgxVertexOutput){
+            .position = { position[0], -position[1], position[2], position[3] },
+        };
+        memcpy(out[n].varying, output + 4, sizeof(out[n].varying));
+    }
+    return true;
+}
+
+void sgx_vertex_free(SgxVertexProgram *program)
+{
+    if (program->ops) {
+        g_array_unref(program->ops);
+        program->ops = NULL;
+    }
+}
+
+bool sgx_vertex_execute(const uint64_t *code, uint32_t entry_pc, const uint32_t *secondary,
+                        const uint32_t *primary, unsigned count, SgxVertexOutput *out,
+                        Error **errp)
+{
+    SgxVertexProgram program;
+    bool ok = sgx_vertex_decode(code, entry_pc, &program, errp) &&
+              sgx_vertex_run(&program, secondary, primary, NULL, NULL, count, out, errp);
+
+    sgx_vertex_free(&program);
+    return ok;
+}
+
+/*
+ * Vertex programs as SPIR-V compute
+ *
+ * sgx_vertex_run() above is the specification: one invocation is one vertex, and
+ * every read, operation and write here is emitted to match it. The register banks
+ * are function-local arrays of words as the interpreter's are, so F16 halves,
+ * conditional moves and word copies keep their behaviour exactly. The interpreter
+ * carries its temporary and FPINTERNAL words across vertices while an invocation
+ * starts them at zero, which is unobservable: the decoder refuses a program that
+ * reads a word some path leaves unwritten.
+ *
+ * Branches are forward only (vertex_branch_decode), so control flow becomes a
+ * resume index rather than structured jumps: an operation runs when its index is
+ * at or past the resume point, and a taken branch moves that point to its target.
+ * Programs that read device memory are refused, and a sample reads its texture's
+ * top level, so the caller keeps a draw whose texture has mip levels on the
+ * interpreter.
+ */
+#define VC_BANKS 4      /* temporary, output, primary and secondary words */
+
+/* Descriptor set 0 bindings; see SgxVertexCompute. */
+enum { VC_PA, VC_SA, VC_OUT, VC_PARAMS, VC_TEXTURE };
+
+typedef struct VertexCompute {
+    SpvModule m;
+    uint32_t type_bool, true_id;
+    uint32_t ptr_function_uint, ptr_function_float, ptr_function_bool;
+    uint32_t ptr_uniform_uint, ptr_uniform_float;
+    uint32_t bank[VC_BANKS];        /* the banks as arrays of words */
+    unsigned bank_words[VC_BANKS];
+    uint32_t internal;              /* 16 float lanes, i0.x first */
+    uint32_t predicate;             /* p0..p3 */
+    uint32_t resume;                /* the operation index execution resumes at */
+    uint32_t buffer[VC_TEXTURE + SGX_VERTEX_TEXTURES];
+    uint32_t index;                 /* this invocation's vertex */
+} VertexCompute;
+
+static uint32_t vc_uint(VertexCompute *vc, uint32_t value)
+{
+    return spv_constant(&vc->m, vc->m.type_uint, value);
+}
+
+static uint32_t vc_pointer(VertexCompute *vc, uint32_t storage, uint32_t type)
+{
+    const uint32_t id = spv_id(&vc->m);
+
+    SPV_EMIT(&vc->m, SPV_GLOBALS, SPV_OP_TYPE_POINTER, id, storage, type);
+    return id;
+}
+
+static uint32_t vc_type_array(VertexCompute *vc, uint32_t element, unsigned length)
+{
+    const uint32_t id = spv_id(&vc->m);
+
+    SPV_EMIT(&vc->m, SPV_GLOBALS, SPV_OP_TYPE_ARRAY, id, element, vc_uint(vc, length));
+    return id;
+}
+
+/* A buffer of one runtime array of element, as SPIR-V 1.0 declares a storage buffer. */
+static uint32_t vc_type_buffer(VertexCompute *vc, uint32_t element)
+{
+    SpvModule *m = &vc->m;
+    const uint32_t array = spv_id(m), block = spv_id(m);
+
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_RUNTIME_ARRAY, array, element);
+    SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, array, SPV_DECORATION_ARRAY_STRIDE, 4);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_STRUCT, block, array);
+    SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, block, SPV_DECORATION_BUFFER_BLOCK);
+    SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_MEMBER_DECORATE, block, 0, SPV_DECORATION_OFFSET, 0);
+    return block;
+}
+
+static uint32_t vc_buffer_variable(VertexCompute *vc, uint32_t pointer, unsigned binding)
+{
+    SpvModule *m = &vc->m;
+    const uint32_t id = spv_id(m);
+
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_VARIABLE, pointer, id, SPV_STORAGE_UNIFORM);
+    SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, id, SPV_DECORATION_DESCRIPTOR_SET, 0);
+    SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, id, SPV_DECORATION_BINDING, binding);
+    return id;
+}
+
+/* Function variables are the entry block's first instructions, so emit them first. */
+static uint32_t vc_local(VertexCompute *vc, uint32_t pointer)
+{
+    const uint32_t id = spv_id(&vc->m);
+
+    SPV_EMIT(&vc->m, SPV_CODE, SPV_OP_VARIABLE, pointer, id, SPV_STORAGE_FUNCTION);
+    return id;
+}
+
+static uint32_t vc_buffer_pointer(VertexCompute *vc, unsigned buffer, uint32_t index,
+                                  bool real)
+{
+    return SPV_OP(&vc->m, SPV_OP_ACCESS_CHAIN,
+                  real ? vc->ptr_uniform_float : vc->ptr_uniform_uint,
+                  vc->buffer[buffer], vc_uint(vc, 0), index);
+}
+
+static uint32_t vc_buffer_load(VertexCompute *vc, unsigned buffer, uint32_t index, bool real)
+{
+    return SPV_OP(&vc->m, SPV_OP_LOAD, real ? vc->m.type_float : vc->m.type_uint,
+                  vc_buffer_pointer(vc, buffer, index, real));
+}
+
+static uint32_t vc_word_pointer(VertexCompute *vc, unsigned bank, unsigned word)
+{
+    return SPV_OP(&vc->m, SPV_OP_ACCESS_CHAIN, vc->ptr_function_uint, vc->bank[bank],
+                  vc_uint(vc, word));
+}
+
+static uint32_t vc_load_word(VertexCompute *vc, unsigned bank, unsigned word)
+{
+    return SPV_OP(&vc->m, SPV_OP_LOAD, vc->m.type_uint, vc_word_pointer(vc, bank, word));
+}
+
+static void vc_store_word(VertexCompute *vc, unsigned bank, unsigned word, uint32_t value)
+{
+    SPV_EMIT(&vc->m, SPV_CODE, SPV_OP_STORE, vc_word_pointer(vc, bank, word), value);
+}
+
+static uint32_t vc_internal_pointer(VertexCompute *vc, unsigned lane)
+{
+    return SPV_OP(&vc->m, SPV_OP_ACCESS_CHAIN, vc->ptr_function_float, vc->internal,
+                  vc_uint(vc, lane));
+}
+
+static uint32_t vc_predicate_pointer(VertexCompute *vc, unsigned number)
+{
+    return SPV_OP(&vc->m, SPV_OP_ACCESS_CHAIN, vc->ptr_function_bool, vc->predicate,
+                  vc_uint(vc, number));
+}
+
+/* A source lane as a float value, as vec_read() evaluates it. */
+static bool vc_read(VertexCompute *vc, const SgxVecOperand *op, unsigned lane,
+                    uint32_t *value, Error **errp)
+{
+    SpvModule *m = &vc->m;
+    const unsigned channel = op->lane[lane];
+    float constant;
+
+    if (channel >= CH_ZERO) {
+        *value = spv_float(m, usse_constant[channel]);
+    } else if (op->bank == SGX_VEC_CONSTANT) {
+        if (!vec_constant_value(op, channel, &constant, errp)) {
+            return false;
+        }
+        *value = spv_float(m, constant);
+    } else if (op->bank == SGX_VEC_INTERNAL) {
+        *value = SPV_OP(m, SPV_OP_LOAD, m->type_float,
+                        vc_internal_pointer(vc, op->number * 4 + channel));
+    } else {
+        const unsigned word = op->number + (op->u8 ? 0 : op->f16 ? channel / 2 : channel);
+        uint32_t bits;
+
+        if (op->bank >= VC_BANKS || word >= vc->bank_words[op->bank]) {
+            error_setg(errp, "vector read beyond unified-store word %u", word);
+            return false;
+        }
+        bits = vc_load_word(vc, op->bank, word);
+        *value = op->u8 ?
+            SPV_OP(m, SPV_OP_FDIV, m->type_float,
+                   SPV_OP(m, SPV_OP_CONVERT_U_TO_F, m->type_float,
+                          SPV_OP(m, SPV_OP_BITWISE_AND, m->type_uint,
+                                 SPV_OP(m, SPV_OP_SHIFT_RIGHT_LOGICAL, m->type_uint, bits,
+                                        vc_uint(vc, channel * 8)),
+                                 vc_uint(vc, 0xff))),
+                   spv_float(m, 255.0f)) :
+            op->f16 ?
+            SPV_OP(m, SPV_OP_COMPOSITE_EXTRACT, m->type_float,
+                   SPV_OP(m, SPV_OP_EXT_INST, m->type_vec2, m->glsl, GLSL_UNPACK_HALF2X16,
+                          bits), channel & 1) :
+            SPV_OP(m, SPV_OP_BITCAST, m->type_float, bits);
+    }
+    if (op->modifier & SGX_VEC_ABS) {
+        *value = SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl, GLSL_FABS, *value);
+    }
+    if (op->modifier & SGX_VEC_NEGATE) {
+        *value = SPV_OP(m, SPV_OP_FNEGATE, m->type_float, *value);
+    }
+    return true;
+}
+
+/* One destination lane, as vec_write() stores it: an F16 half keeps the other. */
+static bool vc_write(VertexCompute *vc, const SgxVecOperand *dest, unsigned lane,
+                     uint32_t value, Error **errp)
+{
+    SpvModule *m = &vc->m;
+    const unsigned word = dest->number + (dest->f16 ? lane / 2 : lane);
+
+    if (dest->bank == SGX_VEC_INTERNAL) {
+        SPV_EMIT(m, SPV_CODE, SPV_OP_STORE,
+                 vc_internal_pointer(vc, dest->number * 4 + lane), value);
+        return true;
+    }
+    if (dest->bank >= VC_BANKS || word >= vc->bank_words[dest->bank]) {
+        error_setg(errp, "vector write beyond unified-store word %u", word);
+        return false;
+    }
+    if (!dest->f16) {
+        vc_store_word(vc, dest->bank, word, SPV_OP(m, SPV_OP_BITCAST, m->type_uint, value));
+        return true;
+    }
+    vc_store_word(vc, dest->bank, word,
+                  SPV_OP(m, SPV_OP_EXT_INST, m->type_uint, m->glsl, GLSL_PACK_HALF2X16,
+                         SPV_OP(m, SPV_OP_COMPOSITE_INSERT, m->type_vec2, value,
+                                SPV_OP(m, SPV_OP_EXT_INST, m->type_vec2, m->glsl,
+                                       GLSL_UNPACK_HALF2X16,
+                                       vc_load_word(vc, dest->bank, word)),
+                                lane & 1)));
+    return true;
+}
+
+/* A zero test and a sign test combined, as vec_condition() evaluates them. */
+static uint32_t vc_condition(VertexCompute *vc, unsigned zero, unsigned sign,
+                             bool crcomb_and, uint32_t value)
+{
+    SpvModule *m = &vc->m;
+    uint32_t zero_pass = 0, sign_pass = 0;
+
+    if (zero) {
+        zero_pass = SPV_OP(m, SPV_OP_FORD_EQUAL, vc->type_bool, value, spv_float(m, 0.0f));
+        if (zero == 2) {
+            zero_pass = SPV_OP(m, SPV_OP_LOGICAL_NOT, vc->type_bool, zero_pass);
+        }
+    }
+    if (sign) {
+        const uint32_t negative =
+            SPV_OP(m, SPV_OP_INOT_EQUAL, vc->type_bool,
+                   SPV_OP(m, SPV_OP_SHIFT_RIGHT_LOGICAL, m->type_uint,
+                          SPV_OP(m, SPV_OP_BITCAST, m->type_uint, value), vc_uint(vc, 31)),
+                   vc_uint(vc, 0));
+
+        sign_pass = sign == 1 ? negative :
+                    SPV_OP(m, SPV_OP_LOGICAL_NOT, vc->type_bool, negative);
+    }
+    /* An absent test passes, so it decides an OR and drops out of an AND. */
+    if (!zero_pass && !sign_pass) {
+        return vc->true_id;
+    }
+    if (!zero_pass || !sign_pass) {
+        if (!crcomb_and) {
+            return vc->true_id;
+        }
+        return zero_pass ? zero_pass : sign_pass;
+    }
+    return SPV_OP(m, crcomb_and ? SPV_OP_LOGICAL_AND : SPV_OP_LOGICAL_OR, vc->type_bool,
+                  zero_pass, sign_pass);
+}
+
+/* The written lanes of one decoded operation, as vec_compute() computes them. */
+static bool vc_compute(VertexCompute *vc, const SgxVecInsn *vec, uint32_t *result,
+                       Error **errp)
+{
+    SpvModule *m = &vc->m;
+
+    for (unsigned lane = 0; lane < 4; lane++) {
+        uint32_t a, b, c = 0, taken, first, second;
+
+        if (!(vec->mask & (1u << lane))) {
+            continue;
+        }
+        switch (vec->op) {
+        case SGX_VEC_MOV:
+            if (!vc_read(vc, &vec->src[vec->source[lane]], lane, &result[lane], errp)) {
+                return false;
+            }
+            break;
+        case SGX_VEC_MOVC:
+            if (!vc_read(vc, &vec->src[0], lane, &a, errp) ||
+                !vc_read(vc, &vec->src[1], lane, &first, errp) ||
+                !vc_read(vc, &vec->src[2], lane, &second, errp)) {
+                return false;
+            }
+            taken = vc_condition(vc, vec->zero, vec->sign, vec->crcomb_and, a);
+            result[lane] = SPV_OP(m, SPV_OP_SELECT, m->type_float, taken, first, second);
+            break;
+        case SGX_VEC_DOT:
+            for (unsigned k = 0; k < vec->dot_lanes; k++) {
+                if (!vc_read(vc, &vec->src[0], k, &a, errp) ||
+                    !vc_read(vc, &vec->src[1], k, &b, errp)) {
+                    return false;
+                }
+                a = SPV_OP(m, SPV_OP_FMUL, m->type_float, a, b);
+                result[lane] = k ? SPV_OP(m, SPV_OP_FADD, m->type_float, result[lane], a) : a;
+            }
+            break;
+        case SGX_VEC_RSQ:
+        case SGX_VEC_RCP:
+        case SGX_VEC_LOG:
+        case SGX_VEC_EXP:
+            if (!vc_read(vc, &vec->src[0], lane, &a, errp)) {
+                return false;
+            }
+            result[lane] = vec->op == SGX_VEC_RCP ?
+                SPV_OP(m, SPV_OP_FDIV, m->type_float, spv_float(m, 1.0f), a) :
+                SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl,
+                       vec->op == SGX_VEC_RSQ ? GLSL_INVERSE_SQRT :
+                       vec->op == SGX_VEC_LOG ? GLSL_LOG2 : GLSL_EXP2, a);
+            break;
+        default:
+            if (!vc_read(vc, &vec->src[0], lane, &a, errp) ||
+                !vc_read(vc, &vec->src[1], lane, &b, errp) ||
+                (vec->op == SGX_VEC_MAD && !vc_read(vc, &vec->src[2], lane, &c, errp))) {
+                return false;
+            }
+            if (vec->op == SGX_VEC_MAD || vec->op == SGX_VEC_MUL) {
+                a = SPV_OP(m, SPV_OP_FMUL, m->type_float, a, b);
+                result[lane] = vec->op == SGX_VEC_MUL ? a :
+                               SPV_OP(m, SPV_OP_FADD, m->type_float, a, c);
+            } else if (vec->op == SGX_VEC_ADD) {
+                result[lane] = SPV_OP(m, SPV_OP_FADD, m->type_float, a, b);
+            } else if (vec->op == SGX_VEC_MIN || vec->op == SGX_VEC_MAX) {
+                result[lane] = SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl,
+                                      vec->op == SGX_VEC_MIN ? GLSL_FMIN : GLSL_FMAX, a, b);
+            } else {
+                result[lane] = SPV_OP(m, SPV_OP_FSUB, m->type_float, a,
+                                      SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl,
+                                             GLSL_FLOOR, b));
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+/* Every operation reads its sources before any operation writes. */
+static bool vc_vector(VertexCompute *vc, const SgxVecInsn *vec, unsigned count, Error **errp)
+{
+    uint32_t result[SGX_VEC_OPS][4] = { { 0 } };
+
+    for (unsigned n = 0; n < count; n++) {
+        if (!vc_compute(vc, &vec[n], result[n], errp)) {
+            return false;
+        }
+    }
+    for (unsigned n = 0; n < count; n++) {
+        for (unsigned lane = 0; lane < 4; lane++) {
+            if ((vec[n].mask & (1u << lane)) &&
+                !vc_write(vc, &vec[n].dest, lane, result[n][lane], errp)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static uint32_t vc_flag(VertexCompute *vc, uint32_t flags, uint32_t bit)
+{
+    SpvModule *m = &vc->m;
+
+    return SPV_OP(m, SPV_OP_INOT_EQUAL, vc->type_bool,
+                  SPV_OP(m, SPV_OP_BITWISE_AND, m->type_uint, flags, vc_uint(vc, bit)),
+                  vc_uint(vc, 0));
+}
+
+/* One axis of a texel address, as vertex_texel_address() computes it. */
+static uint32_t vc_texel_address(VertexCompute *vc, uint32_t position, uint32_t size,
+                                 uint32_t repeat)
+{
+    SpvModule *m = &vc->m;
+    const uint32_t real = SPV_OP(m, SPV_OP_CONVERT_U_TO_F, m->type_float, size);
+    const uint32_t last = SPV_OP(m, SPV_OP_ISUB, m->type_uint, size, vc_uint(vc, 1));
+    /* fmod() then a wrap of the negative result is a floored modulus. */
+    const uint32_t wrapped =
+        SPV_OP(m, SPV_OP_FSUB, m->type_float, position,
+               SPV_OP(m, SPV_OP_FMUL, m->type_float,
+                      SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl, GLSL_FLOOR,
+                             SPV_OP(m, SPV_OP_FDIV, m->type_float, position, real)), real));
+    const uint32_t repeated =
+        SPV_OP(m, SPV_OP_UMOD, m->type_uint,
+               SPV_OP(m, SPV_OP_CONVERT_F_TO_U, m->type_uint, wrapped), size);
+    const uint32_t clamped =
+        SPV_OP(m, SPV_OP_SELECT, m->type_uint,
+               SPV_OP(m, SPV_OP_FORD_LESS_THAN_EQUAL, vc->type_bool, position,
+                      spv_float(m, 0.0f)),
+               vc_uint(vc, 0),
+               SPV_OP(m, SPV_OP_SELECT, m->type_uint,
+                      SPV_OP(m, SPV_OP_FORD_GREATER_THAN_EQUAL, vc->type_bool, position,
+                             SPV_OP(m, SPV_OP_CONVERT_U_TO_F, m->type_float, last)),
+                      last, SPV_OP(m, SPV_OP_CONVERT_F_TO_U, m->type_uint, position)));
+
+    return SPV_OP(m, SPV_OP_SELECT, m->type_uint, repeat, repeated, clamped);
+}
+
+/* One lane of one texel, as vertex_texel() reads it: F16 words or RGBA8 bytes. */
+static uint32_t vc_texel_lane(VertexCompute *vc, unsigned texture, uint32_t texel,
+                              unsigned k, uint32_t f16)
+{
+    SpvModule *m = &vc->m;
+    const uint32_t word =
+        vc_buffer_load(vc, VC_TEXTURE + texture,
+                       SPV_OP(m, SPV_OP_SELECT, m->type_uint, f16,
+                              SPV_OP(m, SPV_OP_IADD, m->type_uint,
+                                     SPV_OP(m, SPV_OP_IMUL, m->type_uint, texel,
+                                            vc_uint(vc, 2)), vc_uint(vc, k / 2)),
+                              texel), false);
+    const uint32_t half =
+        SPV_OP(m, SPV_OP_COMPOSITE_EXTRACT, m->type_float,
+               SPV_OP(m, SPV_OP_EXT_INST, m->type_vec2, m->glsl, GLSL_UNPACK_HALF2X16, word),
+               k & 1);
+    const uint32_t byte =
+        SPV_OP(m, SPV_OP_FDIV, m->type_float,
+               SPV_OP(m, SPV_OP_CONVERT_U_TO_F, m->type_float,
+                      SPV_OP(m, SPV_OP_BITWISE_AND, m->type_uint,
+                             SPV_OP(m, SPV_OP_SHIFT_RIGHT_LOGICAL, m->type_uint, word,
+                                    vc_uint(vc, k * 8)), vc_uint(vc, 255))),
+               spv_float(m, 255.0f));
+
+    return SPV_OP(m, SPV_OP_SELECT, m->type_float, f16, half, byte);
+}
+
+/*
+ * A 2D sample of the top level, as vertex_texture_read() takes it. Point
+ * sampling reads the same texel four times with zero weights, so one expression
+ * serves both filters.
+ */
+static bool vc_sample(VertexCompute *vc, const VertexOp *op, Error **errp)
+{
+    SpvModule *m = &vc->m;
+    const SmpInsn *smp = &op->smp;
+    const unsigned t = op->texture;
+    const uint32_t half_texel = spv_float(m, 0.5f), one = spv_float(m, 1.0f);
+    uint32_t size[2], flags, nearest, f16, coord[2], low[2], high[2], weight[2];
+    uint32_t corner[4][4], rgba[4];
+
+    if (t >= SGX_VERTEX_TEXTURES) {
+        error_setg(errp, "vertex texture %u", t);
+        return false;
+    }
+    for (unsigned lane = 0; lane < 2; lane++) {
+        if (!vc_read(vc, &smp->coord, lane, &coord[lane], errp)) {
+            return false;
+        }
+    }
+    size[0] = vc_buffer_load(vc, VC_PARAMS,
+                             vc_uint(vc, offsetof(SgxVertexParameters, width) / 4 + t), false);
+    size[1] = vc_buffer_load(vc, VC_PARAMS,
+                             vc_uint(vc, offsetof(SgxVertexParameters, height) / 4 + t), false);
+    flags = vc_buffer_load(vc, VC_PARAMS,
+                           vc_uint(vc, offsetof(SgxVertexParameters, flags) / 4 + t), false);
+    nearest = vc_flag(vc, flags, SGX_VERTEX_TEXTURE_NEAREST);
+    f16 = vc_flag(vc, flags, SGX_VERTEX_TEXTURE_F16);
+    for (unsigned axis = 0; axis < 2; axis++) {
+        const uint32_t repeat = vc_flag(vc, flags, axis ? SGX_VERTEX_TEXTURE_REPEAT_V :
+                                                          SGX_VERTEX_TEXTURE_REPEAT_U);
+        const uint32_t scaled =
+            SPV_OP(m, SPV_OP_FMUL, m->type_float, coord[axis],
+                   SPV_OP(m, SPV_OP_CONVERT_U_TO_F, m->type_float, size[axis]));
+        const uint32_t centred = SPV_OP(m, SPV_OP_FSUB, m->type_float, scaled, half_texel);
+        const uint32_t point = SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl, GLSL_FLOOR,
+                                      scaled);
+        const uint32_t base = SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl, GLSL_FLOOR,
+                                     centred);
+        const uint32_t first = SPV_OP(m, SPV_OP_SELECT, m->type_float, nearest, point, base);
+        const uint32_t second =
+            SPV_OP(m, SPV_OP_SELECT, m->type_float, nearest, point,
+                   SPV_OP(m, SPV_OP_FADD, m->type_float, base, one));
+
+        low[axis] = vc_texel_address(vc, first, size[axis], repeat);
+        high[axis] = vc_texel_address(vc, second, size[axis], repeat);
+        weight[axis] = SPV_OP(m, SPV_OP_SELECT, m->type_float, nearest, spv_float(m, 0.0f),
+                              SPV_OP(m, SPV_OP_FSUB, m->type_float, centred, base));
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        const uint32_t x = k & 1 ? high[0] : low[0], y = k >> 1 ? high[1] : low[1];
+        const uint32_t texel = SPV_OP(m, SPV_OP_IADD, m->type_uint,
+                                      SPV_OP(m, SPV_OP_IMUL, m->type_uint, y, size[0]), x);
+
+        for (unsigned lane = 0; lane < 4; lane++) {
+            corner[k][lane] = vc_texel_lane(vc, t, texel, lane, f16);
+        }
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        const uint32_t fx = weight[0], fy = weight[1];
+        const uint32_t nfx = SPV_OP(m, SPV_OP_FSUB, m->type_float, one, fx);
+        const uint32_t top =
+            SPV_OP(m, SPV_OP_FADD, m->type_float,
+                   SPV_OP(m, SPV_OP_FMUL, m->type_float, corner[0][k], nfx),
+                   SPV_OP(m, SPV_OP_FMUL, m->type_float, corner[1][k], fx));
+        const uint32_t bottom =
+            SPV_OP(m, SPV_OP_FADD, m->type_float,
+                   SPV_OP(m, SPV_OP_FMUL, m->type_float, corner[2][k], nfx),
+                   SPV_OP(m, SPV_OP_FMUL, m->type_float, corner[3][k], fx));
+
+        rgba[k] = SPV_OP(m, SPV_OP_FADD, m->type_float,
+                         SPV_OP(m, SPV_OP_FMUL, m->type_float, top,
+                                SPV_OP(m, SPV_OP_FSUB, m->type_float, one, fy)),
+                         SPV_OP(m, SPV_OP_FMUL, m->type_float, bottom, fy));
+    }
+    if (smp->dest_bank >= VC_BANKS ||
+        smp->dest + (smp->f32 ? 4u : 2u) > vc->bank_words[smp->dest_bank]) {
+        error_setg(errp, "texture result beyond unified-store word %u", smp->dest);
+        return false;
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        if (smp->f32) {
+            vc_store_word(vc, smp->dest_bank, smp->dest + k,
+                          SPV_OP(m, SPV_OP_BITCAST, m->type_uint, rgba[k]));
+        } else if (!(k & 1)) {
+            vc_store_word(vc, smp->dest_bank, smp->dest + k / 2,
+                          SPV_OP(m, SPV_OP_EXT_INST, m->type_uint, m->glsl,
+                                 GLSL_PACK_HALF2X16,
+                                 SPV_OP(m, SPV_OP_COMPOSITE_CONSTRUCT, m->type_vec2,
+                                        rgba[k], rgba[k + 1])));
+        }
+    }
+    return true;
+}
+
+/* One decoded operation, without its resume guard. */
+static bool vc_operation(VertexCompute *vc, const VertexOp *op, Error **errp)
+{
+    SpvModule *m = &vc->m;
+
+    if (op->load) {
+        error_setg(errp, "vertex program loads device memory");
+        return false;
+    }
+    if (op->branch) {
+        uint32_t taken = vc->true_id;
+
+        if (op->predicate >= 0) {
+            taken = SPV_OP(m, SPV_OP_LOAD, vc->type_bool,
+                           vc_predicate_pointer(vc, op->predicate));
+            if (op->negate_predicate) {
+                taken = SPV_OP(m, SPV_OP_LOGICAL_NOT, vc->type_bool, taken);
+            }
+        }
+        SPV_EMIT(m, SPV_CODE, SPV_OP_STORE, vc->resume,
+                 SPV_OP(m, SPV_OP_SELECT, m->type_uint, taken, vc_uint(vc, op->target),
+                        SPV_OP(m, SPV_OP_LOAD, m->type_uint, vc->resume)));
+        return true;
+    }
+    if (op->copy) {
+        const UsseWordCopy *copy = &op->word;
+        uint32_t bits;
+
+        if (copy->source_bank == SGX_VEC_INTERNAL) {
+            bits = SPV_OP(m, SPV_OP_BITCAST, m->type_uint,
+                          SPV_OP(m, SPV_OP_LOAD, m->type_float,
+                                 vc_internal_pointer(vc, copy->source * 4)));
+        } else if (copy->source_bank >= VC_BANKS ||
+                   copy->source >= vc->bank_words[copy->source_bank]) {
+            error_setg(errp, "word copy beyond unified-store word %u", copy->source);
+            return false;
+        } else {
+            bits = vc_load_word(vc, copy->source_bank, copy->source);
+        }
+        if (copy->dest_bank == SGX_VEC_INTERNAL) {
+            SPV_EMIT(m, SPV_CODE, SPV_OP_STORE, vc_internal_pointer(vc, copy->dest * 4),
+                     SPV_OP(m, SPV_OP_BITCAST, m->type_float, bits));
+            return true;
+        }
+        if (copy->dest_bank >= VC_BANKS || copy->dest >= vc->bank_words[copy->dest_bank]) {
+            error_setg(errp, "word copy beyond unified-store word %u", copy->dest);
+            return false;
+        }
+        vc_store_word(vc, copy->dest_bank, copy->dest, bits);
+        return true;
+    }
+    if (op->test) {
+        uint32_t result[4] = { 0 };
+
+        if (!vc_compute(vc, &op->cmp.alu, result, errp)) {
+            return false;
+        }
+        SPV_EMIT(m, SPV_CODE, SPV_OP_STORE, vc_predicate_pointer(vc, op->cmp.predicate),
+                 vc_condition(vc, op->cmp.zero, op->cmp.sign, op->cmp.crcomb_and,
+                              result[op->cmp.channel]));
+        return true;
+    }
+    if (op->sample) {
+        return vc_sample(vc, op, errp);
+    }
+    return vc_vector(vc, op->vec, op->count, errp);
+}
+
+void sgx_vertex_compute_free(SgxVertexCompute *compute)
+{
+    if (compute->spirv) {
+        g_array_unref(compute->spirv);
+        compute->spirv = NULL;
+    }
+}
+
+bool sgx_vertex_compile(const SgxVertexProgram *program, SgxVertexCompute *compute,
+                        Error **errp)
+{
+    static const unsigned bank_words[VC_BANKS] = {
+        VERTEX_TEMPS, SGX_USSE_REGISTERS, SGX_USSE_REGISTERS, SGX_USSE_REGISTERS,
+    };
+    const unsigned output_floats = sizeof(SgxVertexOutput) / sizeof(float);
+    VertexCompute vc = { 0 };
+    SpvModule *m = &vc.m;
+    uint32_t type_uvec3, invocation, uint_buffer, float_buffer, uint_block, float_block;
+    uint32_t array_words[VC_BANKS], pointer_words[VC_BANKS], internal_type, predicate_type;
+    uint32_t count, inside, body, merge, base;
+
+    *compute = (SgxVertexCompute){ 0 };
+    if (program->loads) {
+        error_setg(errp, "vertex program loads device memory");
+        return false;
+    }
+    spv_init(m);
+    memcpy(vc.bank_words, bank_words, sizeof(bank_words));
+    vc.type_bool = spv_id(m);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_BOOL, vc.type_bool);
+    vc.true_id = spv_id(m);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_CONSTANT_TRUE, vc.type_bool, vc.true_id);
+    type_uvec3 = spv_id(m);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_VECTOR, type_uvec3, m->type_uint, 3);
+    vc.ptr_function_uint = vc_pointer(&vc, SPV_STORAGE_FUNCTION, m->type_uint);
+    vc.ptr_function_float = vc_pointer(&vc, SPV_STORAGE_FUNCTION, m->type_float);
+    vc.ptr_function_bool = vc_pointer(&vc, SPV_STORAGE_FUNCTION, vc.type_bool);
+    vc.ptr_uniform_uint = vc_pointer(&vc, SPV_STORAGE_UNIFORM, m->type_uint);
+    vc.ptr_uniform_float = vc_pointer(&vc, SPV_STORAGE_UNIFORM, m->type_float);
+    /*
+     * The banks that hold the same number of words share one array type, because
+     * SPIR-V keeps pointer types unique and a pointer names the type it points to.
+     */
+    for (unsigned b = 0; b < VC_BANKS; b++) {
+        array_words[b] = pointer_words[b] = 0;
+        for (unsigned k = 0; k < b; k++) {
+            if (bank_words[k] == bank_words[b]) {
+                array_words[b] = array_words[k];
+                pointer_words[b] = pointer_words[k];
+            }
+        }
+        if (!array_words[b]) {
+            array_words[b] = vc_type_array(&vc, m->type_uint, bank_words[b]);
+            pointer_words[b] = vc_pointer(&vc, SPV_STORAGE_FUNCTION, array_words[b]);
+        }
+    }
+    internal_type = vc_pointer(&vc, SPV_STORAGE_FUNCTION,
+                               vc_type_array(&vc, m->type_float, 16));
+    predicate_type = vc_pointer(&vc, SPV_STORAGE_FUNCTION,
+                                vc_type_array(&vc, vc.type_bool, 4));
+    uint_block = vc_type_buffer(&vc, m->type_uint);
+    float_block = vc_type_buffer(&vc, m->type_float);
+    uint_buffer = vc_pointer(&vc, SPV_STORAGE_UNIFORM, uint_block);
+    float_buffer = vc_pointer(&vc, SPV_STORAGE_UNIFORM, float_block);
+    for (unsigned n = 0; n < ARRAY_SIZE(vc.buffer); n++) {
+        vc.buffer[n] = vc_buffer_variable(&vc, n == VC_OUT ? float_buffer : uint_buffer, n);
+    }
+    invocation = spv_variable(m, SPV_STORAGE_INPUT, type_uvec3);
+    SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, invocation, SPV_DECORATION_BUILT_IN,
+             SPV_BUILT_IN_GLOBAL_INVOCATION_ID);
+
+    /* Function variables first, as the entry block requires. */
+    for (unsigned b = 0; b < VC_BANKS; b++) {
+        vc.bank[b] = vc_local(&vc, pointer_words[b]);
+    }
+    vc.internal = vc_local(&vc, internal_type);
+    vc.predicate = vc_local(&vc, predicate_type);
+    vc.resume = vc_local(&vc, vc.ptr_function_uint);
+
+    vc.index = SPV_OP(m, SPV_OP_COMPOSITE_EXTRACT, m->type_uint,
+                      SPV_OP(m, SPV_OP_LOAD, type_uvec3, invocation), 0);
+    count = vc_buffer_load(&vc, VC_PARAMS,
+                           vc_uint(&vc, offsetof(SgxVertexParameters, vertices) / 4), false);
+    inside = SPV_OP(m, SPV_OP_ULESS_THAN, vc.type_bool, vc.index, count);
+    body = spv_id(m);
+    merge = spv_id(m);
+    SPV_EMIT(m, SPV_CODE, SPV_OP_SELECTION_MERGE, merge, 0);
+    SPV_EMIT(m, SPV_CODE, SPV_OP_BRANCH_CONDITIONAL, inside, body, merge);
+    SPV_EMIT(m, SPV_CODE, SPV_OP_LABEL, body);
+
+    /*
+     * The interpreter's per-vertex state: the PA words of this vertex, the SA
+     * bank, cleared temporaries, outputs and FPINTERNAL lanes, and predicates
+     * that start false.
+     */
+    base = SPV_OP(m, SPV_OP_IMUL, m->type_uint, vc.index, vc_uint(&vc, SGX_USSE_REGISTERS));
+    for (unsigned word = 0; word < SGX_USSE_REGISTERS; word++) {
+        vc_store_word(&vc, SGX_VEC_PRIMARY, word,
+                      vc_buffer_load(&vc, VC_PA,
+                                     SPV_OP(m, SPV_OP_IADD, m->type_uint, base,
+                                            vc_uint(&vc, word)), false));
+        vc_store_word(&vc, SGX_VEC_SECONDARY, word,
+                      vc_buffer_load(&vc, VC_SA, vc_uint(&vc, word), false));
+        vc_store_word(&vc, SGX_VEC_OUTPUT, word, vc_uint(&vc, 0));
+        if (word < VERTEX_TEMPS) {
+            vc_store_word(&vc, SGX_VEC_TEMP, word, vc_uint(&vc, 0));
+        }
+    }
+    for (unsigned lane = 0; lane < 16; lane++) {
+        SPV_EMIT(m, SPV_CODE, SPV_OP_STORE, vc_internal_pointer(&vc, lane),
+                 spv_float(m, 0.0f));
+    }
+    for (unsigned n = 0; n < 4; n++) {
+        uint32_t no = spv_id(m);
+
+        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_CONSTANT_FALSE, vc.type_bool, no);
+        SPV_EMIT(m, SPV_CODE, SPV_OP_STORE, vc_predicate_pointer(&vc, n), no);
+    }
+    if (!program->position_w) {
+        vc_store_word(&vc, SGX_VEC_OUTPUT, 3,
+                      SPV_OP(m, SPV_OP_BITCAST, m->type_uint, spv_float(m, 1.0f)));
+    }
+    SPV_EMIT(m, SPV_CODE, SPV_OP_STORE, vc.resume, vc_uint(&vc, 0));
+
+    for (guint i = 0; i < program->ops->len; i++) {
+        const VertexOp *op = &g_array_index(program->ops, VertexOp, i);
+        uint32_t run = 0, after = 0;
+        Error *local = NULL;
+
+        if (program->branches) {
+            /* An operation runs once the resume point is no later than its index. */
+            const uint32_t active =
+                SPV_OP(m, SPV_OP_UGREATER_THAN_EQUAL, vc.type_bool, vc_uint(&vc, i),
+                       SPV_OP(m, SPV_OP_LOAD, m->type_uint, vc.resume));
+
+            run = spv_id(m);
+            after = spv_id(m);
+            SPV_EMIT(m, SPV_CODE, SPV_OP_SELECTION_MERGE, after, 0);
+            SPV_EMIT(m, SPV_CODE, SPV_OP_BRANCH_CONDITIONAL, active, run, after);
+            SPV_EMIT(m, SPV_CODE, SPV_OP_LABEL, run);
+        }
+        if (!vc_operation(&vc, op, &local)) {
+            error_propagate_prepend(errp, local, "vertex operation %u: ", i);
+            spv_free(m);
+            return false;
+        }
+        if (program->branches) {
+            SPV_EMIT(m, SPV_CODE, SPV_OP_BRANCH, after);
+            SPV_EMIT(m, SPV_CODE, SPV_OP_LABEL, after);
+        }
+    }
+
+    /* The position with Y negated for Vulkan, then the words the draw keeps. */
+    base = SPV_OP(m, SPV_OP_IMUL, m->type_uint, vc.index, vc_uint(&vc, output_floats));
+    for (unsigned k = 0; k < output_floats; k++) {
+        uint32_t value = SPV_OP(m, SPV_OP_BITCAST, m->type_float,
+                                vc_load_word(&vc, SGX_VEC_OUTPUT, k));
+
+        if (k == 1) {
+            value = SPV_OP(m, SPV_OP_FNEGATE, m->type_float, value);
+        }
+        SPV_EMIT(m, SPV_CODE, SPV_OP_STORE,
+                 vc_buffer_pointer(&vc, VC_OUT,
+                                   SPV_OP(m, SPV_OP_IADD, m->type_uint, base,
+                                          vc_uint(&vc, k)), true), value);
+    }
+    SPV_EMIT(m, SPV_CODE, SPV_OP_BRANCH, merge);
+    SPV_EMIT(m, SPV_CODE, SPV_OP_LABEL, merge);
+
+    for (unsigned t = 0; t < SGX_VERTEX_TEXTURES; t++) {
+        compute->textures += program->texture_state[t] >= 0;
+    }
+    compute->spirv = spv_finish(m, SPV_MODEL_GLCOMPUTE);
+    return true;
+}
+
+/*
+ * The MTE output selects: VTXSIZE (bits 30..24) counts the output words
+ * and WPRESENT (bit 12) keeps the position's W. TEXSIZE gives each texture
+ * coordinate set three bits, UV (1), UVS (3), UVT (5) or
+ * UVST (7), and ten sets fit. Sony's compiler packs the
+ * sets present after the position in set order: psp2cgc's outputs 0x0e001000
+ * with TEXSIZE 0x1cf put a UVST TEXCOORD0 in o4..o7, a UV TEXCOORD1 in o8/o9 and
+ * a UVST TEXCOORD2 in o10..o13, and 0x09001000 with 0xc1 a UV TEXCOORD0 in o4/o5
+ * and a UVS TEXCOORD2 in o6..o8. BASE (bit 11) is the base colour, four words
+ * between the position and the sets: Settings' 0x0a001800 with TEXSIZE 1 has
+ * it in o4..o7 and a UV
+ * TEXCOORD0 in o8/o9. SIZE (bit 8) appends the point size after the texture
+ * coordinates.
+ * The offset colour, fog, clip planes and UVT sets are not modelled.
+ */
+bool sgx_vertex_layout(uint32_t outselects, uint32_t texsize, SgxVertexLayout *layout,
+                       Error **errp)
+{
+    unsigned words = 4;
+
+    *layout = (SgxVertexLayout){ .words = (outselects >> 24) & 0x7f, .base = -1,
+                                 .base_set = -1, .point_size = -1 };
+    if ((outselects & ~0x7f000900u) != (1u << 12)) {
+        error_setg(errp, "output selects %08x not modelled", outselects);
+        return false;
+    }
+    if (outselects & (1u << 11)) {
+        layout->base = words;
+        words += 4;
+    }
+    if (texsize >> (SGX_TEXCOORDS * 3)) {
+        error_setg(errp, "TEXSIZE %08x not modelled", texsize);
+        return false;
+    }
+    for (unsigned n = 0; n < SGX_TEXCOORDS; n++) {
+        const unsigned dim = (texsize >> (n * 3)) & 7;
+
+        layout->texcoord[n] = -1;
+        if (!dim) {
+            continue;
+        }
+        if (dim != 1 && dim != 3 && dim != 7) {
+            error_setg(errp, "texture coordinate set %u dimensions %u not modelled", n, dim);
+            return false;
+        }
+        layout->texcoord[n] = words;
+        layout->lanes[n] = dim == 1 ? 2 : dim == 3 ? 3 : 4;
+        words += layout->lanes[n];
+    }
+    if (outselects & (1u << 8)) {
+        layout->point_size = words++;
+    }
+    /* The host has a varying for each set; the colour takes the first one free. */
+    for (unsigned n = 0; layout->base >= 0 && n < SGX_VERTEX_SETS; n++) {
+        if (layout->texcoord[n] < 0) {
+            layout->base_set = n;
+            break;
+        }
+    }
+    if (layout->base >= 0 && layout->base_set < 0) {
+        error_setg(errp, "a base colour with all %u sets present not modelled",
+                   SGX_VERTEX_SETS);
+        return false;
+    }
+    if (words != layout->words) {
+        error_setg(errp, "VTXSIZE %u, but the selected outputs take %u words",
+                   layout->words, words);
+        return false;
+    }
+    if (words - 4 > SGX_VERTEX_VARYINGS) {
+        error_setg(errp, "%u texture coordinate words beyond the host's %u", words - 4,
+                   SGX_VERTEX_VARYINGS);
+        return false;
+    }
+    return true;
+}
+
+/*
+ * PDS_DOUTT0 of a LINEAR texture (GPU User's Guide, "PDS_DOUTT0"): no TEXFEXT
+ * or GAMMA, no anisotropy, a MIPMAPCLAMP (20..17) that is not reserved, equal
+ * POINT or LINEAR MINFILTER (11..10) and MAGFILTER (13..12), either MIPFILTER
+ * (bit 9), and a REPEAT or CLAMP UADDRMODE (8..6) and VADDRMODE (5..3), which
+ * share an encoding and apply independently. MIPMAPCLAMP 0 and NOTMIPMAP (15)
+ * supply the top level only; 1 to 12 supply that many levels after it.
+ */
+static bool texture_sampling(uint32_t word, SgxTextureLayout *layout)
+{
+    const unsigned clamp = (word >> 17) & 15;
+    const unsigned mag = (word >> 12) & 3, min = (word >> 10) & 3;
+    const unsigned u = (word >> 6) & 7, v = (word >> 3) & 7;
+    const unsigned dadjust = (word >> 21) & 63;
+
+    if ((word & ~0x07fe3ff8u) || clamp == 13 || clamp == 14 ||
+        mag != min || mag > 1 || (u != 0 && u != 2) || (v != 0 && v != 2)) {
+        return false;
+    }
+    layout->levels = clamp == 15 ? 1 : clamp + 1;
+    /*
+     * DADJUST (26..21) is the level of detail bias in eighths from -3.875, zero at 31.
+     * The bias only chooses between mip levels, so a texture that
+     * supplies one level samples the same texels whatever it asks for; a biased mip
+     * chain is not modelled. The shell's home screen issues single-level textures with
+     * DADJUST 0 next to the base-level palette textures it also draws.
+     */
+    if (dadjust != 31 && layout->levels > 1) {
+        return false;
+    }
+    layout->nearest = mag == 0;
+    layout->repeat_u = u == 0;
+    layout->repeat_v = v == 0;
+    layout->mip_linear = word & (1u << 9);
+    return true;
+}
+
+/* Mip level n is MAX(size >> n, 1) texels on each side. */
+static unsigned texture_level_size(unsigned size, unsigned level)
+{
+    return MAX(size >> level, 1u);
+}
+
+/* Bytes per texel in guest memory; P4 packs two texels in a byte. */
+static unsigned texture_texel_bytes(SgxTextureFormat format)
+{
+    switch (format) {
+    case SGX_TEXTURE_F16_R000:
+        return 2;
+    case SGX_TEXTURE_U8U8U8U8_ABGR:
+    case SGX_TEXTURE_U8U8U8U8_ARGB:
+        return 4;
+    case SGX_TEXTURE_F16F16F16F16_RGBA:
+        return 8;
+    default:
+        return 1;
+    }
+}
+
+/*
+ * The texel offset of a LINEAR texture's mip level (GPU User's Guide, "Mip
+ * Maps" and Table 5): each level before it takes the smallest enclosing power
+ * of two of the top level, halved per level, with the width clamped to at least
+ * 8 texels. The clamp holds from the top level on: the width rounds up to the
+ * 8-texel stride alignment
+ * before rounding it to a power of two.
+ */
+static uint64_t texture_level_offset(const SgxTextureLayout *layout, unsigned level)
+{
+    const uint64_t width = pow2ceil(layout->width), height = pow2ceil(layout->height);
+    uint64_t offset = 0;
+
+    for (unsigned n = 0; n < level; n++) {
+        offset += MAX(width >> n, 8u) * MAX(height >> n, 1u);
+    }
+    return offset;
+}
+
+bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
+                        Error **errp)
+{
+    /*
+     * T1_TEXTYPE LINEAR (3) formats with NORM (T3 bit 31) and neither LODMIN
+     * nor a palette, by T1_TEXFORMAT (28..24) and T3_SWIZ (30..28). SWIZ orders
+     * the ABGR result of a 1-component format (GPU User's Guide Table 72), so
+     * R000 reads the texel as alpha and 1RRR as red, green and blue under an
+     * alpha of one. It orders the memory of a 4-component format from high to
+     * low: ABGR and ARGB U8U8U8U8 texels start with their red and blue bytes,
+     * and an RGBA F16F16F16F16 texel ends with its red word. The initial setup's
+     * iris reads U8 R000 and an ARGB mip chain, and a later draw into its target
+     * a U8 1RRR texture; libpaf reads F16 R000, its ABGR and RGBA render targets
+     */
+    static const struct {
+        uint32_t format, word3;
+        SgxTextureFormat decoded;
+        bool f16;
+    } linear[] = {
+        { 0x60000000, 0xe0000000, SGX_TEXTURE_U8_R000, false },
+        { 0x60000000, 0xd0000000, SGX_TEXTURE_U8_1RRR, false },
+        { 0x6b000000, 0xe0000000, SGX_TEXTURE_F16_R000, true },
+        { 0x6c000000, 0x80000000, SGX_TEXTURE_U8U8U8U8_ABGR, false },
+        { 0x6c000000, 0x90000000, SGX_TEXTURE_U8U8U8U8_ARGB, false },
+        { 0x7b000000, 0xa0000000, SGX_TEXTURE_F16F16F16F16_RGBA, true },
+    };
+    const uint32_t format = words[1] & 0xff000000;
+
+    layout->width = ((words[1] >> 12) & 4095) + 1;
+    layout->height = (words[1] & 4095) + 1;
+    layout->levels = 1;
+    layout->repeat_u = layout->repeat_v = false;
+    layout->mip_linear = false;
+    /*
+     * Observed normalized, base-level P4 or P8 with T3_SWIZ ABGR (0) or
+     * 1BGR (4), which reads the palette entry's colour under an alpha of one (GPU User's
+     * Guide Table 72, as for the 1RRR single-component order above). DOUTT0 carries
+     * TEXFEXT (bit 31), which the palette formats need, over the sampling fields of any
+     * other texture: the shell's are clamp/clamp (0x80001490) and SceDbRecovery's 64x14
+     * P8 repeats in U (0x80001410); Settings draws a 960x544 P8 with POINT filters
+     * (0x83e00090), which the decoded texels take like any other texture. Other LOD, filter, gamma, swizzle or packing modes
+     * are rejected.
+     */
+    if ((words[0] & 0x80000000) && (format == 0x74000000 || format == 0x75000000) &&
+        !(words[2] & 3) && ((words[3] & 0xfc000000) == 0x80000000 ||
+                            (words[3] & 0xfc000000) == 0xc0000000) &&
+        texture_sampling(words[0] & 0x7fffffff, layout) && layout->levels == 1 &&
+        !layout->mip_linear) {
+        const bool p8 = format == 0x75000000;
+        const bool opaque = (words[3] & 0x70000000) == 0x40000000;
+
+        layout->format = p8 ? (opaque ? SGX_TEXTURE_P8_1BGR : SGX_TEXTURE_P8) :
+                              (opaque ? SGX_TEXTURE_P4_1BGR : SGX_TEXTURE_P4);
+        layout->f16 = false;
+        layout->index_bytes = ROUND_UP(layout->width, 8) / (p8 ? 1 : 2) * layout->height;
+        layout->palette_bytes = p8 ? 1024 : 64;
+        return true;
+    }
+    for (unsigned n = 0; n < ARRAY_SIZE(linear); n++) {
+        if (format == linear[n].format && words[3] == linear[n].word3 && !(words[2] & 3) &&
+            texture_sampling(words[0], layout)) {
+            const unsigned last = layout->levels - 1;
+            const unsigned width = texture_level_size(layout->width, last);
+            const unsigned height = texture_level_size(layout->height, last);
+
+            if (last > 31 - clz32(MAX(layout->width, layout->height))) {
+                error_setg(errp, "%u mip levels beyond the %ux%u chain not modelled",
+                           layout->levels, layout->width, layout->height);
+                return false;
+            }
+            layout->format = linear[n].decoded;
+            layout->f16 = linear[n].f16;
+            /* Stride is the level's width rounded up to a multiple of 8 texels. */
+            layout->index_bytes = (texture_level_offset(layout, last) +
+                                   (uint64_t)ROUND_UP(width, 8) * height) *
+                                  texture_texel_bytes(layout->format);
+            layout->palette_bytes = 0;
+            return true;
+        }
+    }
+    error_setg(errp, "unsupported texture state %08x/%08x/%08x/%08x",
+               words[0], words[1], words[2], words[3]);
+    return false;
+}
+
+size_t sgx_texture_decoded_bytes(const SgxTextureLayout *layout)
+{
+    size_t bytes = 0;
+
+    for (unsigned level = 0; level < layout->levels; level++) {
+        bytes += (size_t)texture_level_size(layout->width, level) *
+                 texture_level_size(layout->height, level) * (layout->f16 ? 8 : 4);
+    }
+    return bytes;
+}
+
+void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
+                        const uint8_t *palette, uint8_t *rgba)
+{
+    const unsigned bytes = texture_texel_bytes(layout->format);
+
+    for (unsigned level = 0; level < layout->levels; level++) {
+        const unsigned width = texture_level_size(layout->width, level);
+        const unsigned height = texture_level_size(layout->height, level);
+        /* Rows are padded to eight texels; P4 packs the low nibble first. */
+        const unsigned stride = ROUND_UP(width, 8);
+        const uint8_t *data = indices + texture_level_offset(layout, level) * bytes;
+
+        for (unsigned y = 0; y < height; y++) {
+            for (unsigned x = 0; x < width; x++) {
+                const size_t at = (size_t)y * stride + x;
+                const uint8_t *texel = data + at * bytes;
+
+                switch (layout->format) {
+                case SGX_TEXTURE_P4:
+                case SGX_TEXTURE_P4_1BGR:
+                    memcpy(rgba, palette + ((data[at / 2] >> (4 * (x & 1))) & 15) * 4, 4);
+                    break;
+                case SGX_TEXTURE_P8:
+                case SGX_TEXTURE_P8_1BGR:
+                    memcpy(rgba, palette + texel[0] * 4, 4);
+                    break;
+                case SGX_TEXTURE_U8_R000:
+                    /* R000: zero red, green and blue, the texel as alpha. */
+                    memset(rgba, 0, 3);
+                    rgba[3] = texel[0];
+                    break;
+                case SGX_TEXTURE_U8_1RRR:
+                    /* 1RRR: the texel as red, green and blue, alpha one. */
+                    memset(rgba, texel[0], 3);
+                    rgba[3] = 0xff;
+                    break;
+                case SGX_TEXTURE_F16_R000:
+                    memset(rgba, 0, 6);
+                    memcpy(rgba + 6, texel, 2);
+                    break;
+                case SGX_TEXTURE_U8U8U8U8_ABGR:
+                    memcpy(rgba, texel, 4);
+                    break;
+                case SGX_TEXTURE_U8U8U8U8_ARGB:
+                    /* Blue, green, red and alpha bytes. */
+                    rgba[0] = texel[2];
+                    rgba[1] = texel[1];
+                    rgba[2] = texel[0];
+                    rgba[3] = texel[3];
+                    break;
+                case SGX_TEXTURE_F16F16F16F16_RGBA:
+                    /* Words A, B, G, R become red first. */
+                    for (unsigned k = 0; k < 4; k++) {
+                        memcpy(rgba + k * 2, texel + (3 - k) * 2, 2);
+                    }
+                    break;
+                }
+                if (layout->format == SGX_TEXTURE_P4_1BGR ||
+                    layout->format == SGX_TEXTURE_P8_1BGR) {
+                    rgba[3] = 0xff;     /* 1BGR: the palette's colour, alpha one */
+                }
+                rgba += layout->f16 ? 8 : 4;
+            }
+        }
+    }
+}

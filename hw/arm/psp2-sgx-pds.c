@@ -13,6 +13,11 @@ static const uint16_t sgx_service_event_reg[4] = {
     SGX_USE2_SERV_EVENT, SGX_USE3_SERV_EVENT,
 };
 
+static const uint16_t sgx_service_pixel_reg[4] = {
+    SGX_USE0_SERV_PIXEL, SGX_USE1_SERV_PIXEL,
+    SGX_USE2_SERV_PIXEL, SGX_USE3_SERV_PIXEL,
+};
+
 static SgxThread *sgx_new_thread(Psp2Sgx *s, unsigned core)
 {
     for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
@@ -23,9 +28,12 @@ static SgxThread *sgx_new_thread(Psp2Sgx *s, unsigned core)
             t->active = 1;
             t->next_phase = -1;
             t->id = ++s->next_id;
+            s->thread_dm[n] = dm;
             if (core && core <= SGX_NCORES) {
                 unsigned selected = 0;
                 uint32_t bank = SGX_CORE_BANK(core - 1);
+                const uint16_t *reg = dm == SGX_PDSSB3_DM_PIXEL ?
+                                      sgx_service_pixel_reg : sgx_service_event_reg;
 
                 for (unsigned pipe = 0; pipe < ARRAY_SIZE(sgx_service_event_reg); pipe++) {
                     if (s->regs[(bank + sgx_service_event_reg[pipe]) / 4] &
@@ -44,7 +52,8 @@ static SgxThread *sgx_new_thread(Psp2Sgx *s, unsigned core)
                 if (core == 1) {
                     s->regs[sgx_service_event_reg[selected] / 4] = *service;
                 }
-                TRACE(s, "SGX      event service core %u pipe %u busy count=%u\n",
+                TRACE(s, "SGX      %s service core %u pipe %u busy count=%u\n",
+                      dm == SGX_PDSSB3_DM_PIXEL ? "pixel" : "event",
                       core - 1, selected, *service & SGX_SERV_EVENT_COUNT);
             }
             return t;
@@ -108,24 +117,35 @@ bool sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0, uint32
             out[2] = src[(w >> 6) & 3];
             out[3] = src[(w >> 4) & 3];
             if (pixel && typ == 0 && dest == 4) {
-                if (pixel->textures++) {
-                    return false;
+                /* One texture issue per DOUTT, in PDS order; the raster checks the counts. */
+                const unsigned issue = pixel->textures++;
+
+                if (issue >= SGX_PIXEL_TEXTURES) {
+                    qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: PDS texture issue %u at 0x%x: "
+                                  "%08x src=%08x/%08x/%08x/%08x\n", pixel->textures,
+                                  code + 4 * (pc - 1), w, src[0], src[1], src[2], src[3]);
+                    continue;
                 }
                 for (unsigned n = 0; n < 4; n++) {
-                    pixel->texture[n] = src[(n + ((w & (1u << 11)) ? 2 : 0)) % 4];
+                    pixel->texture[issue][n] = src[(n + ((w & (1u << 11)) ? 2 : 0)) % 4];
                 }
-                pixel->conversion = (w >> 4) & 3;
-                pixel->minpack = w & 64;
+                pixel->conversion[issue] = (w >> 4) & 3;
+                pixel->minpack |= (w & 64) != 0;
                 continue;
             }
             if (pixel && typ == 0 && dest == 2) {
-                if (pixel->iterators++) {
-                    return false;
+                const unsigned issue = pixel->iterators++;
+
+                if (issue >= SGX_PIXEL_ITERATORS) {
+                    qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: PDS iterator issue %u at 0x%x: "
+                                  "%08x src=%08x/%08x/%08x/%08x\n", pixel->iterators,
+                                  code + 4 * (pc - 1), w, src[0], src[1], src[2], src[3]);
+                    continue;
                 }
-                pixel->iterator[0] = out[0]; pixel->iterator[1] = out[1];
-                pixel->iterator[2] = src[2]; pixel->iterator[3] = src[3];
-                pixel->tag_words = 1 + ((w >> 6) & 3);
-                pixel->iterator_words = 1 + ((w >> 4) & 3);
+                /* A MOVS DOUTI's TAGSIZE and ITRSIZE, one less than the words. */
+                pixel->douti[issue] = out[0];
+                pixel->tag_size[issue] = 1 + ((w >> 6) & 3);
+                pixel->itr_size[issue] = 1 + ((w >> 4) & 3);
                 continue;
             }
             if (dest == 5) {                                        /* DOUTU */
@@ -226,10 +246,11 @@ bool sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0, uint32
  * A bounded state task executes real PDS/USSE control instructions. No completion
  * event is manufactured at stream decode or when a vertex job is encountered.
  */
+
 bool sgx_ta_state(Psp2Sgx *s, uint32_t exec, uint32_t info,
-                         bool vertex, uint32_t vertex_index)
+                         bool vertex, uint32_t vertex_index, uint32_t wrap_count)
 {
-    uint32_t ds[2][64] = { { 0 } }, pa[SGX_NREG] = { 0 };
+    uint32_t ds[2][64] = { { 0 } }, pa[SGX_NREG] = { 0 }, loaded[4] = { 0 };
     unsigned units = info >> 27;
     bool secondary = !vertex && (info & (1u << 8));
     uint32_t code = exec + units * 16;
@@ -241,17 +262,48 @@ bool sgx_ta_state(Psp2Sgx *s, uint32_t exec, uint32_t info,
     if (s->ta_export_words > SGX_NREG) {
         return false;
     }
-    for (unsigned n = 0; n < units * 4; n++) {
-        if (!sgx_vread(s, exec + n * 4, 4,
-                      &ds[(n % 4) / 2][(n / 4) * 2 + n % 2], "TA PDS data")) {
+    /*
+     * Every vertex of an index list runs this same program, so it is fetched once
+     * for the list rather than once for each of its vertices: a list of a few
+     * thousand vertices otherwise walked the page tables for the same instructions
+     * a few hundred thousand times.
+     */
+    if (!s->pds_fetch_valid || s->pds_fetch_exec != exec || s->pds_fetch_units != units ||
+        s->pds_fetch_directory != s->ta_directory) {
+        uint32_t words[128];
+
+        QEMU_BUILD_BUG_ON(ARRAY_SIZE(words) < 32 * 4);
+        if (units && !sgx_vread_words(s, exec, words, units * 4, "TA PDS data")) {
             return false;
         }
+        memset(s->pds_fetch_ds, 0, sizeof(s->pds_fetch_ds));
+        for (unsigned n = 0; n < units * 4; n++) {
+            s->pds_fetch_ds[(n % 4) / 2][(n / 4) * 2 + n % 2] = words[n];
+        }
+        s->pds_fetch_code_words = 0;
+        while (s->pds_fetch_code_words < SGX_PDS_CODE_WORDS) {
+            const unsigned n = s->pds_fetch_code_words;
+
+            if (!sgx_vread(s, code + n * 4, 4, &s->pds_fetch_code[n], "TA PDS code")) {
+                break;
+            }
+            s->pds_fetch_code_words++;
+            if (s->pds_fetch_code[n] == 0xaf000000) {
+                break;
+            }
+        }
+        s->pds_fetch_exec = exec;
+        s->pds_fetch_units = units;
+        s->pds_fetch_directory = s->ta_directory;
+        s->pds_fetch_valid = true;
     }
-    for (unsigned pc = 0; pc < 256; pc++) {
+    memcpy(ds, s->pds_fetch_ds, sizeof(ds));
+    for (unsigned pc = 0; pc < SGX_PDS_CODE_WORDS; pc++) {
         uint32_t w, src[4], out[4];
-        if (!sgx_vread(s, code + pc * 4, 4, &w, "TA PDS code")) {
+        if (pc >= s->pds_fetch_code_words) {
             return false;
         }
+        w = s->pds_fetch_code[pc];
         if (w == 0xaf000000) {
             return true;
         }
@@ -264,13 +316,49 @@ bool sgx_ta_state(Psp2Sgx *s, uint32_t exec, uint32_t info,
             unsigned si[2] = { (w >> 16) & 127, (w >> 8) & 127 };
             bool reg[2] = { (w >> 23) & 1, (w >> 15) & 1 };
             for (unsigned n = 0; n < 2; n++) {
-                if (reg[n] && si[n] / 2 != 0) {
+                /*
+                 * A register source's low bit selects the high word and the rest
+                 * name IR0, IR1 or the timer.
+                 */
+                if (reg[n] && si[n] / 2 > 1) {
                     return false;
                 }
-                uint32_t value = reg[n] ? vertex_index : ds[n][si[n] / 2];
+                uint32_t value = !reg[n] ? ds[n][si[n] / 2] :
+                                 si[n] / 2 ? wrap_count : vertex_index;
                 operands[n] = (value >> ((si[n] & 1) * 16)) & 65535;
             }
             ds[(w >> 6) & 1][w & 63] = operands[0] * operands[1];
+            continue;
+        }
+        /*
+         * ADD and SHL on whole datastore words, with the SGX543's extended sources.
+         * Settings' vertex streams
+         * take a 32-bit index: after the two 16-bit MULs of IR0's halves by the stride
+         * they shift the high product left by 16 and add the low one to it.
+         */
+        if (inst == 1 && typ == 0 && vertex) {
+            uint32_t operands[2];
+            unsigned si[2] = { (w >> 17) & 63, (w >> 9) & 63 };
+            bool reg[2] = { (w >> 23) & 1, (w >> 15) & 1 };
+
+            for (unsigned n = 0; n < 2; n++) {
+                if (reg[n] && si[n] > 1) {
+                    return false;
+                }
+                operands[n] = !reg[n] ? ds[n][si[n]] : si[n] ? wrap_count : vertex_index;
+            }
+            ds[(w >> 6) & 1][w & 63] = operands[0] + operands[1];
+            continue;
+        }
+        if (inst == 3 && typ == 6 && vertex) {
+            const unsigned select = (w >> 22) & 3, source = (w >> 16) & 63;
+            const unsigned shift = (w >> 8) & 127;
+
+            /* A shift of 0x40 and above is negative, the other direction: not seen. */
+            if (select > 1 || shift > 31) {
+                return false;
+            }
+            ds[(w >> 6) & 1][w & 63] = ds[select][source] << shift;
             continue;
         }
         /* MOVS/MOVSA datastore operands, with an explicit vertex input flag. */
@@ -298,9 +386,12 @@ bool sgx_ta_state(Psp2Sgx *s, uint32_t exec, uint32_t info,
             if ((out[1] & ~0xfffffu) || offset + count > SGX_NREG) {
                 return false;
             }
-            for (unsigned n = 0; n < count; n++) {
-                if (!sgx_vread(s, out[0] + n * 4, 4, &attrs[offset + n], "TA DMA")) {
-                    return false;
+            if (!sgx_vread_words(s, out[0], attrs + offset, count, "TA DMA")) {
+                return false;
+            }
+            if (!secondary) {
+                for (unsigned n = 0; n < count; n++) {
+                    loaded[(offset + n) / 32] |= 1u << ((offset + n) % 32);
                 }
             }
             break;
@@ -310,7 +401,8 @@ bool sgx_ta_state(Psp2Sgx *s, uint32_t exec, uint32_t info,
             if (offset >= SGX_NREG) {
                 return false;
             }
-            pa[offset] = out[0];
+            (secondary ? s->ta_sa : pa)[offset] = out[0];
+            loaded[offset / 32] |= 1u << (offset % 32);
             break;
         }
         case 5: {
@@ -319,21 +411,31 @@ bool sgx_ta_state(Psp2Sgx *s, uint32_t exec, uint32_t info,
                     return false;
                 }
                 unsigned index = s->ta_vertex_count++;
+                for (unsigned n = 0; n < ARRAY_SIZE(loaded); n++) {
+                    s->ta_vertex_pa_loaded[n] &= loaded[n];
+                }
                 memcpy(s->ta_vertex_pa + index * SGX_NREG, pa, sizeof(pa));
                 memcpy(s->ta_vertex_task + index * 3, out, 3 * sizeof(uint32_t));
-                TRACE(s, "SGX TA vertex[%u] index=%u task=%08x/%08x/%08x "
-                      "pa0=%08x pa1=%08x pa2=%08x\n", index, vertex_index,
-                      out[0], out[1], out[2], pa[0], pa[1], pa[2]);
                 break;
             }
             SgxThread t = { .active = 1, .next_phase = -1,
                             .cbase = out[0] & 15, .pc = (out[0] >> 4) & 0xfffff };
-            memcpy(t.pa, pa, sizeof(pa));
+            /*
+             * A secondary update task addresses the secondary attribute image it
+             * computes as its PA bank, as the pixel secondary path does:
+             * InitialSetup's vertex secondary program, listed as lda32.fetch3 sa31,
+             * [sa74, 0x0], encodes both registers in the PRIMATTR bank
+             * (e8c32084a3f28000).
+             */
+            memcpy(t.pa, secondary ? s->ta_sa : pa, sizeof(t.pa));
             for (unsigned n = 0; n < 4096 && t.active && !s->ta_failed; n++) {
                 sgx_step(s, &t);
             }
             if (t.active || s->ta_failed) {
                 return false;
+            }
+            if (secondary) {
+                memcpy(s->ta_sa, t.pa, sizeof(t.pa));
             }
             break;
         }
@@ -342,6 +444,29 @@ bool sgx_ta_state(Psp2Sgx *s, uint32_t exec, uint32_t info,
         }
     }
     return false;
+}
+
+/* Diagnostic: an index list whose vertex state failed, with its PDS program. */
+static void sgx_ta_vertex_failure(Psp2Sgx *s, const uint32_t *words, unsigned n,
+                                  uint32_t index)
+{
+    const uint32_t exec = (words[4] & 0xfffffff) << 4, units = words[5] & 31;
+    g_autoptr(GString) program = g_string_new(NULL);
+    uint32_t w;
+
+    for (unsigned k = 0; k < units * 4 + 64; k++) {
+        if (!sgx_vread(s, exec + k * 4, 4, &w, "TA PDS diagnostic")) {
+            break;
+        }
+        g_string_append_printf(program, " %08x", w);
+        if (k >= units * 4 && w == 0xaf000000) {
+            break;
+        }
+    }
+    qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: TA index list at %08x failed at %u "
+                  "(vertex %u, %u emitted) words=%08x/%08x/%08x/%08x/%08x/%08x/%08x/%08x "
+                  "pds:%s\n", s->ta_pc, n, index, s->ta_vertex_count, words[0], words[1],
+                  words[2], words[3], words[4], words[5], words[6], words[7], program->str);
 }
 
 bool sgx_ta_vertices(Psp2Sgx *s, uint32_t head)
@@ -353,7 +478,10 @@ bool sgx_ta_vertices(Psp2Sgx *s, uint32_t head)
                        head & (1u << 25), head & (1u << 25) };
     unsigned primitive = (head >> 26) & 15;
     if (!count || count > SGX_MAX_VERTICES || !present[4] || present[6] ||
-        (primitive != 0 && primitive != 3)) {
+        (primitive > 4)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: TA index list at %08x not modelled: "
+                      "head=%08x primitive=%u count=%u\n", s->ta_pc, head, primitive,
+                      count);
         return false;
     }
     for (unsigned n = 1; n < 8; n++) {
@@ -370,13 +498,47 @@ bool sgx_ta_vertices(Psp2Sgx *s, uint32_t head)
     uint32_t exec = (words[4] & 0xfffffff) << 4;
     uint32_t info = (words[5] & 31) << 27;
     s->ta_vertex_count = 0;
+    memset(s->ta_vertex_pa_loaded, 0xff, sizeof(s->ta_vertex_pa_loaded));
     s->ta_primitive = primitive;
+    /* This list's vertices share one PDS program; fetch it again for this list. */
+    s->pds_fetch_valid = false;
+    /*
+     * Word 3's WRAPCOUNT is sceGxmDrawInstanced's indexWrap,
+     * which libgxm's index list encoder (0x8101f738) masks to 22 bits beside the
+     * caller's unchanged index pointer. The index data holds one instance: the SDK
+     * instancing sample allocates 36 indices and draws 36 * CUBE_COUNT with a wrap
+     * of 36. The list position therefore wraps every WRAPCOUNT indices, and IR1
+     * counts the wraps for an instance stream's
+     * PDS program to multiply by its stride. sceGxmDraw writes 0 and the GLES
+     * drivers 0x3fffff for lists read end to end.
+     */
+    const unsigned wrap = words[3] & 0x3fffff;
+    if (wrap && wrap < count && primitive != 0) {
+        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: TA index list at %08x not modelled: "
+                      "strip wrap=%u count=%u\n", s->ta_pc, wrap, count);
+        return false;
+    }
+    uint32_t highest = 0;
+    /* The indices are one contiguous run; a wrapped list repeats its first WRAPCOUNT. */
+    const unsigned span = wrap ? MIN(wrap, count) : count;
+    g_autofree uint8_t *index_data = g_malloc((size_t)span * index_bytes);
+
+    if (!sgx_vread_bytes(s, indices, index_data, span * index_bytes, "TA index")) {
+        return false;
+    }
     for (unsigned n = 0; n < count; n++) {
-        uint32_t index;
-        if (!sgx_vread(s, indices + n * index_bytes, index_bytes, &index, "TA index") ||
-            !sgx_ta_state(s, exec, info, true, index)) {
+        const unsigned slot = wrap ? n % wrap : n;
+        uint32_t index = index_bytes == 4 ? ldl_le_p(index_data + slot * 4)
+                                          : lduw_le_p(index_data + slot * 2);
+        if (!sgx_ta_state(s, exec, info, true, index, wrap ? n / wrap : 0)) {
+            sgx_ta_vertex_failure(s, words, n, index);
             return false;
         }
+        highest = MAX(highest, index);
     }
-    return s->ta_vertex_count == count;
+    if (s->ta_vertex_count != count) {
+        sgx_ta_vertex_failure(s, words, count, highest);
+        return false;
+    }
+    return true;
 }

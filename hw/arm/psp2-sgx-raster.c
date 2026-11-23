@@ -1,34 +1,18 @@
-/* Bounded native-parameter consumption and headless host raster submission. */
+/* Bounded native-parameter consumption and host raster submission. */
 #include "qemu/osdep.h"
 #include <math.h>
+#include "qapi/error.h"
 #include "qemu/bswap.h"
-#include "qemu/cutils.h"
+#include "qemu/host-utils.h"
 #include "qemu/log.h"
-#include "qemu/sockets.h"
 #include "psp2-sgx-internal.h"
+#include "psp2-sgx-shader.h"
 
 #define RASTER_REJECT(s, draw, reason) do {                                 \
     qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: raster draw %u rejected: %s\n", \
                   (draw), (reason));                                         \
     return false;                                                            \
 } while (0)
-
-static bool raster_io(int fd, void *data, size_t size, bool write)
-{
-    uint8_t *p = data;
-    while (size) {
-        ssize_t n = write ? send(fd, p, size, MSG_NOSIGNAL) : recv(fd, p, size, 0);
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        if (n <= 0) {
-            return false;
-        }
-        p += n;
-        size -= n;
-    }
-    return true;
-}
 
 static bool raster_read(Psp2Sgx *s, uint32_t va, uint8_t *data, unsigned size)
 {
@@ -48,45 +32,375 @@ static bool raster_read(Psp2Sgx *s, uint32_t va, uint8_t *data, unsigned size)
     return true;
 }
 
-bool sgx_raster_draw(Psp2Sgx *s, const char *path, unsigned draw,
-                     uint32_t base, const uint32_t packet[6], uint8_t *pixels)
+uint8_t *sgx_texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayout *layout,
+                          Error **errp)
 {
-    const uint32_t *state = s->ta_draws + draw * SGX_DRAW_WORDS;
-    bool textured = state[19] == 0x06001000, ok = false;
+    g_autofree uint8_t *data = NULL;
+    uint8_t *texels;
+
+    if (!sgx_texture_layout(words, layout, errp)) {
+        return NULL;
+    }
+    data = g_malloc(layout->index_bytes + layout->palette_bytes);
+    if (!raster_read(s, words[2], data, layout->index_bytes) ||
+        !raster_read(s, (words[3] & 0x3ffffff) << 6, data + layout->index_bytes,
+                     layout->palette_bytes)) {
+        error_setg(errp, "texture or palette read at %08x/%08x", words[2], words[3]);
+        return NULL;
+    }
+    texels = g_malloc(sgx_texture_decoded_bytes(layout));
+    sgx_texture_decode(layout, data, data + layout->index_bytes, texels);
+    return texels;
+}
+
+/* Diagnostic: the SA image after the secondary task and the pixel task's code window. */
+static void raster_log_inputs(Psp2Sgx *s, unsigned draw, uint32_t entry)
+{
+    for (unsigned n = 0; n < SGX_NREG; n += 8) {
+        const uint32_t *sa = s->ta_sa + n;
+
+        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: draw %u sa%03u %08x %08x %08x %08x "
+                      "%08x %08x %08x %08x\n", draw, n, sa[0], sa[1], sa[2], sa[3],
+                      sa[4], sa[5], sa[6], sa[7]);
+    }
+    for (unsigned n = 0; n < SGX_USSE_WINDOW; n++) {
+        uint32_t lo, hi;
+
+        if (!sgx_vread(s, entry + n * 8, 4, &lo, "fragment diagnostic") ||
+            !sgx_vread(s, entry + n * 8 + 4, 4, &hi, "fragment diagnostic")) {
+            break;
+        }
+        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: fragment +%03x %08x%08x\n", n * 8, hi, lo);
+    }
+}
+
+static bool raster_failed(unsigned draw, Error *err)
+{
+    qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: raster draw %u: %s\n", draw,
+                  error_get_pretty(err));
+    error_free(err);
+    return false;
+}
+
+/*
+ * MTECTRL CULLMODE (bits 1..0) drops clockwise (1) or counterclockwise
+ * (2) triangles by their winding after the viewport transform. gxm's
+ * SCE_GXM_CULL_CW culls "clockwise window coordinates". The hardware decides the
+ * winding in a y-up frame and a driver compensates per surface, rather than the
+ * rule itself changing.
+ * The shoelace below is evaluated with x right and y down, the opposite sense, so a
+ * triangle the hardware calls clockwise has a negative area here. The shell's 64x64
+ * offscreen composites submit a 4-vertex strip covering the whole target, device
+ * space (0,64) (0,0) (64,64) with area +4096, under CULLMODE CW, and need it drawn:
+ * culling it left every bubble and wallpaper surface black, which is what the grey
+ * home screen was. The precision the hardware decides the sign in is not known;
+ * zero-area triangles are kept and cover no pixels.
+ */
+static unsigned raster_cull(const float *positions, const float viewport[6], uint32_t *index,
+                            unsigned indices, unsigned mode)
+{
+    unsigned kept = 0;
+
+    for (unsigned t = 0; t < indices; t += 3) {
+        double x[3], y[3], area = 0;
+
+        for (unsigned k = 0; k < 3; k++) {
+            const float *p = positions + index[t + k] * 4;
+
+            x[k] = viewport[0] + viewport[1] * ((double)p[0] / p[3]);
+            y[k] = viewport[2] + viewport[3] * ((double)p[1] / p[3]);
+        }
+        for (unsigned k = 0; k < 3; k++) {
+            area += x[k] * y[(k + 1) % 3] - x[(k + 1) % 3] * y[k];
+        }
+        if ((mode == 1 && area < 0) || (mode == 2 && area > 0)) {
+            continue;
+        }
+        memmove(index + kept, index + t, 3 * sizeof(*index));
+        kept += 3;
+    }
+    return kept;
+}
+
+/*
+ * Line and point lists as triangles for the host: a line
+ * becomes the quad 'width' pixels across its minor axis, as OpenGL's
+ * non-antialiased lines are, and a point the square 'width' pixels on a side.
+ * Each new vertex keeps its source's W and varyings, so the offsets are scaled
+ * back into clip space. How the ISP's own line and point objects cover pixels on
+ * their edges is not known.
+ */
+static unsigned raster_expand(float **positions, float **varyings, unsigned sets,
+                              unsigned vertices, const float viewport[6], bool lines,
+                              double line_width, const float *point_sizes, uint32_t *index)
+{
+    const unsigned step = lines ? 2 : 1, count = vertices / step;
+    float *from = *positions, *from_varyings = *varyings;
+    float *to = g_new(float, count * 16);
+    float *to_varyings = sets ? g_new(float, count * 4 * sets * 4) : NULL;
+    unsigned indices = 0;
+
+    for (unsigned n = 0; n < count; n++) {
+        const float *a = from + n * step * 4, *b = lines ? a + 4 : a;
+        const double width = lines ? line_width : point_sizes[n];
+        /* The half-width offset in pixels of corners 0 and 2; 1 and 3 mirror them. */
+        double ox[2] = { width / 2, width / 2 }, oy[2] = { width / 2, -width / 2 };
+
+        if (lines) {
+            double dx = viewport[1] * ((double)b[0] / b[3] - (double)a[0] / a[3]);
+            double dy = viewport[3] * ((double)b[1] / b[3] - (double)a[1] / a[3]);
+
+            if (fabs(dx) >= fabs(dy)) {
+                ox[0] = ox[1] = 0;
+                oy[1] = oy[0];
+            } else {
+                oy[0] = oy[1] = 0;
+            }
+        }
+        for (unsigned k = 0; k < 4; k++) {
+            const float *p = lines && k >= 2 ? b : a;
+            const unsigned source = n * step + (lines && k >= 2);
+            const double sign = k & 1 ? -1 : 1;
+            float *q = to + (n * 4 + k) * 4;
+
+            memcpy(q, p, 16);
+            q[0] += sign * ox[k / 2] / viewport[1] * p[3];
+            q[1] += sign * oy[k / 2] / viewport[3] * p[3];
+            if (sets) {
+                memcpy(to_varyings + (n * 4 + k) * sets * 4,
+                       from_varyings + source * sets * 4, sets * 16);
+            }
+        }
+        /* Corners 0 and 1 are a line's first end, and a point's opposite corners. */
+        index[indices++] = n * 4;
+        index[indices++] = n * 4 + (lines ? 1 : 2);
+        index[indices++] = n * 4 + (lines ? 2 : 1);
+        index[indices++] = n * 4 + (lines ? 2 : 0);
+        index[indices++] = n * 4 + 1;
+        index[indices++] = n * 4 + 3;
+    }
+    g_free(from);
+    g_free(from_varyings);
+    *positions = to;
+    *varyings = to_varyings;
+    return indices;
+}
+
+QEMU_BUILD_BUG_ON(SGX_FRAGMENT_ISSUES > SGX_PIXEL_ITERATORS);
+QEMU_BUILD_BUG_ON(SGX_PIXEL_TEXTURES > SGX_FRAGMENT_TEXTURES);
+
+/*
+ * The pixel PDS program's iterator issues as
+ * issues of the draw's texture coordinate sets, with the sets they read in
+ * *used. Modelled are Gouraud-shaded USE iterators of one to four F32 or F16
+ * lanes and up to SGX_PIXEL_TEXTURES texture issues projected by RHW, with the ITRSIZE and TAGSIZE
+ * the MOVS words give them. USEPERSPECTIVE (bit 24) selects
+ * perspective-correct iteration; an iterator without it is linear
+ * in screen space. FLATSHADE is checked on USE iterators only: libpaf's blur
+ * issues its texture from DOUTI 0x0000f900, FLATSHADE 0, and what that field
+ * does to a texture issue is not known.
+ */
+/* The output word and lanes behind a host varying: a set, or the base colour's stand-in. */
+static int layout_word(const SgxVertexLayout *layout, unsigned set)
+{
+    return (int)set == layout->base_set ? layout->base : layout->texcoord[set];
+}
+
+static unsigned layout_lanes(const SgxVertexLayout *layout, unsigned set)
+{
+    return (int)set == layout->base_set ? 4 : layout->lanes[set];
+}
+
+static bool raster_interface(const SgxPixelInputs *pixel, const SgxVertexLayout *layout,
+                             SgxFragmentInterface *interface, uint32_t *used, Error **errp)
+{
+    unsigned textures = 0;
+    int last_use = -1, last_texture = -1;
+
+    if (pixel->iterators > SGX_FRAGMENT_ISSUES || pixel->textures > SGX_PIXEL_TEXTURES ||
+        pixel->minpack) {
+        error_setg(errp, "%u iterator issues, %u texture issues and MINPACK %u not modelled",
+                   pixel->iterators, pixel->textures, pixel->minpack);
+        return false;
+    }
+    interface->issues = pixel->iterators;
+    /*
+     * USELASTISSUE (bit 25) and TEXLASTISSUE (bit 11) mark the last DOUTI that issues to the
+     * USE and the last that issues a texture.
+     * A list that marks any other one has been misread.
+     */
+    for (unsigned i = 0; i < pixel->iterators; i++) {
+        if (((pixel->douti[i] >> 12) & 15) != 15) {
+            last_use = i;
+        }
+        if ((pixel->douti[i] & 15) != 15) {
+            last_texture = i;
+        }
+    }
+    for (unsigned i = 0; i < pixel->iterators; i++) {
+        if (!!(pixel->douti[i] & (1u << 25)) != ((int)i == last_use) ||
+            !!(pixel->douti[i] & (1u << 11)) != ((int)i == last_texture)) {
+            error_setg(errp, "DOUTI %u %08x: last-issue marks do not match the list",
+                       i, pixel->douti[i]);
+            return false;
+        }
+    }
+    for (unsigned i = 0; i < pixel->iterators; i++) {
+        const uint32_t douti = pixel->douti[i];
+        unsigned use = (douti >> 12) & 15;
+        const unsigned texture = douti & 15;
+        SgxFragmentIssue *issue = &interface->issue[i];
+
+        if (use == 10 && layout->base >= 0) {
+            /* USEISSUE V0, the base colour. */
+            use = layout->base_set;
+        } else {
+            /*
+             * Settings draws with TEXSIZE 0x1c1, a UV set 0 and a UVST set 2, under
+             * DOUTI 0x2ec01900, a four-lane USE iterator of TC1. A vertex's sets are
+             * packed in set order, so an absent set has no words and its offset is the
+             * next present set's: the iterator is taken to read that one. Inferred from
+             * this one pairing, not from a hardware description.
+             */
+            while (use < SGX_VERTEX_SETS - 1 && layout->texcoord[use] < 0) {
+                use++;
+            }
+        }
+
+        /*
+         * No centroid, wrap, per-triangle or point sprite fields. USECOLFLOAT (bit 20)
+         * iterates the base colour as the float lanes USEFORMAT names instead of a
+         * packed 8-bit colour, which is how this model iterates it anyway: a colour
+         * program issuing V0 as 0x0ed0a00f asks for four F32 lanes.
+         */
+        if ((douti & (((douti >> 12) & 15) == 10 ? 0xc02f04f0 : 0xc03f04f0)) ||
+            (use == 15 && texture == 15)) {
+            error_setg(errp, "DOUTI %08x not modelled", douti);
+            return false;
+        }
+        *issue = (SgxFragmentIssue){ 0 };
+        if (use != 15) {
+            /* USEDIM counts lanes less one; USEFORMAT 0 iterates F32 lanes, 2 F16 ones. */
+            const unsigned lanes = ((douti >> 22) & 3) + 1, format = (douti >> 28) & 3;
+
+            if (((douti >> 26) & 3) != 3 || (format != 0 && format != 2) ||
+                use >= SGX_VERTEX_SETS || layout_word(layout, use) < 0 ||
+                /*
+                 * F16 lanes go two to a word, so an iterator over a UVS set is issued as
+                 * USEDIM_4D with ITRSIZE 2 (Settings' DOUTI 0x2ec00900 over a three-lane
+                 * TEXCOORD0). The fourth lane only fills the word: what the hardware puts
+                 * there is unknown, and the host varying's own fourth lane goes in.
+                 */
+                lanes > layout_lanes(layout, use) +
+                        (format == 2 && (layout_lanes(layout, use) & 1)) ||
+                pixel->itr_size[i] != (format ? (lanes + 1) / 2 : lanes)) {
+                error_setg(errp, "USE iterator DOUTI %08x with ITRSIZE %u not modelled "
+                           "(set %u has %d lanes)", douti, pixel->itr_size[i], use,
+                           use < SGX_VERTEX_SETS && layout_word(layout, use) >= 0 ?
+                           (int)layout_lanes(layout, use) : -1);
+                return false;
+            }
+            issue->use_set = use;
+            issue->use_lanes = lanes;
+            issue->use_f16 = format == 2;
+            issue->use_linear = !(douti & (1u << 24));
+            *used |= 1u << use;
+        }
+        if (texture != 15) {
+            /*
+             * The DOUTI's TEXISSUE field names the coordinate set the issue is projected
+             * from, never a texture, so
+             * the n-th issuing DOUTI takes the n-th DOUTT's state words, both in PDS order.
+             * DOUTT FCONV 2 samples into two F16 words, 3 into four F32 words.
+             */
+            const unsigned unit = textures++;
+            const unsigned conversion = unit < SGX_PIXEL_TEXTURES ? pixel->conversion[unit] : 0;
+            const unsigned words = conversion == 3 ? 4 : 2;
+
+            /*
+             * TEXPROJ (9..8) RHW (1) iterates perspective-correct coordinates; T (2) also
+             * divides them by their fourth lane, T in U, V, S, T, as texture2DProj needs.
+             * A game's
+             * lighting pass projects its G-buffer reads so.
+             */
+            const unsigned projection = (douti >> 8) & 3;
+
+            if (texture >= SGX_VERTEX_SETS || layout->texcoord[texture] < 0 ||
+                (projection != 1 && projection != 2) ||
+                (projection == 2 && layout_lanes(layout, texture) != 4) ||
+                unit >= pixel->textures ||
+                (conversion != 2 && conversion != 3) ||
+                pixel->tag_size[i] != words) {
+                error_setg(errp, "texture issue DOUTI %08x with TAGSIZE %u and FCONV %u "
+                           "not modelled", douti, pixel->tag_size[i], conversion);
+                return false;
+            }
+            issue->texture_set = texture;
+            issue->texture_words = words;
+            issue->texture_project = projection == 2;
+            *used |= 1u << texture;
+        }
+    }
+    if (textures != pixel->textures) {
+        error_setg(errp, "%u texture issues for %u DOUTT words", textures, pixel->textures);
+        return false;
+    }
+    return true;
+}
+
+/* Diagnostic: the pixel PDS program's issues. */
+static void raster_log_interface(unsigned draw, const SgxPixelInputs *pixel)
+{
+    qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: raster draw %u issues: iterators=%u "
+                  "textures=%u minpack=%u\n", draw, pixel->iterators, pixel->textures,
+                  pixel->minpack);
+    for (unsigned t = 0; t < MIN(pixel->textures, SGX_PIXEL_TEXTURES); t++) {
+        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: raster draw %u texture %u conversion=%u "
+                      "%08x/%08x/%08x/%08x\n", draw, t, pixel->conversion[t],
+                      pixel->texture[t][0], pixel->texture[t][1], pixel->texture[t][2],
+                      pixel->texture[t][3]);
+    }
+    for (unsigned i = 0; i < MIN(pixel->iterators, SGX_PIXEL_ITERATORS); i++) {
+        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: raster draw %u DOUTI %08x TAGSIZE %u "
+                      "ITRSIZE %u\n", draw, pixel->douti[i], pixel->tag_size[i],
+                      pixel->itr_size[i]);
+    }
+}
+
+bool sgx_raster_draw(Psp2Sgx *s, unsigned draw, uint32_t record, const uint32_t scissor[4],
+                     bool f16_target)
+{
+    const uint32_t *state = sgx_draw_state(s, draw);
+    bool textured = state[19] == 0x06001000, ok;
     unsigned vertices = s->ta_draw_vertices[draw];
     unsigned primitive = s->ta_draw_primitive[draw];
-    unsigned offset = draw * 128, format = offset + 12 + (textured ? 32 : 0);
-    unsigned control = sgx_scene_control(s), texture_bytes = 0;
-    const unsigned bytes = 960 * 544 * 4, common = 1096 + vertices * 16;
-    unsigned prefix = common, palette_bytes = 64;
-    uint32_t native[32], list[2], word, task[4] = { 0 }, secondary_task[4] = { 0 };
-    SgxPixelInputs pixel = { 0 };
+    unsigned format = 12 + (textured ? 32 : 0), indices = 0, sets;
+    uint32_t native[32], task[4] = { 0 }, secondary_task[4] = { 0 }, used = 0;
+    uint64_t fragment[SGX_USSE_WINDOW] = { 0 };
     float viewport[6];
-    uint8_t reply[12];
-    g_autofree uint8_t *request = NULL;
-    struct sockaddr_un address = { .sun_family = AF_UNIX };
-    int fd = -1;
+    g_autofree float *positions = NULL;
+    g_autofree float *varyings = NULL;
+    g_autofree float *point_sizes = NULL;
+    g_autofree uint32_t *index = NULL;
+    SgxPixelInputs pixel = { 0 };
+    SgxVertexLayout vertex_layout;
+    SgxFragmentInterface interface = { .output_f16 = f16_target };
+    SgxFragmentProgram program;
+    g_autoptr(GArray) spirv = NULL;
+    g_autoptr(GPtrArray) texels = g_ptr_array_new_with_free_func(g_free);
+    Psp2SgxDraw host;
+    Error *err = NULL;
 
-    base += s->scene_page * 4096;
     for (unsigned n = 0; n < ARRAY_SIZE(native); n++) {
-        if (!sgx_vread(s, base + offset + n * 4, 4, &native[n], "ISP native record")) {
+        if (!sgx_vread(s, record + n * 4, 4, &native[n], "ISP native record")) {
             RASTER_REJECT(s, draw, "native parameter record read");
         }
     }
-    if (vertices < 3 || vertices > SGX_MAX_VERTICES ||
-        (primitive != 0 && primitive != 3) ||
-        !sgx_vread(s, base + control, 4, &word, "ISP PIM") || word != 0x80000000 ||
-        !sgx_vread(s, base + control + 4 + draw * 8, 4, &list[0], "ISP PB0") ||
-        !sgx_vread(s, base + control + 8 + draw * 8, 4, &list[1], "ISP PB1") ||
-        list[0] != 0x4688ffff || list[1] != (0x0c000000 | ((s->scene_page * 4096 + format) >> 2)) ||
+    if (vertices < (primitive == 2 ? 1 : primitive == 1 ? 2 : 3) ||
+        vertices > SGX_MAX_VERTICES || primitive > 4 ||
         native[0] != state[1] || native[1] != state[2] || native[2] != 0x0c220820 ||
-        native[(format - offset) / 4] != (textured ? 2 : 0) ||
-        native[(format - offset) / 4 + 1]) {
-        RASTER_REJECT(s, draw, "native parameter record or PIM validation");
-    }
-    if (!sgx_vread(s, base + control + 4 + s->ta_draw_count * 8, 4, &word, "ISP terminate") ||
-        word != 0xc0000000) {
-        RASTER_REJECT(s, draw, "terminate record validation");
+        native[format / 4] != (textured ? 2 : 0) || native[format / 4 + 1]) {
+        RASTER_REJECT(s, draw, "native parameter record validation");
     }
     memset(s->ta_sa, 0, sizeof(s->ta_sa));
     uint32_t secondary = state[7], primary = state[9];
@@ -141,145 +455,272 @@ bool sgx_raster_draw(Psp2Sgx *s, const char *path, unsigned draw,
         }
         memcpy(s->ta_sa, t.pa, sizeof(t.pa));
     }
-    if (textured) {
-        bool iterator_ok = (pixel.iterator_words == 1 &&
-                            pixel.iterator[0] == 0x0000f900) ||
-                           (pixel.iterator_words == 2 &&
-                            pixel.iterator[0] == 0x0e400900);
-
-        if (pixel.textures != 1 || pixel.iterators != 1 || pixel.minpack ||
-            pixel.conversion != 2 || pixel.tag_words != 2 || !iterator_ok ||
-            pixel.texture[0] != 0x80001490 ||
-            ((pixel.texture[1] & 0xff000000) != 0x74000000 &&
-             (pixel.texture[1] & 0xff000000) != 0x75000000) || (pixel.texture[2] & 3) ||
-            (pixel.texture[3] & 0xfc000000) != 0x80000000) {
-            qemu_log_mask(LOG_GUEST_ERROR,
-                          "psp2.sgx: raster draw %u pixel interface: textures=%u "
-                          "iterators=%u minpack=%u conversion=%u tag_words=%u "
-                          "iterator_words=%u iterator=%08x/%08x/%08x/%08x "
-                          "texture=%08x/%08x/%08x/%08x\n", draw, pixel.textures,
-                          pixel.iterators, pixel.minpack, pixel.conversion,
-                          pixel.tag_words, pixel.iterator_words, pixel.iterator[0],
-                          pixel.iterator[1], pixel.iterator[2], pixel.iterator[3],
-                          pixel.texture[0], pixel.texture[1], pixel.texture[2],
-                          pixel.texture[3]);
-            RASTER_REJECT(s, draw, "texture or iterator interface");
-        }
-        unsigned width = ((pixel.texture[1] >> 12) & 4095) + 1;
-        unsigned height = (pixel.texture[1] & 4095) + 1;
-        bool p8 = (pixel.texture[1] & 0xff000000) == 0x75000000;
-        palette_bytes = p8 ? 1024 : 64;
-        texture_bytes = ROUND_UP(width, 8) * height / (p8 ? 1 : 2);
-        prefix += vertices * 16 + 24 + texture_bytes + palette_bytes;
-    } else if (pixel.textures) {
-        TRACE(s, "SGX raster untextured pixel interface textures=%u iterators=%u conversion=%u tag_words=%u iterator_words=%u iterator=%08x/%08x/%08x/%08x texture=%08x/%08x/%08x/%08x minpack=%u\n",
-              pixel.textures, pixel.iterators, pixel.conversion, pixel.tag_words,
-              pixel.iterator_words, pixel.iterator[0], pixel.iterator[1],
-              pixel.iterator[2], pixel.iterator[3], pixel.texture[0],
-              pixel.texture[1], pixel.texture[2], pixel.texture[3], pixel.minpack);
-        RASTER_REJECT(s, draw, "unexpected untextured texture input");
-    } else if (pixel.iterators && (pixel.iterators != 1 ||
-               (pixel.iterator_words != 1 && pixel.iterator_words != 2) ||
-               pixel.tag_words != 1 || pixel.conversion || pixel.minpack)) {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "psp2.sgx: raster draw %u iterator interface: textures=%u "
-                      "iterators=%u conversion=%u tag_words=%u iterator_words=%u "
-                      "minpack=%u values=%08x/%08x/%08x/%08x\n", draw,
-                      pixel.textures, pixel.iterators, pixel.conversion,
-                      pixel.tag_words, pixel.iterator_words, pixel.minpack,
-                      pixel.iterator[0], pixel.iterator[1], pixel.iterator[2],
-                      pixel.iterator[3]);
-        RASTER_REJECT(s, draw, "unsupported iterator interface");
-    }
-    bool iterator_color = !textured && pixel.iterators == 1;
-    if (iterator_color) {
-        prefix += vertices * 8;
-    }
-    request = g_malloc0(prefix + bytes);
-    bool iterator_f32 = textured && pixel.iterator_words == 2;
-    stl_le_p(request, primitive == 0 ?
-             (textured ? (iterator_f32 ? 0x36525853 : 0x34525853) :
-              (iterator_color ? 0x38525853 : 0x33525853)) :
-             (textured ? (iterator_f32 ? 0x35525853 : 0x32525853) :
-              (iterator_color ? 0x37525853 : 0x31525853)));
-    stl_le_p(request + 4, vertices);
-    stl_le_p(request + 8, 6);
-    stl_le_p(request + 12, 512);
-    stl_le_p(request + 16, 512);
     uint32_t entry = ((s->regs[(SGX_USE_CODE_BASE0 + (task[0] & 15) * 4) / 4] & 0x3ffffff) << 6) +
                      ((task[0] >> 4) & 0xfffff) * 8;
-    if (!raster_read(s, entry, request + 20, 512)) {
-        RASTER_REJECT(s, draw, "fragment program read");
+    /* sgx_texture_load() decodes the issued texture's state words and rejects unknown ones. */
+    if (!sgx_vertex_layout(state[19], state[22], &vertex_layout, &err) ||
+        !raster_interface(&pixel, &vertex_layout, &interface, &used, &err)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: raster draw %u outselects=%08x "
+                      "texsize=%08x\n", draw, state[19], state[22]);
+        raster_log_interface(draw, &pixel);
+        raster_log_inputs(s, draw, entry);
+        return raster_failed(draw, err);
     }
-    for (unsigned n = 0; n < 128; n++) {
-        stl_le_p(request + 532 + n * 4, s->ta_sa[n]);
+    sets = used ? 32 - clz32(used) : 0;
+    /* The window may run past the end of the code heap; unmapped words read as zero. */
+    for (unsigned n = 0; n < SGX_USSE_WINDOW; n++) {
+        uint32_t lo, hi;
+
+        if (!sgx_vread(s, entry + n * 8, 4, &lo, "fragment program") ||
+            !sgx_vread(s, entry + n * 8 + 4, 4, &hi, "fragment program")) {
+            if (!n) {
+                RASTER_REJECT(s, draw, "fragment program read");
+            }
+            break;
+        }
+        fragment[n] = (uint64_t)hi << 32 | lo;
     }
-    for (unsigned n = 0; n < 6; n++) {
-        stl_le_p(request + 1044 + n * 4, packet[n]);
-        stl_le_p(request + 1072 + n * 4, state[12 + n]);
-    }
-    stl_le_p(request + 1068, 4);
+    /* Offset and scale for x, y and z. Only the observed orientation is supported. */
     memcpy(viewport, state + 12, sizeof(viewport));
     if (!viewport[1] || !viewport[3] || !viewport[5]) {
         RASTER_REJECT(s, draw, "zero viewport scale");
     }
+    if (!(viewport[1] > 0) || !(viewport[3] < 0) || !(viewport[5] >= 0)) {
+        RASTER_REJECT(s, draw, "unsupported viewport orientation");
+    }
+    /*
+     * gxm's viewport transform computes depth = zOffset + zScale * z / w
+     * (sceGxmSetViewport), and the TA clips primitives to -w <= z <= w. The host
+     * clips to 0 <= z' <= w, so z' = (z + w) / 2 with the host depth range
+     * zOffset - zScale to zOffset + zScale gives the same clipping and depth.
+     */
+    double depth_min = (double)viewport[4] - viewport[5];
+    double depth_max = (double)viewport[4] + viewport[5];
+    bool beyond = false;
+
+    if (!(depth_min >= 0 && depth_max <= 1)) {
+        RASTER_REJECT(s, draw, "viewport depth range outside [0, 1]");
+    }
+    positions = g_new(float, vertices * 4);
+    index = g_new(uint32_t, vertices * 3);
+    varyings = sets ? g_new0(float, vertices * sets * 4) : NULL;
+    if (primitive == 2 && vertex_layout.point_size >= 0) {
+        point_sizes = g_new(float, vertices);
+    }
     for (unsigned n = 0; n < vertices; n++) {
-        float clip[4];
-        memcpy(clip, state + SGX_DRAW_CLIP + n * 4, sizeof(clip));
+        const float *p = positions + n * 4;
+        const uint32_t *vertex = sgx_draw_vertex(s, draw, n), *outputs = vertex + 4;
+
         for (unsigned k = 0; k < 4; k++) {
-            if (!isfinite(clip[k])) {
+            memcpy(&positions[n * 4 + k], &vertex[k], 4);
+            if (!isfinite(positions[n * 4 + k])) {
                 RASTER_REJECT(s, draw, "non-finite clip coordinate");
             }
-            memcpy(&word, &clip[k], 4);
-            stl_le_p(request + 1096 + n * 16 + k * 4, word);
         }
-        if (textured) {
-            stl_le_p(request + common + n * 16, state[SGX_DRAW_UV + n * 4]);
-            stl_le_p(request + common + n * 16 + 4, state[SGX_DRAW_UV + n * 4 + 1]);
-        } else if (iterator_color) {
-            stl_le_p(request + common + n * 8, state[SGX_DRAW_UV + n * 4]);
-            stl_le_p(request + common + n * 8 + 4, state[SGX_DRAW_UV + n * 4 + 1]);
+        /*
+         * A vertex behind the eye (w <= 0) is outside the TA's front plane
+         * -w <= z, which is the host's 0 <= z' with z' = (z + w) / 2, so the
+         * host's homogeneous clipping removes the same part of the primitive.
+         * Only a depth computed here divides by w.
+         */
+        if (own_depth && !(p[3] > 0)) {
+            RASTER_REJECT(s, draw, "non-positive clip W under a wider viewport range");
         }
-    }
-    if (textured) {
-        unsigned uv_bytes = vertices * 16;
-        for (unsigned n = 0; n < 4; n++) {
-            stl_le_p(request + common + uv_bytes + n * 4, pixel.texture[n]);
-        }
-        stl_le_p(request + common + uv_bytes + 16, texture_bytes);
-        stl_le_p(request + common + uv_bytes + 20, palette_bytes);
-        if (!raster_read(s, pixel.texture[2], request + common + uv_bytes + 24, texture_bytes) ||
-            !raster_read(s, (pixel.texture[3] & 0x3ffffff) << 6,
-                         request + common + uv_bytes + 24 + texture_bytes, palette_bytes)) {
-            RASTER_REJECT(s, draw, "texture or palette read");
-        }
-    }
-    memcpy(request + prefix, pixels, bytes);
-    if (strlen(path) >= sizeof(address.sun_path)) {
-        RASTER_REJECT(s, draw, "renderer socket path too long");
-    }
-    pstrcpy(address.sun_path, sizeof(address.sun_path), path);
-    fd = qemu_socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0 || connect(fd, (struct sockaddr *)&address, sizeof(address)) < 0 ||
-        !raster_io(fd, request, prefix + bytes, true) || !raster_io(fd, reply, 12, false)) {
-        goto out;
-    }
-    if (ldl_le_p(reply) != 0x31565853 || ldl_le_p(reply + 4) || ldl_le_p(reply + 8) != bytes) {
-        if (ldl_le_p(reply + 4) && ldl_le_p(reply + 8) <= 4096) {
-            char detail[4097];
-            unsigned length = ldl_le_p(reply + 8);
-            if (raster_io(fd, detail, length, false)) {
-                detail[length] = 0;
-                qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: raster draw %u: %s\n", draw, detail);
+        beyond |= fabs(p[0]) > p[3] || fabs(p[1]) > p[3];
+        positions[n * 4 + 2] = ((double)p[2] + p[3]) / 2;
+        if (point_sizes) {
+            memcpy(&point_sizes[n], outputs + vertex_layout.point_size - 4, sizeof(float));
+            if (!isfinite(point_sizes[n]) || !(point_sizes[n] > 0)) {
+                RASTER_REJECT(s, draw, "invalid point size");
             }
         }
-        goto out;
+        /* The sets the issues read, from output words kept from o4 onwards. */
+        for (unsigned set = 0; set < sets; set++) {
+            if (used & (1u << set)) {
+                memcpy(varyings + (n * sets + set) * 4,
+                       outputs + layout_word(&vertex_layout, set) - 4,
+                       layout_lanes(&vertex_layout, set) * sizeof(float));
+            }
+        }
     }
-    ok = raster_io(fd, pixels, bytes, false);
-    TRACE(s, "SGX host raster draw=%u textured=%d result=%d\n", draw, textured, ok);
-out:
-    if (fd >= 0) {
-        close(fd);
+    /*
+     * The host also clips x and y to the viewport, where the TA clips only at its
+     * guard band. Both keep the
+     * same pixels unless geometry beyond the viewport meets scissored pixels the
+     * viewport does not cover.
+     */
+    if (beyond &&
+        !((double)viewport[0] - viewport[1] <= scissor[0] &&
+          (double)viewport[0] + viewport[1] >= (double)scissor[0] + scissor[2] &&
+          (double)viewport[2] + viewport[3] <= scissor[1] &&
+          (double)viewport[2] - viewport[3] >= (double)scissor[1] + scissor[3])) {
+        RASTER_REJECT(s, draw, "geometry beyond a viewport inside the scissor");
     }
-    return ok;
+    if (primitive == 1 || primitive == 2) {
+        /*
+         * ISPA PLWIDTH (bits 31..28) is taken
+         * as the width less one; OBJTYPE (bits 18..15) is traced and not checked.
+         */
+        const unsigned width = (state[1] >> 28) + 1;
+
+        if (primitive == 1 && (vertices & 1)) {
+            RASTER_REJECT(s, draw, "incomplete line list");
+        }
+        if (primitive == 2 && !point_sizes) {
+            RASTER_REJECT(s, draw, "point list without vertex point size");
+        }
+        g_free(index);
+        index = g_new(uint32_t, vertices * 6);
+        indices = raster_expand(&positions, &varyings, sets, vertices, viewport,
+                                primitive == 1, width, point_sizes, index);
+        vertices = vertices / (primitive == 1 ? 2 : 1) * 4;
+    } else if (primitive == 0) {
+        if (vertices % 3) {
+            RASTER_REJECT(s, draw, "incomplete triangle list");
+        }
+        for (unsigned n = 0; n < vertices; n++) {
+            index[indices++] = n;
+        }
+    } else if (primitive == 4) {
+        /* A triangle fan: every triangle starts at the first vertex (Settings' quads). */
+        for (unsigned n = 1; n + 1 < vertices; n++) {
+            index[indices++] = 0;
+            index[indices++] = n;
+            index[indices++] = n + 1;
+        }
+    } else {
+        /* Strip triangles alternate their first two vertices to keep one winding. */
+        for (unsigned n = 0; n + 2 < vertices; n++) {
+            index[indices++] = n + (n & 1);
+            index[indices++] = n + 1 - (n & 1);
+            index[indices++] = n + 2;
+        }
+    }
+    /* The positions' x, y and w are still the program's clip coordinates. */
+    if (primitive != 1 && primitive != 2) {
+        indices = raster_cull(positions, viewport, index, indices, state[21] & 3);
+    }
+    if (!indices) {
+        return true;
+    }
+    if (!sgx_fragment_compile(fragment, (task[0] >> 4) & 0xfffff, &interface, &program, &err)) {
+        /* A PHAS successor is an absolute instruction index, so say where this window starts. */
+        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: raster draw %u fragment task %08x base %u "
+                      "pc %05x entry %08x\n", draw, task[0], task[0] & 15,
+                      (task[0] >> 4) & 0xfffff, entry);
+        raster_log_interface(draw, &pixel);
+        raster_log_inputs(s, draw, entry);
+        return raster_failed(draw, err);
+    }
+    spirv = program.spirv;
+    host = (Psp2SgxDraw){
+        .fragment = &g_array_index(program.spirv, uint32_t, 0),
+        .fragment_words = program.spirv->len,
+        .blend = program.blend,
+        /*
+         * ISPA DCMPMODE (bits 24..22) and DWRITEDIS (bit 20). The front-face
+         * words apply to every primitive: gxm uses them for both faces unless
+         * two-sided rendering is enabled, and which primitives the back-face
+         * words select is not known.
+         */
+        .depth_compare = (state[1] >> 22) & 7,
+        .depth_write = !(state[1] & (1u << 20)),
+        /* ISPC where ISPA CPRES says it is present, otherwise ALWAYS and KEEP, and ISPA SREF. */
+        .stencil = (state[1] & 0x100) ? state[3] : 0x0e000000,
+        .stencil_ref = state[1] & 0xff,
+        /* Evaluated in double precision and rounded to float once. */
+        .viewport = {
+            (double)viewport[0] - viewport[1], (double)viewport[2] + viewport[3],
+            (double)viewport[1] * 2, -(double)viewport[3] * 2, depth_min, depth_max,
+        },
+        .scissor = { scissor[0], scissor[1], scissor[2], scissor[3] },
+        .vertices = vertices,
+        .positions = positions,
+        .varyings = varyings,
+        .varying_sets = sets,
+        .indices = indices,
+        .index = index,
+    };
+    /*
+     * The issued texture is texture 0 and dependent reads follow. A dependent
+     * read's texture state is in the SA image the program reads.
+     */
+    for (unsigned t = 0; t < SGX_FRAGMENT_TEXTURES; t++) {
+        const unsigned issued = pixel.textures;
+        const uint32_t *words = t < issued ? pixel.texture[t] :
+                                program.texture_state[t - issued] >= 0 ?
+                                s->ta_sa + program.texture_state[t - issued] : NULL;
+        SgxTextureLayout layout = { 0 };
+        uint8_t *texture;
+
+        if (!words) {
+            break;
+        }
+        texture = sgx_texture_load(s, words, &layout, &err);
+        if (!texture) {
+            raster_log_inputs(s, draw, entry);
+            return raster_failed(draw, err);
+        }
+        g_ptr_array_add(texels, texture);
+        host.texture[host.textures++] = (Psp2SgxTexture){
+            .width = layout.width,
+            .height = layout.height,
+            .levels = layout.levels,
+            .format = layout.f16 ? PSP2_SGX_TARGET_RGBA16F : PSP2_SGX_TARGET_RGBA8,
+            .nearest = layout.nearest,
+            .repeat_u = layout.repeat_u,
+            .repeat_v = layout.repeat_v,
+            .mip_linear = layout.mip_linear,
+            .texels = texture,
+        };
+    }
+    memcpy(host.secondary, s->ta_sa, sizeof(host.secondary));
+    /*
+     * The TA region clip words: MODE in bits 31..30 over
+     * LEFT and RIGHT, then TOP and BOTTOM, inclusive and in 32-pixel tiles. MODE 2
+     * (OUTSIDE, SCE_GXM_REGION_CLIP_OUTSIDE) keeps the tiles inside the rectangle and
+     * MODE 3, which SCE_GXM_REGION_CLIP_INSIDE sends, the
+     * tiles outside it, drawn here as the four strips around it. MODE 0 keeps
+     * everything; MODE 1 is unobserved.
+     */
+    {
+        const unsigned mode = state[10] >> 30;
+        const int64_t x0 = scissor[0], y0 = scissor[1];
+        const int64_t x1 = x0 + scissor[2], y1 = y0 + scissor[3];
+        const int64_t left = MAX(x0, ((state[10] >> 16) & 0x1ff) * 32);
+        const int64_t right = MIN(x1, ((state[10] & 0x1ff) + 1) * 32);
+        const int64_t top = MAX(y0, ((state[11] >> 16) & 0x1ff) * 32);
+        const int64_t bottom = MIN(y1, ((state[11] & 0x1ff) + 1) * 32);
+        const bool empty = left >= right || top >= bottom;
+        /* x0, y0, x1, y1 of each rectangle to draw. */
+        int64_t rect[4][4] = { { x0, y0, x1, y1 } };
+        unsigned rects = 1;
+
+        if (mode == 1) {
+            RASTER_REJECT(s, draw, "region clip mode 1");
+        } else if (mode == 2) {
+            rects = empty ? 0 : 1;
+            memcpy(rect[0], (int64_t[]){ left, top, right, bottom }, sizeof(rect[0]));
+        } else if (mode == 3 && !empty) {
+            memcpy(rect[0], (int64_t[]){ x0, y0, x1, top }, sizeof(rect[0]));
+            memcpy(rect[1], (int64_t[]){ x0, bottom, x1, y1 }, sizeof(rect[0]));
+            memcpy(rect[2], (int64_t[]){ x0, top, left, bottom }, sizeof(rect[0]));
+            memcpy(rect[3], (int64_t[]){ right, top, x1, bottom }, sizeof(rect[0]));
+            rects = 4;
+        }
+        for (unsigned n = 0; n < rects; n++) {
+            if (rect[n][0] >= rect[n][2] || rect[n][1] >= rect[n][3]) {
+                continue;
+            }
+            host.scissor[0] = rect[n][0];
+            host.scissor[1] = rect[n][1];
+            host.scissor[2] = rect[n][2] - rect[n][0];
+            host.scissor[3] = rect[n][3] - rect[n][1];
+            ok = psp2_sgx_vulkan_draw(s->renderer, &host, &err);
+            if (!ok) {
+                return raster_failed(draw, err);
+            }
+        }
+    }
+    return true;
 }

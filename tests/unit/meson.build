@@ -166,6 +166,12 @@ if have_system
     }
   endif
   tests += {'test-qdev': [qom, hwcore]}
+  if config_all_devices.has_key('CONFIG_PSP2')
+    tests += {
+      'test-psp2-sgx-shader': [qom, meson.project_source_root() / 'hw/arm/psp2-sgx-shader.c'],
+      'test-psp2-sgx-region': [],
+    }
+  endif
 endif
 
 if have_ga and host_os == 'linux'

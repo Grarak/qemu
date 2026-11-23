@@ -1,0 +1,328 @@
+/*
+ * PlayStation Vita ("psp2") machine: host execution of native SGX USSE tasks.
+ *
+ * Supported vertex and fragment task subsets are decoded straight from task
+ * instructions; every other operation or operand fails closed. Vertex tasks
+ * run on the CPU, fragment tasks become SPIR-V for the Vulkan raster backend.
+ * Nothing here touches device or guest state.
+ */
+#ifndef PSP2_SGX_SHADER_H
+#define PSP2_SGX_SHADER_H
+
+#define SGX_USSE_WINDOW     256     /* instructions decoded from a task entry */
+#define SGX_USSE_REGISTERS  128     /* words per PA, SA and output bank */
+#define SGX_TEXCOORDS       10
+#define SGX_VERTEX_VARYINGS 32      /* output words after the position a vertex keeps */
+/*
+ * Texture coordinate sets a host draw iterates, each at two locations: Vulkan
+ * guarantees 64 vertex output and fragment input components.
+ */
+#define SGX_VERTEX_SETS     8
+
+typedef struct SgxVertexOutput {
+    float position[4];      /* clip space, Y negated for Vulkan's downward axis */
+    float varying[SGX_VERTEX_VARYINGS];     /* o4 onwards */
+} SgxVertexOutput;
+
+/*
+ * The vertex the TA's OUTSELECTS and TEXSIZE state words describe: VTXSIZE
+ * output words, the position in o0..o3 and the texture coordinate sets packed
+ * after it in set order.
+ */
+typedef struct SgxVertexLayout {
+    unsigned words;
+    int8_t texcoord[SGX_TEXCOORDS];     /* first output word of each set, or -1 */
+    uint8_t lanes[SGX_TEXCOORDS];       /* 2 (UV), 3 (UVS) or 4 (UVST) */
+    int8_t base;                        /* first word of the base colour, or -1 */
+    int8_t base_set;                    /* the absent set whose host varying carries it */
+    int8_t point_size;                  /* point-size output word, or -1 */
+} SgxVertexLayout;
+
+bool sgx_vertex_layout(uint32_t outselects, uint32_t texsize, SgxVertexLayout *layout,
+                       Error **errp);
+
+/* The PDS_DOUTT1 TEXFORMAT and PDS_DOUTT3 SWIZ pairs sgx_texture_decode() knows. */
+typedef enum SgxTextureFormat {
+    SGX_TEXTURE_P4,
+    SGX_TEXTURE_P8,
+    SGX_TEXTURE_P4_1BGR,
+    SGX_TEXTURE_P8_1BGR,
+    SGX_TEXTURE_U8_R000,
+    SGX_TEXTURE_U8_1RRR,
+    SGX_TEXTURE_F16_R000,
+    SGX_TEXTURE_U8U8U8U8_ABGR,
+    SGX_TEXTURE_U8U8U8U8_ARGB,
+    SGX_TEXTURE_F16F16F16F16_RGBA,
+} SgxTextureFormat;
+
+typedef struct SgxTextureLayout {
+    unsigned width, height;                 /* of the top mip level */
+    unsigned levels;                        /* mip levels sampling reads */
+    unsigned index_bytes, palette_bytes;    /* texel data and palette sizes */
+    SgxTextureFormat format;
+    bool f16;               /* decodes to half-float words, otherwise to bytes */
+    bool nearest;           /* POINT min and mag filters */
+    bool repeat_u, repeat_v; /* REPEAT u or v address mode, otherwise CLAMP */
+    bool mip_linear;        /* MIPFILTER: filtering between mip levels */
+} SgxTextureLayout;
+
+#define SGX_VERTEX_TEXTURES 2
+
+/* A texture a vertex program reads: its layout and sgx_texture_decode() texels. */
+typedef struct SgxVertexTexture {
+    SgxTextureLayout layout;
+    const uint8_t *texels;
+} SgxVertexTexture;
+
+typedef struct SgxVertexProgram {
+    GArray *ops;            /* decoded operations, private to the decoder */
+    bool position_w;        /* o3 is written; otherwise it reads as 1 */
+    bool loads;             /* LD instructions read device memory */
+    bool branches;          /* the program's control flow is not straight-line */
+    bool samples;           /* the program reads a texture */
+    /* PA words read before the program writes them, bit n % 32 of element n / 32. */
+    uint32_t primary[4];
+    /* First SA word of each texture's state, in first-read order, or -1. */
+    int texture_state[SGX_VERTEX_TEXTURES];
+} SgxVertexProgram;
+
+/*
+ * Decode the vertex task whose instructions start at code[0] (instruction
+ * index entry_pc). On failure the program holds nothing to free.
+ */
+bool sgx_vertex_decode(const uint64_t *code, uint32_t entry_pc, SgxVertexProgram *program,
+                       Error **errp);
+
+/* Reads the device-virtual word an LD loads; false when it cannot. */
+typedef struct SgxVertexMemory {
+    bool (*read)(void *opaque, uint32_t address, uint32_t *word);
+    void *opaque;
+} SgxVertexMemory;
+
+/*
+ * Run a decoded program for count vertices. primary holds SGX_USSE_REGISTERS PA
+ * words per vertex, secondary the SA bank; textures follows texture_state and
+ * may be NULL when the program reads none, memory likewise when it loads none.
+ * Each output keeps the position and the SGX_VERTEX_VARYINGS words after it;
+ * words the program leaves unwritten are zero.
+ */
+bool sgx_vertex_run(const SgxVertexProgram *program, const uint32_t *secondary,
+                    const uint32_t *primary, const SgxVertexTexture *textures,
+                    const SgxVertexMemory *memory, unsigned count, SgxVertexOutput *out,
+                    Error **errp);
+void sgx_vertex_free(SgxVertexProgram *program);
+
+/*
+ * A decoded vertex program as a SPIR-V compute module, one invocation a vertex.
+ * Descriptor set 0 holds, as storage buffers: the PA words of every vertex in
+ * turn at binding 0, SGX_USSE_REGISTERS each; the SA words at binding 1; the
+ * SgxVertexOutput of every vertex at binding 2; the parameters below at binding
+ * 3; and each texture's sgx_texture_decode() texels at binding 4 onwards, always
+ * SGX_VERTEX_TEXTURES of them, unread ones bound to any buffer.
+ *
+ * Programs that read device memory do not compile, and the module samples a
+ * texture's top level only, so a draw whose texture has more than one level
+ * belongs on the interpreter. Local size is SGX_VERTEX_LOCAL_SIZE, so a dispatch
+ * rounds up and the module discards invocations past the count.
+ */
+#define SGX_VERTEX_LOCAL_SIZE 64
+
+/* Binding 3, in words: what the module needs that is not a register. */
+typedef struct SgxVertexParameters {
+    uint32_t vertices;
+    /* Per texture: its top level's size, and the layout bits below. */
+    uint32_t width[SGX_VERTEX_TEXTURES], height[SGX_VERTEX_TEXTURES];
+    uint32_t flags[SGX_VERTEX_TEXTURES];
+} SgxVertexParameters;
+
+enum {
+    SGX_VERTEX_TEXTURE_F16 = 1,         /* texels are half-float words, not bytes */
+    SGX_VERTEX_TEXTURE_NEAREST = 2,
+    SGX_VERTEX_TEXTURE_REPEAT_U = 4,
+    SGX_VERTEX_TEXTURE_REPEAT_V = 8,
+};
+
+typedef struct SgxVertexCompute {
+    GArray *spirv;          /* uint32_t words */
+    unsigned textures;      /* textures the module reads, in first-read order */
+} SgxVertexCompute;
+
+bool sgx_vertex_compile(const SgxVertexProgram *program, SgxVertexCompute *compute,
+                        Error **errp);
+void sgx_vertex_compute_free(SgxVertexCompute *compute);
+
+/* Decode and run a vertex task that reads no texture. */
+bool sgx_vertex_execute(const uint64_t *code, uint32_t entry_pc, const uint32_t *secondary,
+                        const uint32_t *primary, unsigned count, SgxVertexOutput *out,
+                        Error **errp);
+
+#define SGX_FRAGMENT_ISSUES 4
+
+/*
+ * One PDS iterator issue (DOUTI) of a fragment task, as its PA words receive it:
+ * the USE iterator's words, then the texture result's. A zero lane or word count
+ * issues nothing.
+ */
+typedef struct SgxFragmentIssue {
+    uint8_t use_set;        /* texture coordinate set the USE iterator reads */
+    uint8_t use_lanes;      /* 1 to 4 */
+    bool use_f16;           /* two lanes a word, an odd last one alone; else one F32 lane a word */
+    bool use_linear;        /* linear in screen space, otherwise perspective-correct */
+    uint8_t texture_set;    /* coordinates of the texture issue, perspective-correct */
+    uint8_t texture_words;  /* the sample's 2 F16 or 4 F32 words */
+} SgxFragmentIssue;
+
+/* The PDS issues in order and the format of the render target. */
+typedef struct SgxFragmentInterface {
+    unsigned issues;
+    SgxFragmentIssue issue[SGX_FRAGMENT_ISSUES];
+    bool output_f16;        /* o0/o1 hold four half-float colour lanes */
+} SgxFragmentInterface;
+
+#define SGX_FRAGMENT_SECONDARY_WORDS 128    /* SA words in the fragment uniform block */
+#define SGX_FRAGMENT_TEXTURES 3
+
+/*
+ * The blend that ends a fragment program: factors and equations as VkBlendFactor
+ * and VkBlendOp values, for the colour the program leaves and the target's colour.
+ */
+typedef struct SgxBlend {
+    bool enable;
+    uint8_t src_color, dst_color, color_op;
+    uint8_t src_alpha, dst_alpha, alpha_op;
+    uint8_t write_mask;                  /* VkColorComponentFlags */
+} SgxBlend;
+
+typedef struct SgxFragmentProgram {
+    GArray *spirv;          /* uint32_t words; unreferenced by the caller */
+    SgxBlend blend;         /* the SOP2 or SOPWM over the target */
+    unsigned instructions;
+    /* First SA word of each dependent read's texture state, or -1. */
+    int texture_state[SGX_FRAGMENT_TEXTURES];
+} SgxFragmentProgram;
+
+/*
+ * The SPIR-V reads the SGX_FRAGMENT_SECONDARY_WORDS SA words from a std140
+ * uniform block of uvec4 elements at set 0, binding 0, texture coordinate set n
+ * as a vec4 at input location 2n, perspective-correct, or 2n + 1, linear in
+ * screen space, and texture n at set 0, binding n + 1, and writes RGBA8 colour,
+ * or RGBA16F with output_f16. The issued texture is texture 0; dependent reads
+ * number theirs in the order the program first reads them.
+ *
+ * code[0] is the task's entry, at instruction index entry_pc: a PHAS names its
+ * successor by absolute index, so the entry places the window it opens.
+ */
+bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
+                          const SgxFragmentInterface *interface,
+                          SgxFragmentProgram *program, Error **errp);
+
+/*
+ * Vertex stage for executed vertices: the clip position from input location 0 and
+ * texture coordinate set n from location n + 1, output at location 2n and, without
+ * perspective, at 2n + 1.
+ */
+GArray *sgx_vertex_passthrough(unsigned sets);
+
+/* Fragment stage writing the texel at its pixel of the image at set 0, binding 1. */
+GArray *sgx_fragment_background(void);
+
+/*
+ * Texel data is at words[2], a palette at (words[3] & 0x3ffffff) << 6;
+ * index_bytes covers every mip level sampling reads. Palette, U8 and U8U8U8U8
+ * layouts decode to RGBA8 bytes and F16 layouts to RGBA16F half-float words,
+ * each level's rows in turn, sgx_texture_decoded_bytes() in all.
+ */
+bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
+                        Error **errp);
+size_t sgx_texture_decoded_bytes(const SgxTextureLayout *layout);
+void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
+                        const uint8_t *palette, uint8_t *rgba);
+
+/*
+ * SGX543 vector instructions (VECMAD, VECNONMAD, the single-issue VDP/VMAD
+ * forms, the dual-issue DVEC3/DVEC4 forms, VECCOMPLEX, float VMOVC and float
+ * VPCK) as operations on up to four destination lanes.
+ */
+typedef enum SgxVecBank {
+    SGX_VEC_TEMP,
+    SGX_VEC_OUTPUT,
+    SGX_VEC_PRIMARY,
+    SGX_VEC_SECONDARY,
+    SGX_VEC_INTERNAL,       /* FPINTERNAL register, four float lanes */
+    SGX_VEC_CONSTANT,       /* FPCONSTANT table entry */
+} SgxVecBank;
+
+typedef enum SgxVecOp {
+    SGX_VEC_MOV,            /* src0 */
+    SGX_VEC_MAD,            /* src0 * src1 + src2 */
+    SGX_VEC_MUL,            /* src0 * src1 */
+    SGX_VEC_ADD,            /* src0 + src1 */
+    SGX_VEC_FRC,            /* src0 - floor(src1) */
+    SGX_VEC_DOT,            /* src0 . src1 over dot_lanes, into every written lane */
+    SGX_VEC_RSQ,            /* 1 / sqrt(src0) */
+    SGX_VEC_RCP,            /* 1 / src0 */
+    SGX_VEC_LOG,            /* log2(src0) */
+    SGX_VEC_EXP,            /* 2 ^ src0 */
+    SGX_VEC_MIN,            /* min(src0, src1) */
+    SGX_VEC_MAX,            /* max(src0, src1) */
+    SGX_VEC_MOVC,           /* src0 passes the test ? src1 : src2 */
+} SgxVecOp;
+
+enum { SGX_VEC_NEGATE = 1, SGX_VEC_ABS = 2 };
+
+typedef struct SgxVecOperand {
+    uint8_t bank;
+    bool f16;               /* unified-store words and constants hold half floats */
+    bool u8;                /* the word at number holds four bytes, each read as byte / 255 */
+    uint8_t modifier;       /* SGX_VEC_ABS, then SGX_VEC_NEGATE */
+    uint16_t number;        /* first word, internal register or constant */
+    uint8_t lane[4];        /* per destination lane: x, y, z, w, 0, 1, 2 or 0.5 */
+} SgxVecOperand;
+
+typedef struct SgxVecInsn {
+    uint8_t op;
+    uint8_t mask;           /* destination lanes, bit 0 = x */
+    uint8_t dot_lanes;
+    uint8_t source[4];      /* SGX_VEC_MOV: the operand each lane reads */
+    /* SGX_VEC_MOVC: zero (1 zero, 2 non-zero) and sign (1 negative, 2 positive) tests. */
+    uint8_t zero, sign;
+    bool crcomb_and;        /* both tests pass, otherwise either; an absent test passes */
+    int8_t predicate;       /* p0..p3, -1 for none */
+    bool negate_predicate;
+    bool end;
+    SgxVecOperand dest, src[3];
+} SgxVecInsn;
+
+/* Operations per instruction: two for the dual-issue forms, up to four for a repeated move. */
+#define SGX_VEC_OPS 4
+
+/*
+ * Returns the number of operations, which share the predicate, or 0 for other
+ * instruction classes and for vector forms not modelled.
+ */
+unsigned sgx_vec_decode(uint64_t insn, SgxVecInsn vec[SGX_VEC_OPS], Error **errp);
+
+/*
+ * SMLSI, the MOE control word that sets each operand's step between the
+ * iterations of a repeat. Returns whether insn is a MOE control instruction;
+ * errp is set for the forms not modelled. offsets are source 1's, and swizzle
+ * tells whether they differ from the default 0, 1, 2, 3.
+ */
+bool sgx_moe_decode(uint64_t insn, uint8_t offsets[SGX_VEC_OPS], bool *swizzle, Error **errp);
+unsigned sgx_vec_decode_moe(uint64_t insn, const uint8_t *offsets,
+                            SgxVecInsn vec[SGX_VEC_OPS], Error **errp);
+
+typedef struct SgxVecRegisters {
+    uint32_t *bank[4];      /* temporary, output, primary and secondary words */
+    unsigned words[4];
+    uint32_t *internal;     /* 16 float lanes, i0.x first */
+} SgxVecRegisters;
+
+/*
+ * Runs count decoded operations, reading every source lane of each before
+ * writing any destination; the caller tests the predicate.
+ */
+bool sgx_vec_execute(const SgxVecInsn *vec, unsigned count, SgxVecRegisters *regs,
+                     Error **errp);
+
+#endif

@@ -1,12 +1,14 @@
 /* Vita SGX microkernel USSE instruction execution. */
 #include "qemu/osdep.h"
 #include <math.h>
+#include "qapi/error.h"
 #include "qemu/log.h"
 #include "qemu/bswap.h"
 #include "qemu/sockets.h"
 #include "qemu/cutils.h"
 #include "system/address-spaces.h"
 #include "psp2-sgx-internal.h"
+#include "psp2-sgx-shader.h"
 
 /* Contiguous bit field hi..lo of a 64-bit USSE instruction. */
 #define F(i, hi, lo)    ((uint32_t)(((i) >> (lo)) & ((1ULL << ((hi) - (lo) + 1)) - 1)))
@@ -124,138 +126,36 @@ static bool sgx_get(Psp2Sgx *s, SgxThread *t, unsigned bank, unsigned num, uint3
     return false;
 }
 
-static bool sgx_vec_read_f32(Psp2Sgx *s, SgxThread *t, unsigned bank,
-                             unsigned number, unsigned selector, float *value)
+/* Vector instructions, decoded and evaluated by psp2-sgx-shader.c. */
+static bool sgx_vector(Psp2Sgx *s, SgxThread *t, uint64_t insn)
 {
-    static const float literal[4] = { 0.0f, 1.0f, 2.0f, 0.5f };
-    uint32_t word;
+    SgxVecRegisters regs = {
+        .bank = { t->r, t->o, t->pa, s->ta_executing ? s->ta_sa : s->sa },
+        .words = { 124, SGX_NREG, SGX_NREG, SGX_NREG },    /* r124..r127 alias FPINTERNAL */
+        .internal = t->fpi,
+    };
+    SgxVecInsn vec[SGX_VEC_OPS];
+    Error *err = NULL;
+    const unsigned count = sgx_vec_decode(insn, vec, &err);
 
-    if (selector >= 4) {
-        *value = literal[selector - 4];
+    if (!count) {
+        goto fail;
+    }
+    if (vec->predicate >= 0 && t->p[vec->predicate] == vec->negate_predicate) {
         return true;
     }
-    unsigned reg = bank == B_SP ? number : number * 2 + selector;
-    if (!sgx_get(s, t, bank, reg, &word)) {
-        return false;
+    if (!sgx_vec_execute(vec, count, &regs, &err)) {
+        goto fail;
     }
-    memcpy(value, &word, sizeof(*value));
-    return true;
-}
-
-/* SGX543 VECNONMAD F32.  This implements the ordinary two-component unified
- * store form used by pixel secondary programs; derivative operations remain
- * outside this bounded interpreter. */
-static bool sgx_vec_nonmad(Psp2Sgx *s, SgxThread *t, uint64_t i)
-{
-    static const uint8_t src2_swizzle[16][4] = {
-        {0, 0, 0, 0}, {1, 1, 1, 1}, {2, 2, 2, 2}, {3, 3, 3, 3},
-        {0, 1, 2, 3}, {1, 2, 3, 3}, {0, 1, 2, 2}, {0, 0, 1, 2},
-        {0, 1, 0, 1}, {0, 1, 3, 2}, {2, 0, 1, 3}, {2, 3, 2, 3},
-        {1, 2, 0, 2}, {0, 0, 1, 1}, {0, 2, 3, 3}, {0, 1, 2, 5},
-    };
-    uint32_t hi = i >> 32, lo = i;
-    unsigned op = F(lo, 14, 12), dmask = F(hi, 10, 7);
-    unsigned db = dest_banks[F(hi, 19, 19)][F(hi, 1, 0)];
-    unsigned b1 = src12_banks[F(hi, 17, 17)][F(lo, 31, 30)];
-    unsigned b2 = src12_banks[F(hi, 16, 16)][F(lo, 29, 28)];
-    unsigned dn = F(lo, 27, 22), n1 = F(lo, 11, 6), n2 = F(lo, 5, 0);
-    unsigned sw1 = F(lo, 21, 15) | F(hi, 3, 2) << 7 |
-                   F(hi, 18, 18) << 9 | F(hi, 22, 21) << 10;
-    unsigned sw2 = F(hi, 15, 12), mod1 = F(hi, 6, 5);
-    int take = sgx_pred(t, F(hi, 26, 24), true);
-
-    if (take <= 0) {
-        return take == 0 || sgx_stop(s, t, "predicate pn", i);
-    }
-    if (op > 1 || !dmask || dmask & ~3u || db > B_SA || F(hi, 20, 20)) {
-        return sgx_stop(s, t, "vector non-MAD variant", i);
-    }
-    for (unsigned component = 0; component < 2; component++) {
-        unsigned selector1 = (sw1 >> (component * 3)) & 7;
-        unsigned selector2 = src2_swizzle[sw2][component];
-        float a, b, result;
-        uint32_t word;
-
-        if (!(dmask & (1u << component))) {
-            continue;
-        }
-        if (!sgx_vec_read_f32(s, t, b1, n1, selector1, &a) ||
-            !sgx_vec_read_f32(s, t, b2, n2, selector2, &b)) {
-            return sgx_stop(s, t, "vector non-MAD source", i);
-        }
-        if (mod1 & 2) {
-            a = fabsf(a);
-        }
-        if (mod1 & 1) {
-            a = -a;
-        }
-        if (F(hi, 4, 4)) {
-            b = fabsf(b);
-        }
-        result = op == 0 ? a * b : a + b;
-        memcpy(&word, &result, sizeof(word));
-        if (!sgx_put(s, t, db, dn * 2 + component, word)) {
-            return sgx_stop(s, t, "vector non-MAD destination", i);
-        }
-    }
-    return true;
-}
-
-/* Unconditional F16 VMOV into the paired unified-store representation. */
-static bool sgx_vec_mov(Psp2Sgx *s, SgxThread *t, uint64_t i)
-{
-    uint32_t hi = i >> 32, lo = i;
-    unsigned type = F(hi, 15, 14), data_type = F(hi, 10, 8);
-    unsigned db = dest_banks[F(hi, 19, 19)][F(hi, 1, 0)];
-    unsigned b1 = src12_banks[F(hi, 17, 17)][F(lo, 31, 30)];
-    unsigned dn = F(lo, 23, 18), n1 = F(lo, 11, 6);
-    unsigned mask = F(lo, 27, 24), swizzle = F(hi, 6, 3);
-    static const uint8_t swizzles[16][4] = {
-        {0,0,0,0}, {1,1,1,1}, {2,2,2,2}, {3,3,3,3},
-        {0,1,2,3}, {1,2,3,3}, {0,1,2,2}, {0,0,1,2},
-        {0,1,0,1}, {0,1,3,2}, {2,0,1,3}, {2,3,2,3},
-        {1,2,0,2}, {0,0,1,1}, {0,2,3,3}, {0,1,2,5},
-    };
-    int take = sgx_pred(t, F(hi, 26, 24), true);
-
-    if (take <= 0) {
-        return take == 0 || sgx_stop(s, t, "predicate pn", i);
-    }
-    if (type || data_type != 4 || F(hi, 13, 12) || db > B_SA ||
-        (mask & ~5u) || !mask) {
-        return sgx_stop(s, t, "vector move variant", i);
-    }
-    uint16_t half[4];
-    for (unsigned component = 0; component < 4; component++) {
-        float value;
-        if (!sgx_vec_read_f32(s, t, b1, n1, swizzles[swizzle][component], &value)) {
-            return sgx_stop(s, t, "vector move source", i);
-        }
-        /* The supported constant/input range is finite and normalized. */
-        uint32_t raw;
-        memcpy(&raw, &value, sizeof(raw));
-        unsigned sign = raw >> 31, exponent = (raw >> 23) & 0xff;
-        unsigned fraction = raw & 0x7fffff;
-        if (exponent < 113 || exponent > 142) {
-            half[component] = sign << 15;
-        } else {
-            unsigned rounded = fraction + 0x1000;
-            half[component] = (sign << 15) | ((exponent - 112) << 10) |
-                              ((rounded >> 13) & 0x3ff);
-        }
-    }
-    for (unsigned pair = 0; pair < 2; pair++) {
-        if (mask & (1u << (pair * 2))) {
-            if (!sgx_put(s, t, db, dn * 2 + pair,
-                         half[pair * 2] | (uint32_t)half[pair * 2 + 1] << 16)) {
-                return sgx_stop(s, t, "vector move destination", i);
-            }
-        }
-    }
-    if (F(hi, 18, 18)) {
+    if (vec->end) {
         sgx_end_phase(s, t);
     }
     return true;
+
+fail:
+    sgx_stop(s, t, error_get_pretty(err), insn);
+    error_free(err);
+    return false;
 }
 
 static bool sgx_put(Psp2Sgx *s, SgxThread *t, unsigned bank, unsigned num, uint32_t v)
@@ -873,8 +773,8 @@ void sgx_step(Psp2Sgx *s, SgxThread *t)
     t->pc = here + 1;
     op1 = insn >> 59;
     switch (op1) {
-    case 0x01:
-        sgx_vec_nonmad(s, t, insn);
+    case 0x00 ... 0x08:
+        sgx_vector(s, t, insn);
         break;
     case 0x09:
         sgx_vtst(s, t, insn);
@@ -898,9 +798,6 @@ void sgx_step(Psp2Sgx *s, SgxThread *t)
             break;
         }
         sgx_imad(s, t, insn, op1);
-        break;
-    case 0x07:
-        sgx_vec_mov(s, t, insn);
         break;
     case 0x1d:
     case 0x1e:
