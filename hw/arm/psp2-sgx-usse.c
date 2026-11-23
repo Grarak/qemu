@@ -317,75 +317,109 @@ static int sgx_sop_factor(unsigned select, bool complement, uint32_t first, uint
     return complement ? 255 - factor : factor;
 }
 
-static bool sgx_sop(Psp2Sgx *s, SgxThread *t, uint64_t insn)
+/* A decoded SOP2 or SOPWM: sources and destination in B_R..B_SA, numbers under 64. */
+typedef struct SgxSop {
+    uint8_t src_bank[2], src[2], dest_bank, dest;
+    uint8_t select[4], operation[2];
+    bool complement[4], alpha_reverse, end;
+} SgxSop;
+
+/* NULL, or why the form is not modelled. */
+static const char *sgx_sop_decode(uint64_t insn, SgxSop *op)
 {
-    static const unsigned banks[4] = { B_R, B_O, B_PA, B_SA };
+    static const uint8_t banks[4] = { B_R, B_O, B_PA, B_SA };
     const uint32_t hi = insn >> 32, lo = insn;
     const bool wm = (insn >> 59) == 0x12;
-    const unsigned dest = F(lo, 27, 21), source1 = F(lo, 13, 7), source2 = F(lo, 6, 0);
-    unsigned select[4], operation[2];
-    bool complement[4], alpha_reverse;
-    uint32_t first, second, result = 0;
 
-    if (F(hi, 26, 25) || F(hi, 1, 0) == 3 || dest >= 64 ||
-        source1 >= 64 || source2 >= 64 || (lo & 0x00108000)) {
-        return sgx_stop(s, t, "SOP operand form", insn);
+    *op = (SgxSop){
+        .src_bank = { banks[F(lo, 31, 30)], banks[F(lo, 29, 28)] },
+        .src = { F(lo, 13, 7), F(lo, 6, 0) },
+        .dest_bank = banks[F(hi, 1, 0)],
+        .dest = F(lo, 27, 21),
+        .end = F(hi, 18, 18),
+    };
+    if (F(hi, 26, 25) || F(hi, 1, 0) == 3 || op->dest >= 64 ||
+        op->src[0] >= 64 || op->src[1] >= 64 || (lo & 0x00108000)) {
+        return "SOP operand form";
     }
     if (wm) {
         if (F(hi, 14, 11) != 15 || F(hi, 21, 20) || F(hi, 10, 9) ||
             F(hi, 8, 3) || (lo & 0x0010c000)) {
-            return sgx_stop(s, t, "SOPWM form not measured", insn);
+            return "SOPWM form not measured";
         }
-        select[0] = select[1] = select[2] = select[3] = 0;
-        complement[0] = complement[2] = F(hi, 24, 24);
-        complement[1] = complement[3] = F(hi, 15, 15);
-        operation[0] = operation[1] = 0;
+        op->complement[0] = op->complement[2] = F(hi, 24, 24);
+        op->complement[1] = op->complement[3] = F(hi, 15, 15);
     } else {
         if (hi & 0x000b7000) {
-            return sgx_stop(s, t, "SOP2 repeat or bank extension", insn);
+            return "SOP2 repeat or bank extension";
         }
-        select[0] = F(hi, 8, 6);
-        select[1] = F(hi, 5, 3);
-        select[2] = F(hi, 21, 20);
-        select[3] = F(hi, 10, 9);
-        complement[0] = F(hi, 24, 24);
-        complement[1] = F(hi, 15, 15);
-        complement[2] = F(hi, 11, 11);
-        complement[3] = F(hi, 2, 2);
-        operation[0] = F(lo, 19, 18);
-        operation[1] = F(lo, 17, 16);
+        op->select[0] = F(hi, 8, 6);
+        op->select[1] = F(hi, 5, 3);
+        op->select[2] = F(hi, 21, 20);
+        op->select[3] = F(hi, 10, 9);
+        op->complement[0] = F(hi, 24, 24);
+        op->complement[1] = F(hi, 15, 15);
+        op->complement[2] = F(hi, 11, 11);
+        op->complement[3] = F(hi, 2, 2);
+        op->operation[0] = F(lo, 19, 18);
+        op->operation[1] = F(lo, 17, 16);
+        op->alpha_reverse = lo & 0x4000;
     }
-    if (operation[0] > 1 || operation[1] > 1 ||
-        !sgx_get(s, t, banks[F(lo, 31, 30)], source1, &first) ||
-        !sgx_get(s, t, banks[F(lo, 29, 28)], source2, &second)) {
-        return sgx_stop(s, t, "SOP source or operation", insn);
+    if (op->operation[0] > 1 || op->operation[1] > 1) {
+        return "SOP source or operation";
     }
-    alpha_reverse = !wm && (lo & 0x4000);
+    /* A factor's selector alone decides whether it is modelled. */
+    for (unsigned n = 0; n < 4; n++) {
+        if (sgx_sop_factor(op->select[n], op->complement[n], 0, 0, n >= 2) < 0) {
+            return "SOP factor selector not measured";
+        }
+    }
+    return NULL;
+}
+
+static uint32_t sgx_sop_blend(const SgxSop *op, uint32_t first, uint32_t second)
+{
+    uint32_t result = 0;
+
     for (unsigned lane = 0; lane < 4; lane++) {
         const bool alpha = lane == 3;
         const unsigned index = alpha ? 2 : 0;
-        const int factor1 = sgx_sop_factor(select[index], complement[index], first, second, alpha);
-        const int factor2 = sgx_sop_factor(select[index + 1], complement[index + 1],
-                                            first, second, alpha);
+        const int factor1 = sgx_sop_factor(op->select[index], op->complement[index], first,
+                                           second, alpha);
+        const int factor2 = sgx_sop_factor(op->select[index + 1], op->complement[index + 1],
+                                           first, second, alpha);
         const int first_byte = (first >> (lane * 8)) & 0xff;
         const int second_byte = (second >> (lane * 8)) & 0xff;
         int value;
 
-        if (factor1 < 0 || factor2 < 0) {
-            return sgx_stop(s, t, "SOP factor selector not measured", insn);
-        }
         value = first_byte * factor1 +
-                (operation[alpha] ? -second_byte * factor2 : second_byte * factor2);
-        if (alpha && alpha_reverse) {
+                (op->operation[alpha] ? -second_byte * factor2 : second_byte * factor2);
+        if (alpha && op->alpha_reverse) {
             value = -value;
         }
         value = MIN(255, MAX(0, (value + 127) / 255));
         result |= (uint32_t)value << (lane * 8);
     }
-    if (!sgx_put(s, t, banks[F(hi, 1, 0)], dest, result)) {
+    return result;
+}
+
+static bool sgx_sop(Psp2Sgx *s, SgxThread *t, uint64_t insn)
+{
+    uint32_t first, second;
+    SgxSop op;
+    const char *why = sgx_sop_decode(insn, &op);
+
+    if (why) {
+        return sgx_stop(s, t, why, insn);
+    }
+    if (!sgx_get(s, t, op.src_bank[0], op.src[0], &first) ||
+        !sgx_get(s, t, op.src_bank[1], op.src[1], &second)) {
+        return sgx_stop(s, t, "SOP source or operation", insn);
+    }
+    if (!sgx_put(s, t, op.dest_bank, op.dest, sgx_sop_blend(&op, first, second))) {
         return sgx_stop(s, t, "SOP destination", insn);
     }
-    if (F(hi, 18, 18)) {
+    if (op.end) {
         sgx_end_phase(s, t);
     }
     return true;
@@ -1414,6 +1448,346 @@ static bool sgx_skipped_end(uint64_t insn)
         return ((hi >> 20) & 3) == 2 && ((hi >> 24) & 7) == 4 && ((hi >> 18) & 1);
     default:
         return false;
+    }
+}
+
+/*
+ * Pixel programs compiled for a quad: the software ISP's fast path for straight-line programs
+ * of the forms below, each instruction decoded once instead of once for every instance. The
+ * interpreter runs every other program. What a compiled program does is what the interpreter
+ * would: the vector operations run through sgx_vec_execute() and SOP2 through the helpers
+ * sgx_sop() uses, SKIPINV skips an invalid instance's instructions, and the program ends at
+ * its first END. Predicates stay zero, since no instruction that sets one is taken, so a
+ * predicated operation either always runs or never does. The registers are those of a thread
+ * just started, zero but for what the ISP fills in; the program's footprint tells which words
+ * it can reach, and only those need clearing.
+ */
+#define SGX_QUAD_INSNS 16
+
+enum { SGX_QUAD_NOP, SGX_QUAD_VEC, SGX_QUAD_SOP };
+
+typedef struct SgxQuadOp {
+    uint8_t kind;
+    bool skipinv;
+    union {
+        SgxVecPlan plan;
+        SgxSop sop;
+    };
+} SgxQuadOp;
+
+struct SgxQuadProgram {
+    uint32_t va;                        /* of the first instruction */
+    unsigned count;                     /* instructions, the last one ending the program */
+    bool shared_writes;                 /* an instruction writes SA, shared by the instances */
+    unsigned words[3];                  /* r, o and pa words from 0 it may read or write */
+    uint64_t insn[SGX_QUAD_INSNS];
+    SgxQuadOp op[SGX_QUAD_INSNS];
+};
+
+static uint32_t sgx_quad_va(Psp2Sgx *s, unsigned cbase, uint32_t pc)
+{
+    return ((s->regs[(SGX_USE_CODE_BASE0 + cbase * 4) / 4] & 0x03ffffff) << 6) + pc * 8;
+}
+
+/* The words from 0 of r, o or pa an operand reaches: false for a bank the quad cannot take. */
+static bool sgx_quad_operand(SgxQuadProgram *p, const SgxVecOperand *op, bool dest)
+{
+    const unsigned last = op->number + (op->u8 || (dest && op->norm8) ? 0 : op->f16 ? 1 : 3);
+
+    switch (op->bank) {
+    case SGX_VEC_TEMP:
+    case SGX_VEC_OUTPUT:
+    case SGX_VEC_PRIMARY:
+        p->words[op->bank] = MAX(p->words[op->bank], MIN(last + 1, SGX_NREG));
+        return true;
+    case SGX_VEC_SECONDARY:
+    case SGX_VEC_INTERNAL:
+        return true;
+    case SGX_VEC_CONSTANT:
+        return !dest;
+    default:
+        return false;
+    }
+}
+
+/* The sources vec_compute() reads for each operation. */
+static unsigned sgx_quad_sources(const SgxVecInsn *vec)
+{
+    unsigned used = 0;
+
+    switch (vec->op) {
+    case SGX_VEC_MOV:
+        for (unsigned lane = 0; lane < 4; lane++) {
+            if (vec->mask & (1u << lane)) {
+                used |= 1u << vec->source[lane];
+            }
+        }
+        return used;
+    case SGX_VEC_MOVC:
+    case SGX_VEC_MAD:
+        return 7;
+    case SGX_VEC_RSQ:
+    case SGX_VEC_RCP:
+    case SGX_VEC_LOG:
+    case SGX_VEC_EXP:
+        return 1;
+    default:
+        return 3;
+    }
+}
+
+static bool sgx_quad_vector(SgxQuadProgram *p, SgxQuadOp *op, uint64_t insn, bool *end)
+{
+    static const unsigned words[4] = { 124, SGX_NREG, SGX_NREG, SGX_NREG };
+    uint32_t scratch[4][SGX_NREG] = { { 0 } }, internal[16] = { 0 };
+    SgxVecRegisters regs = {
+        .bank = { scratch[0], scratch[1], scratch[2], scratch[3] },
+        .words = { words[0], words[1], words[2], words[3] },
+        .internal = internal,
+    };
+    SgxVecInsn vec[SGX_VEC_OPS];
+    Error *err = NULL;
+    unsigned count;
+    bool ok;
+
+    /* The repeated forms sgx_vector() routes elsewhere; a VMOV's needs an SMLSI first. */
+    if ((insn >> 59) == 0x08 && F(insn >> 32, 15, 12) && F(insn >> 32, 11, 9) != 0) {
+        return false;
+    }
+    op->kind = SGX_QUAD_VEC;
+    count = sgx_vec_decode(insn, vec, &err);
+    error_free(err);
+    err = NULL;
+    if (!count) {
+        return false;
+    }
+    for (unsigned n = 0; n < count; n++) {
+        const unsigned used = sgx_quad_sources(&vec[n]);
+
+        if (!sgx_quad_operand(p, &vec[n].dest, true)) {
+            return false;
+        }
+        for (unsigned k = 0; k < 3; k++) {
+            if ((used & (1u << k)) && !sgx_quad_operand(p, &vec[n].src[k], false)) {
+                return false;
+            }
+        }
+    }
+    /* What could stop an instance depends on the operands alone: find it once, here. */
+    ok = sgx_vec_execute(vec, count, &regs, &err);
+    error_free(err);
+    if (!ok || !sgx_vec_plan(vec, count, words, &op->plan)) {
+        return false;
+    }
+    if (vec[0].predicate >= 0 && !vec[0].negate_predicate) {
+        /* p = 0: never runs. An END on it would end only the instances that skip it. */
+        if (vec[0].end) {
+            return false;
+        }
+        op->kind = SGX_QUAD_NOP;
+    }
+    *end = vec[0].end;
+    return true;
+}
+
+static bool sgx_quad_special(uint64_t insn, bool *end)
+{
+    const uint32_t hi = insn >> 32;
+    const unsigned cat = F(hi, 21, 20), sub = F(hi, 26, 24);
+
+    if (cat == 0 && !F(hi, 22, 22)) {
+        *end = F(hi, 18, 18);
+        return F(hi, 8, 6) == 5;                                /* nop */
+    }
+    if (cat == 0) {
+        /* phas with no next phase: the program's last */
+        *end = F(hi, 19, 19);
+        return sub == 2 && !F(hi, 23, 23) && F(hi, 18, 18) && F(hi, 10, 8) == 7;
+    }
+    *end = false;
+    return cat == 2 && sub == 1;                                /* wdf */
+}
+
+SgxQuadProgram *sgx_quad_compile(Psp2Sgx *s, unsigned cbase, uint32_t pc)
+{
+    g_autofree SgxQuadProgram *p = g_new0(SgxQuadProgram, 1);
+
+    p->va = sgx_quad_va(s, cbase, pc);
+    for (unsigned n = 0; n < SGX_QUAD_INSNS && pc + n <= 0xfffff; n++) {
+        SgxQuadOp *op = &p->op[n];
+        bool end = false;
+        uint64_t insn;
+
+        if (!sgx_vread_insn(s, p->va + n * 8, &insn)) {
+            return NULL;
+        }
+        p->insn[n] = insn;
+        op->skipinv = sgx_skipinv(insn);
+        switch (insn >> 59) {
+        case 0x00 ... 0x08:
+            if (!sgx_quad_vector(p, op, insn, &end)) {
+                return NULL;
+            }
+            p->shared_writes |= op->kind == SGX_QUAD_VEC && sgx_vec_plan_writes_sa(&op->plan);
+            break;
+        case 0x10:
+            if (sgx_sop_decode(insn, &op->sop)) {
+                return NULL;
+            }
+            for (unsigned k = 0; k < 3; k++) {
+                const unsigned bank = k < 2 ? op->sop.src_bank[k] : op->sop.dest_bank;
+                const unsigned number = k < 2 ? op->sop.src[k] : op->sop.dest;
+
+                if (bank != B_SA) {
+                    p->words[bank] = MAX(p->words[bank], number + 1);
+                }
+            }
+            op->kind = SGX_QUAD_SOP;
+            p->shared_writes |= op->sop.dest_bank == B_SA;
+            end = op->sop.end;
+            break;
+        case 0x1f:
+            if (!sgx_quad_special(insn, &end)) {
+                return NULL;
+            }
+            op->kind = SGX_QUAD_NOP;
+            break;
+        default:
+            return NULL;
+        }
+        /* An invalid instance that skips an END ends there too (sgx_skipped_end). */
+        if (end != sgx_skipped_end(insn) && op->skipinv) {
+            return NULL;
+        }
+        if (end) {
+            p->count = n + 1;
+            return g_steal_pointer(&p);
+        }
+    }
+    return NULL;
+}
+
+bool sgx_quad_current(Psp2Sgx *s, const SgxQuadProgram *p, unsigned cbase, uint32_t pc)
+{
+    if (sgx_quad_va(s, cbase, pc) != p->va) {
+        return false;
+    }
+    for (unsigned n = 0; n < p->count; n++) {
+        uint64_t insn;
+
+        if (!sgx_vread_insn(s, p->va + n * 8, &insn) || insn != p->insn[n]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void sgx_quad_words(const SgxQuadProgram *p, unsigned words[3])
+{
+    memcpy(words, p->words, sizeof(p->words));
+}
+
+unsigned sgx_quad_steps(const SgxQuadProgram *p)
+{
+    return p->count;
+}
+
+/*
+ * The four instances at once (sgx_vec_run4), for a program that leaves SA alone, where the
+ * order in which the instances take an instruction cannot show.
+ */
+static void sgx_quad_run4(const SgxQuadProgram *p, SgxQuadRegs *q, uint32_t *sa,
+                          const bool invalid[4])
+{
+    uint32_t *const regs[5] = { q->r, q->o, q->pa, NULL, q->fpi };
+    unsigned valid = 0;
+
+    for (unsigned k = 0; k < 4; k++) {
+        valid |= !invalid[k] << k;
+    }
+    for (unsigned n = 0; n < p->count; n++) {
+        const SgxQuadOp *op = &p->op[n];
+
+        if (op->kind == SGX_QUAD_VEC) {
+            sgx_vec_run4(&op->plan, regs, sa, op->skipinv ? valid : 0xf);
+        } else if (op->kind == SGX_QUAD_SOP) {
+            const SgxSop *sop = &op->sop;
+
+            for (unsigned k = 0; k < 4; k++) {
+                uint32_t first, second;
+
+                if (invalid[k] && op->skipinv) {
+                    continue;
+                }
+                first = sop->src_bank[0] == B_SA ? sa[sop->src[0]] :
+                        regs[sop->src_bank[0]][sop->src[0] * 4 + k];
+                second = sop->src_bank[1] == B_SA ? sa[sop->src[1]] :
+                         regs[sop->src_bank[1]][sop->src[1] * 4 + k];
+                regs[sop->dest_bank][sop->dest * 4 + k] = sgx_sop_blend(sop, first, second);
+            }
+        }
+    }
+}
+
+/*
+ * One instance after another, each instruction in instance order, as the interpreter's
+ * threads take it: SA writes of one instance reach the next. The registers go instance-major
+ * for the words the program reaches, and o's come back.
+ */
+static void sgx_quad_run1(const SgxQuadProgram *p, SgxQuadRegs *q, uint32_t *sa,
+                          const bool invalid[4])
+{
+    /* Filled below as far as the program reaches; not zeroed on each call. */
+    QEMU_UNINITIALIZED uint32_t words[4][3][SGX_NREG];
+    QEMU_UNINITIALIZED uint32_t internal[4][16];
+    uint32_t *const bank[3] = { q->r, q->o, q->pa };
+
+    for (unsigned k = 0; k < 4; k++) {
+        for (unsigned b = 0; b < 3; b++) {
+            for (unsigned w = 0; w < p->words[b]; w++) {
+                words[k][b][w] = bank[b][w * 4 + k];
+            }
+        }
+        for (unsigned w = 0; w < 16; w++) {
+            internal[k][w] = q->fpi[w * 4 + k];
+        }
+    }
+    for (unsigned n = 0; n < p->count; n++) {
+        const SgxQuadOp *op = &p->op[n];
+
+        if (op->kind == SGX_QUAD_NOP) {
+            continue;
+        }
+        for (unsigned k = 0; k < 4; k++) {
+            uint32_t *const regs[5] = { words[k][0], words[k][1], words[k][2], sa, internal[k] };
+
+            if (invalid[k] && op->skipinv) {
+                continue;
+            }
+            if (op->kind == SGX_QUAD_VEC) {
+                sgx_vec_run(&op->plan, regs);
+            } else {
+                const SgxSop *sop = &op->sop;
+
+                regs[sop->dest_bank][sop->dest] =
+                    sgx_sop_blend(sop, regs[sop->src_bank[0]][sop->src[0]],
+                                  regs[sop->src_bank[1]][sop->src[1]]);
+            }
+        }
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        for (unsigned w = 0; w < p->words[1]; w++) {
+            q->o[w * 4 + k] = words[k][1][w];
+        }
+    }
+}
+
+void sgx_quad_run(const SgxQuadProgram *p, SgxQuadRegs *q, uint32_t *sa, const bool invalid[4])
+{
+    if (p->shared_writes) {
+        sgx_quad_run1(p, q, sa, invalid);
+    } else {
+        sgx_quad_run4(p, q, sa, invalid);
     }
 }
 

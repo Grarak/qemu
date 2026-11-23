@@ -3233,6 +3233,218 @@ static void test_vertex_predicated_paths(void)
     sgx_vertex_free(&program);
 }
 
+/*
+ * Two words the same but for which NaN each holds, as F32 or in either F16 half: which of
+ * two NaN operands an operation returns follows the compiler's operand order.
+ */
+static bool vec_same(uint32_t a, uint32_t b)
+{
+    const bool f32_nan = (a & 0x7fffffff) > 0x7f800000 && (b & 0x7fffffff) > 0x7f800000;
+
+    if (a == b || f32_nan) {
+        return true;
+    }
+    for (unsigned shift = 0; shift < 32; shift += 16) {
+        const uint16_t ha = a >> shift, hb = b >> shift;
+
+        if (ha != hb && !((ha & 0x7fff) > 0x7c00 && (hb & 0x7fff) > 0x7c00)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * sgx_vec_run() against sgx_vec_execute(): random vector instruction words and register
+ * contents, with the same words written and the same instructions refused.
+ */
+static void test_vec_plan(void)
+{
+    static const unsigned words[4] = { 124, 128, 128, 128 };
+    GRand *rand = g_rand_new_with_seed(0x5a1ad);
+    unsigned decoded = 0, ran = 0;
+
+    for (unsigned tries = 0; decoded < 20000 && tries < 2000000; tries++) {
+        const uint64_t insn = (uint64_t)g_rand_int_range(rand, 0, 9) << 59 |
+                              ((uint64_t)g_rand_int(rand) << 32 | g_rand_int(rand)) >> 5;
+        static uint32_t a[4][128], b[4][128], ia[16], ib[16];
+        SgxVecRegisters regs = {
+            .bank = { a[0], a[1], a[2], a[3] },
+            .words = { words[0], words[1], words[2], words[3] },
+            .internal = ia,
+        };
+        uint32_t *const run[5] = { b[0], b[1], b[2], b[3], ib };
+        SgxVecInsn vec[SGX_VEC_OPS];
+        SgxVecPlan plan;
+        Error *err = NULL;
+        unsigned count;
+        bool executed, planned;
+
+        count = sgx_vec_decode(insn, vec, &err);
+        error_free(err);
+        err = NULL;
+        if (!count) {
+            continue;
+        }
+        decoded++;
+        for (unsigned bank = 0; bank < 4; bank++) {
+            for (unsigned n = 0; n < 128; n++) {
+                /* Mostly ordinary floats and halves, sometimes any bits. */
+                const float f = g_rand_double_range(rand, -4, 4);
+                const uint32_t bits = g_rand_boolean(rand) ? float_bits(f) :
+                                      g_rand_boolean(rand) ? g_rand_int(rand) :
+                                      sgx_float_to_half(f) | sgx_float_to_half(-f / 3) << 16;
+
+                a[bank][n] = b[bank][n] = bits;
+            }
+        }
+        for (unsigned n = 0; n < 16; n++) {
+            ia[n] = ib[n] = float_bits(g_rand_double_range(rand, -4, 4));
+        }
+        executed = sgx_vec_execute(vec, count, &regs, &err);
+        error_free(err);
+        err = NULL;
+        planned = sgx_vec_plan(vec, count, words, &plan);
+        if (executed != planned) {
+            g_test_message("insn %016" PRIx64 ": executed %d planned %d", insn, executed,
+                           planned);
+        }
+        g_assert_cmpint(executed, ==, planned);
+        if (!planned) {
+            continue;
+        }
+        sgx_vec_run(&plan, run);
+        ran++;
+        for (unsigned bank = 0; bank < 4; bank++) {
+            for (unsigned n = 0; n < 128; n++) {
+                if (!vec_same(a[bank][n], b[bank][n])) {
+                    g_test_message("insn %016" PRIx64 ": bank %u word %u: %08x, planned %08x",
+                                   insn, bank, n, a[bank][n], b[bank][n]);
+                }
+                g_assert_true(vec_same(a[bank][n], b[bank][n]));
+            }
+        }
+        for (unsigned n = 0; n < 16; n++) {
+            g_assert_true(vec_same(ia[n], ib[n]));
+        }
+    }
+    g_assert_cmpuint(decoded, ==, 20000);
+    g_test_message("%u of %u decoded instructions ran", ran, decoded);
+    g_rand_free(rand);
+}
+
+/*
+ * sgx_vec_run4() against sgx_vec_run() of each instance its mask takes, for the planned
+ * random instructions that leave the secondary words alone.
+ */
+static void test_vec_run4(void)
+{
+    static const unsigned words[4] = { 124, 128, 128, 128 };
+    GRand *rand = g_rand_new_with_seed(0x4a11);
+    unsigned ran = 0;
+
+    for (unsigned tries = 0; ran < 10000 && tries < 4000000; tries++) {
+        const uint64_t insn = (uint64_t)g_rand_int_range(rand, 0, 9) << 59 |
+                              ((uint64_t)g_rand_int(rand) << 32 | g_rand_int(rand)) >> 5;
+        static uint32_t single[4][5][128], quad[5][128 * 4], sa[128];
+        uint32_t *const regs4[5] = { quad[0], quad[1], quad[2], NULL, quad[4] };
+        const unsigned mask = g_rand_int_range(rand, 0, 16);
+        SgxVecInsn vec[SGX_VEC_OPS];
+        SgxVecPlan plan;
+        Error *err = NULL;
+        unsigned count;
+
+        count = sgx_vec_decode(insn, vec, &err);
+        error_free(err);
+        if (!count || !sgx_vec_plan(vec, count, words, &plan) || sgx_vec_plan_writes_sa(&plan)) {
+            continue;
+        }
+        ran++;
+        for (unsigned n = 0; n < 128; n++) {
+            sa[n] = float_bits(g_rand_double_range(rand, -4, 4));
+        }
+        for (unsigned k = 0; k < 4; k++) {
+            for (unsigned b = 0; b < 5; b++) {
+                if (b == 3) {
+                    memcpy(single[k][3], sa, sizeof(sa));
+                    continue;
+                }
+                for (unsigned n = 0; n < (b == 4 ? 16 : 128); n++) {
+                    const float f = g_rand_double_range(rand, -4, 4);
+                    const uint32_t bits = g_rand_boolean(rand) ? float_bits(f) :
+                                          g_rand_boolean(rand) ? g_rand_int(rand) :
+                                          sgx_float_to_half(f) |
+                                          sgx_float_to_half(-f / 3) << 16;
+
+                    single[k][b][n] = quad[b][n * 4 + k] = bits;
+                }
+            }
+        }
+        for (unsigned k = 0; k < 4; k++) {
+            uint32_t *const regs[5] = { single[k][0], single[k][1], single[k][2],
+                                        single[k][3], single[k][4] };
+
+            if (mask & (1u << k)) {
+                sgx_vec_run(&plan, regs);
+            }
+        }
+        sgx_vec_run4(&plan, regs4, sa, mask);
+        for (unsigned k = 0; k < 4; k++) {
+            for (unsigned b = 0; b < 5; b++) {
+                for (unsigned n = 0; b != 3 && n < (b == 4 ? 16 : 128); n++) {
+                    if (!vec_same(single[k][b][n], quad[b][n * 4 + k])) {
+                        g_test_message("insn %016" PRIx64 " instance %u bank %u word %u: "
+                                       "%08x, four at once %08x", insn, k, b, n,
+                                       single[k][b][n], quad[b][n * 4 + k]);
+                    }
+                    g_assert_true(vec_same(single[k][b][n], quad[b][n * 4 + k]));
+                }
+            }
+        }
+    }
+    g_assert_cmpuint(ran, ==, 10000);
+    g_rand_free(rand);
+}
+
+/*
+ * The four-at-once half conversions against the scalar ones: every half, and every float
+ * whose low mantissa byte sits at a rounding boundary of the half it becomes.
+ */
+static void test_half4(void)
+{
+    static const uint8_t low[] = { 0x00, 0x01, 0x7f, 0x80, 0x81, 0xfe, 0xff };
+
+    for (unsigned n = 0; n < 0x10000; n += 4) {
+        const uint16_t half[4] = { n, n + 1, n + 2, n + 3 };
+        float value[4];
+
+        sgx_half_to_float4(half, value);
+        for (unsigned k = 0; k < 4; k++) {
+            g_assert_cmphex(float_bits(value[k]), ==, float_bits(sgx_half_to_float(half[k])));
+        }
+    }
+    for (uint32_t high = 0; high < 0x1000000; high++) {
+        for (unsigned i = 0; i < ARRAY_SIZE(low); i += 4) {
+            float value[4];
+            uint16_t half[4];
+
+            for (unsigned k = 0; k < 4; k++) {
+                const uint32_t bits = high << 8 | low[MIN(i + k, ARRAY_SIZE(low) - 1)];
+
+                memcpy(&value[k], &bits, sizeof(value[k]));
+            }
+            sgx_float_to_half4(value, half);
+            for (unsigned k = 0; k < 4; k++) {
+                if (half[k] != sgx_float_to_half(value[k])) {
+                    g_test_message("float %08x: %04x, four at once %04x", float_bits(value[k]),
+                                   sgx_float_to_half(value[k]), half[k]);
+                }
+                g_assert_cmphex(half[k], ==, sgx_float_to_half(value[k]));
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -3301,6 +3513,9 @@ int main(int argc, char **argv)
     g_test_add_func("/psp2-sgx/texture/u8-1rrr", test_texture_u8_1rrr);
     g_test_add_func("/psp2-sgx/texture/u8-000r", test_texture_u8_000r);
     g_test_add_func("/psp2-sgx/vec/f16-mask", test_vec_f16_mask);
+    g_test_add_func("/psp2-sgx/vec/plan", test_vec_plan);
+    g_test_add_func("/psp2-sgx/vec/run4", test_vec_run4);
+    g_test_add_func("/psp2-sgx/vec/half4", test_half4);
     g_test_add_func("/psp2-sgx/texture/twiddled", test_texture_twiddled);
     return g_test_run();
 }

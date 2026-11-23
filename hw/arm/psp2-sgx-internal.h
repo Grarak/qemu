@@ -634,6 +634,26 @@ bool sgx_vwrite(Psp2Sgx *s, uint32_t va, unsigned n, uint32_t val, unsigned dm,
 /* A USSE store: it reaches the SLC some time after it issues (sgx_slc_store). */
 bool sgx_vstore(Psp2Sgx *s, SgxThread *t, uint32_t va, unsigned n, uint32_t val);
 
+/*
+ * A pixel program compiled for a quad (psp2-sgx-usse.c), for the software ISP: NULL from
+ * sgx_quad_compile() for a program outside the forms it takes, which the interpreter runs.
+ */
+typedef struct SgxQuadProgram SgxQuadProgram;
+/* The registers of a quad's four instances, word-major: instance k's word n at [n * 4 + k]. */
+typedef struct SgxQuadRegs {
+    uint32_t r[SGX_NREG * 4], o[SGX_NREG * 4], pa[SGX_NREG * 4], fpi[16 * 4];
+} SgxQuadRegs;
+SgxQuadProgram *sgx_quad_compile(Psp2Sgx *s, unsigned cbase, uint32_t pc);
+/* Whether the code there is still what was compiled. */
+bool sgx_quad_current(Psp2Sgx *s, const SgxQuadProgram *p, unsigned cbase, uint32_t pc);
+/* The r, o and pa words from 0 the program may reach; it leaves the rest alone. */
+void sgx_quad_words(const SgxQuadProgram *p, unsigned words[3]);
+/* Instructions an instance steps through. */
+unsigned sgx_quad_steps(const SgxQuadProgram *p);
+/* Runs the program on four instances started as the interpreter's threads would be. */
+void sgx_quad_run(const SgxQuadProgram *p, SgxQuadRegs *regs, uint32_t *sa,
+                  const bool invalid[4]);
+
 /* The system-level cache (psp2-sgx-slc.c). */
 void sgx_slc_init(Psp2Sgx *s);
 void sgx_slc_reset(Psp2Sgx *s);

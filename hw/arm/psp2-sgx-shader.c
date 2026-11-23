@@ -3673,6 +3673,531 @@ bool sgx_vec_execute(const SgxVecInsn *vec, unsigned count, SgxVecRegisters *reg
     return true;
 }
 
+enum {
+    SGX_VEC_LANE_CONSTANT, SGX_VEC_LANE_F32, SGX_VEC_LANE_F16, SGX_VEC_LANE_U8,
+    SGX_VEC_LANE_U8_UNSCALED, SGX_VEC_LANE_NORM8,
+};
+
+/* How vec_read() reads lane of op, or false where it fails. */
+static bool vec_plan_read(const SgxVecOperand *op, unsigned lane, const unsigned words[4],
+                          SgxVecLane *r)
+{
+    const unsigned channel = op->lane[lane];
+
+    *r = (SgxVecLane){ .modifier = op->modifier };
+    if (channel >= CH_ZERO || op->bank == SGX_VEC_CONSTANT) {
+        float value = channel >= CH_ZERO ? usse_constant[channel] : 0;
+
+        if (channel < CH_ZERO && !vec_constant_value(op, channel, &value, NULL)) {
+            return false;
+        }
+        if (op->modifier & SGX_VEC_ABS) {
+            value = fabsf(value);
+        }
+        if (op->modifier & SGX_VEC_NEGATE) {
+            value = -value;
+        }
+        r->kind = SGX_VEC_LANE_CONSTANT;
+        r->value = value;
+        return true;
+    }
+    if (op->bank == SGX_VEC_INTERNAL) {
+        if (op->number * 4 + channel >= 16) {
+            return false;
+        }
+        r->base = 4;
+        r->word = op->number * 4 + channel;
+    } else if (op->bank < SGX_VEC_INTERNAL) {
+        const unsigned word = op->number + (op->u8 ? 0 : op->f16 ? channel / 2 : channel);
+
+        if (word >= words[op->bank]) {
+            return false;
+        }
+        r->base = op->bank;
+        r->word = word;
+    } else {
+        return false;
+    }
+    if (op->u8) {
+        r->kind = op->u8_unscaled ? SGX_VEC_LANE_U8_UNSCALED : SGX_VEC_LANE_U8;
+        r->shift = channel * 8;
+    } else if (op->f16 && op->bank != SGX_VEC_INTERNAL) {
+        r->kind = SGX_VEC_LANE_F16;
+        r->shift = channel & 1 ? 16 : 0;
+    } else {
+        r->kind = SGX_VEC_LANE_F32;
+    }
+    return true;
+}
+
+/* How vec_write() writes lane of op, or false where it fails. */
+static bool vec_plan_write(const SgxVecOperand *op, unsigned lane, const unsigned words[4],
+                           SgxVecLane *w)
+{
+    const unsigned word = op->number + (op->norm8 ? 0 : op->f16 ? lane / 2 : lane);
+
+    *w = (SgxVecLane){ .kind = SGX_VEC_LANE_F32 };
+    if (op->bank == SGX_VEC_INTERNAL) {
+        if (op->number * 4 + lane >= 16) {
+            return false;
+        }
+        w->base = 4;
+        w->word = op->number * 4 + lane;
+        return true;
+    }
+    if (op->bank >= SGX_VEC_INTERNAL || word >= words[op->bank]) {
+        return false;
+    }
+    w->base = op->bank;
+    w->word = word;
+    if (op->norm8) {
+        w->kind = SGX_VEC_LANE_NORM8;
+        w->modifier = op->norm8;
+        w->shift = lane * 8;
+    } else if (op->f16) {
+        w->kind = SGX_VEC_LANE_F16;
+        w->shift = lane & 1 ? 16 : 0;
+    }
+    return true;
+}
+
+bool sgx_vec_plan(const SgxVecInsn *vec, unsigned count, const unsigned words[4],
+                  SgxVecPlan *plan)
+{
+    memset(plan, 0, sizeof(*plan));
+    plan->count = count;
+    for (unsigned n = 0; n < count; n++) {
+        const SgxVecInsn *v = &vec[n];
+        typeof(plan->op[0]) *o = &plan->op[n];
+
+        o->op = v->op;
+        o->mask = v->mask;
+        memcpy(o->source, v->source, sizeof(o->source));
+        o->dot_lanes = v->dot_lanes;
+        o->zero = v->zero;
+        o->sign = v->sign;
+        o->crcomb_and = v->crcomb_and;
+        for (unsigned lane = 0; lane < 4; lane++) {
+            unsigned reads = 0;
+
+            if (!(v->mask & (1u << lane))) {
+                continue;
+            }
+            if (!vec_plan_write(&v->dest, lane, words, &o->dest[lane])) {
+                return false;
+            }
+            switch (v->op) {
+            case SGX_VEC_MOV:
+                reads = 1u << v->source[lane];
+                break;
+            case SGX_VEC_MOVC:
+            case SGX_VEC_MAD:
+                reads = 7;
+                break;
+            case SGX_VEC_DOT:
+                /* Lanes 0 to dot_lanes - 1 of both, whichever lane is written. */
+                for (unsigned k = 0; k < v->dot_lanes; k++) {
+                    if (!vec_plan_read(&v->src[0], k, words, &o->src[0][k]) ||
+                        !vec_plan_read(&v->src[1], k, words, &o->src[1][k])) {
+                        return false;
+                    }
+                }
+                break;
+            case SGX_VEC_RSQ:
+            case SGX_VEC_RCP:
+            case SGX_VEC_LOG:
+            case SGX_VEC_EXP:
+                reads = 1;
+                break;
+            default:
+                reads = 3;
+                break;
+            }
+            for (unsigned k = 0; k < 3; k++) {
+                if ((reads & (1u << k)) &&
+                    !vec_plan_read(&v->src[k], lane, words, &o->src[k][lane])) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static inline float vec_run_read(const SgxVecLane *r, uint32_t *const regs[5])
+{
+    uint32_t bits;
+    float value;
+
+    if (r->kind == SGX_VEC_LANE_CONSTANT) {
+        return r->value;
+    }
+    bits = regs[r->base][r->word];
+    switch (r->kind) {
+    case SGX_VEC_LANE_U8:
+        value = ((bits >> r->shift) & 0xff) / 255.0f;
+        break;
+    case SGX_VEC_LANE_U8_UNSCALED:
+        value = (float)((bits >> r->shift) & 0xff);
+        break;
+    case SGX_VEC_LANE_F16:
+        value = vec_from_half(bits >> r->shift);
+        break;
+    default:
+        memcpy(&value, &bits, sizeof(value));
+        break;
+    }
+    if (r->modifier & SGX_VEC_ABS) {
+        value = fabsf(value);
+    }
+    if (r->modifier & SGX_VEC_NEGATE) {
+        value = -value;
+    }
+    return value;
+}
+
+void sgx_vec_run(const SgxVecPlan *plan, uint32_t *const regs[5])
+{
+    float result[SGX_VEC_OPS][4] = { { 0 } };
+
+    for (unsigned n = 0; n < plan->count; n++) {
+        const typeof(plan->op[0]) *o = &plan->op[n];
+
+        for (unsigned lane = 0; lane < 4; lane++) {
+            float a, b, c;
+
+            if (!(o->mask & (1u << lane))) {
+                continue;
+            }
+            switch (o->op) {
+            case SGX_VEC_MOV:
+                result[n][lane] = vec_run_read(&o->src[o->source[lane]][lane], regs);
+                break;
+            case SGX_VEC_MOVC:
+                a = vec_run_read(&o->src[0][lane], regs);
+                result[n][lane] = vec_run_read(&o->src[vec_condition(o->zero, o->sign,
+                                                                     o->crcomb_and, a) ? 1 : 2]
+                                                      [lane], regs);
+                break;
+            case SGX_VEC_DOT:
+                for (unsigned k = 0; k < o->dot_lanes; k++) {
+                    a = vec_run_read(&o->src[0][k], regs);
+                    b = vec_run_read(&o->src[1][k], regs);
+                    result[n][lane] = k ? result[n][lane] + a * b : a * b;
+                }
+                break;
+            case SGX_VEC_RSQ:
+                result[n][lane] = 1.0f / sqrtf(vec_run_read(&o->src[0][lane], regs));
+                break;
+            case SGX_VEC_RCP:
+                result[n][lane] = 1.0f / vec_run_read(&o->src[0][lane], regs);
+                break;
+            case SGX_VEC_LOG:
+                result[n][lane] = log2f(vec_run_read(&o->src[0][lane], regs));
+                break;
+            case SGX_VEC_EXP:
+                result[n][lane] = exp2f(vec_run_read(&o->src[0][lane], regs));
+                break;
+            default:
+                a = vec_run_read(&o->src[0][lane], regs);
+                b = vec_run_read(&o->src[1][lane], regs);
+                switch (o->op) {
+                case SGX_VEC_MAD:
+                    c = vec_run_read(&o->src[2][lane], regs);
+                    result[n][lane] = a * b + c;
+                    break;
+                case SGX_VEC_MUL:
+                    result[n][lane] = a * b;
+                    break;
+                case SGX_VEC_ADD:
+                    result[n][lane] = a + b;
+                    break;
+                case SGX_VEC_MIN:
+                    result[n][lane] = fminf(a, b);
+                    break;
+                case SGX_VEC_MAX:
+                    result[n][lane] = fmaxf(a, b);
+                    break;
+                default:
+                    result[n][lane] = a - floorf(b);
+                    break;
+                }
+                break;
+            }
+        }
+    }
+    for (unsigned n = 0; n < plan->count; n++) {
+        const typeof(plan->op[0]) *o = &plan->op[n];
+
+        for (unsigned lane = 0; lane < 4; lane++) {
+            const SgxVecLane *w = &o->dest[lane];
+            const float value = result[n][lane];
+            uint32_t *target, bits;
+
+            if (!(o->mask & (1u << lane))) {
+                continue;
+            }
+            target = &regs[w->base][w->word];
+            switch (w->kind) {
+            case SGX_VEC_LANE_NORM8:
+                *target = (*target & ~(UINT32_C(0xff) << w->shift)) |
+                          (uint32_t)vec_norm8_byte(w->modifier, value) << w->shift;
+                break;
+            case SGX_VEC_LANE_F16:
+                *target = (*target & ~(UINT32_C(0xffff) << w->shift)) |
+                          (uint32_t)vec_to_half(value) << w->shift;
+                break;
+            default:
+                memcpy(&bits, &value, sizeof(bits));
+                *target = bits;
+                break;
+            }
+        }
+    }
+}
+
+bool sgx_vec_plan_writes_sa(const SgxVecPlan *plan)
+{
+    for (unsigned n = 0; n < plan->count; n++) {
+        for (unsigned lane = 0; lane < 4; lane++) {
+            if ((plan->op[n].mask & (1u << lane)) &&
+                plan->op[n].dest[lane].base == SGX_VEC_SECONDARY) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Four instances' lanes: the same operations lane by lane as their scalar forms above. */
+typedef float VecF4 __attribute__((vector_size(16)));
+typedef uint32_t VecU4 __attribute__((vector_size(16)));
+typedef _Float16 VecH4 __attribute__((vector_size(8)));
+typedef uint16_t VecU16x4 __attribute__((vector_size(8)));
+
+/*
+ * vec_from_half() of four halves in the low bits of each word: IEEE conversion is exact,
+ * and every NaN becomes the quiet NaN with its sign.
+ */
+static inline VecF4 vec_from_half4(VecU4 half)
+{
+    const VecU16x4 narrow = __builtin_convertvector(half & 0xffff, VecU16x4);
+    const VecU4 nan = (VecU4)((half & 0x7c00) == 0x7c00) & (VecU4)((half & 0x3ff) != 0);
+    VecH4 h;
+    VecF4 value;
+    VecU4 bits;
+
+    memcpy(&h, &narrow, sizeof(h));
+    value = __builtin_convertvector(h, VecF4);
+    memcpy(&bits, &value, sizeof(bits));
+    bits = (bits & ~nan) | ((((half & 0x8000) << 16) | 0x7fc00000) & nan);
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+/*
+ * vec_to_half() of four floats: IEEE conversion rounds to nearest, ties to even, and
+ * overflows to infinity; every NaN becomes 0x7e00 with its sign.
+ */
+static inline VecU4 vec_to_half4(VecF4 value)
+{
+    const VecH4 h = __builtin_convertvector(value, VecH4);
+    VecU16x4 narrow;
+    VecU4 bits, half, nan;
+
+    memcpy(&narrow, &h, sizeof(narrow));
+    half = __builtin_convertvector(narrow, VecU4);
+    memcpy(&bits, &value, sizeof(bits));
+    nan = (VecU4)((bits & 0x7fffffff) > 0x7f800000);
+    return (half & ~nan) | ((((bits >> 16) & 0x8000) | 0x7e00) & nan);
+}
+
+void sgx_half_to_float4(const uint16_t half[4], float value[4])
+{
+    const VecF4 v = vec_from_half4((VecU4){ half[0], half[1], half[2], half[3] });
+
+    memcpy(value, &v, sizeof(v));
+}
+
+void sgx_float_to_half4(const float value[4], uint16_t half[4])
+{
+    VecF4 v;
+    VecU4 h;
+
+    memcpy(&v, value, sizeof(v));
+    h = vec_to_half4(v);
+    for (unsigned k = 0; k < 4; k++) {
+        half[k] = h[k];
+    }
+}
+
+static inline VecF4 vec_run4_read(const SgxVecLane *r, uint32_t *const regs[5],
+                                  const uint32_t *sa)
+{
+    VecU4 bits;
+    VecF4 value;
+
+    if (r->kind == SGX_VEC_LANE_CONSTANT) {
+        return (VecF4){ r->value, r->value, r->value, r->value };
+    }
+    if (r->base == SGX_VEC_SECONDARY) {
+        bits = (VecU4){ sa[r->word], sa[r->word], sa[r->word], sa[r->word] };
+    } else {
+        memcpy(&bits, &regs[r->base][r->word * 4], sizeof(bits));
+    }
+    switch (r->kind) {
+    case SGX_VEC_LANE_U8:
+        value = __builtin_convertvector((bits >> r->shift) & 0xff, VecF4) / 255.0f;
+        break;
+    case SGX_VEC_LANE_U8_UNSCALED:
+        value = __builtin_convertvector((bits >> r->shift) & 0xff, VecF4);
+        break;
+    case SGX_VEC_LANE_F16:
+        value = vec_from_half4(bits >> r->shift);
+        break;
+    default:
+        memcpy(&value, &bits, sizeof(value));
+        break;
+    }
+    /* fabsf and negation: the sign bit alone, NaNs included. */
+    if (r->modifier & (SGX_VEC_ABS | SGX_VEC_NEGATE)) {
+        memcpy(&bits, &value, sizeof(bits));
+        if (r->modifier & SGX_VEC_ABS) {
+            bits &= 0x7fffffff;
+        }
+        if (r->modifier & SGX_VEC_NEGATE) {
+            bits ^= 0x80000000;
+        }
+        memcpy(&value, &bits, sizeof(value));
+    }
+    return value;
+}
+
+void sgx_vec_run4(const SgxVecPlan *plan, uint32_t *const regs[5], const uint32_t *sa,
+                  unsigned mask)
+{
+    VecF4 result[SGX_VEC_OPS][4] = { { { 0 } } };
+
+    for (unsigned n = 0; n < plan->count; n++) {
+        const typeof(plan->op[0]) *o = &plan->op[n];
+
+        for (unsigned lane = 0; lane < 4; lane++) {
+            VecF4 a, b, c, r;
+
+            if (!(o->mask & (1u << lane))) {
+                continue;
+            }
+            switch (o->op) {
+            case SGX_VEC_MOV:
+                r = vec_run4_read(&o->src[o->source[lane]][lane], regs, sa);
+                break;
+            case SGX_VEC_MOVC:
+                a = vec_run4_read(&o->src[0][lane], regs, sa);
+                b = vec_run4_read(&o->src[1][lane], regs, sa);
+                c = vec_run4_read(&o->src[2][lane], regs, sa);
+                for (unsigned k = 0; k < 4; k++) {
+                    r[k] = vec_condition(o->zero, o->sign, o->crcomb_and, a[k]) ? b[k] : c[k];
+                }
+                break;
+            case SGX_VEC_DOT:
+                r = (VecF4){ 0 };
+                for (unsigned k = 0; k < o->dot_lanes; k++) {
+                    a = vec_run4_read(&o->src[0][k], regs, sa);
+                    b = vec_run4_read(&o->src[1][k], regs, sa);
+                    r = k ? r + a * b : a * b;
+                }
+                break;
+            case SGX_VEC_RSQ:
+                a = vec_run4_read(&o->src[0][lane], regs, sa);
+                for (unsigned k = 0; k < 4; k++) {
+                    a[k] = sqrtf(a[k]);
+                }
+                r = 1.0f / a;
+                break;
+            case SGX_VEC_RCP:
+                r = 1.0f / vec_run4_read(&o->src[0][lane], regs, sa);
+                break;
+            case SGX_VEC_LOG:
+            case SGX_VEC_EXP:
+                a = vec_run4_read(&o->src[0][lane], regs, sa);
+                for (unsigned k = 0; k < 4; k++) {
+                    r[k] = o->op == SGX_VEC_LOG ? log2f(a[k]) : exp2f(a[k]);
+                }
+                break;
+            default:
+                a = vec_run4_read(&o->src[0][lane], regs, sa);
+                b = vec_run4_read(&o->src[1][lane], regs, sa);
+                switch (o->op) {
+                case SGX_VEC_MAD:
+                    c = vec_run4_read(&o->src[2][lane], regs, sa);
+                    r = a * b + c;
+                    break;
+                case SGX_VEC_MUL:
+                    r = a * b;
+                    break;
+                case SGX_VEC_ADD:
+                    r = a + b;
+                    break;
+                case SGX_VEC_MIN:
+                    for (unsigned k = 0; k < 4; k++) {
+                        r[k] = fminf(a[k], b[k]);
+                    }
+                    break;
+                case SGX_VEC_MAX:
+                    for (unsigned k = 0; k < 4; k++) {
+                        r[k] = fmaxf(a[k], b[k]);
+                    }
+                    break;
+                default:
+                    for (unsigned k = 0; k < 4; k++) {
+                        r[k] = a[k] - floorf(b[k]);
+                    }
+                    break;
+                }
+                break;
+            }
+            result[n][lane] = r;
+        }
+    }
+    for (unsigned n = 0; n < plan->count; n++) {
+        const typeof(plan->op[0]) *o = &plan->op[n];
+
+        for (unsigned lane = 0; lane < 4; lane++) {
+            const SgxVecLane *w = &o->dest[lane];
+            uint32_t *target;
+
+            if (!(o->mask & (1u << lane))) {
+                continue;
+            }
+            target = &regs[w->base][w->word * 4];
+            if (w->kind == SGX_VEC_LANE_F16) {
+                const VecU4 half = vec_to_half4(result[n][lane]);
+
+                for (unsigned k = 0; k < 4; k++) {
+                    if (mask & (1u << k)) {
+                        target[k] = (target[k] & ~(UINT32_C(0xffff) << w->shift)) |
+                                    half[k] << w->shift;
+                    }
+                }
+                continue;
+            }
+            for (unsigned k = 0; k < 4; k++) {
+                const float value = result[n][lane][k];
+
+                if (!(mask & (1u << k))) {
+                    continue;
+                }
+                if (w->kind == SGX_VEC_LANE_NORM8) {
+                    target[k] = (target[k] & ~(UINT32_C(0xff) << w->shift)) |
+                                (uint32_t)vec_norm8_byte(w->modifier, value) << w->shift;
+                } else {
+                    memcpy(&target[k], &value, sizeof(value));
+                }
+            }
+        }
+    }
+}
+
 /*
  * Texture samples
  *

@@ -386,9 +386,55 @@ typedef struct SgxVecRegisters {
 bool sgx_vec_execute(const SgxVecInsn *vec, unsigned count, SgxVecRegisters *regs,
                      Error **errp);
 
+/*
+ * Decoded operations with each lane a source reads and each lane written resolved to a
+ * register word or a constant, for sgx_vec_run(): the same reads, arithmetic and writes as
+ * sgx_vec_execute() without deciding them again for every instance.
+ */
+typedef struct SgxVecLane {
+    uint8_t kind;           /* SGX_VEC_LANE_* */
+    uint8_t base;           /* 0-3 a bank, 4 the internal lanes */
+    uint8_t shift;          /* of the byte or half in the word */
+    uint8_t modifier;       /* a read's SGX_VEC_ABS and SGX_VEC_NEGATE; a write's norm8 */
+    uint16_t word;
+    float value;            /* SGX_VEC_LANE_CONSTANT: with its modifiers applied */
+} SgxVecLane;
+
+typedef struct SgxVecPlan {
+    unsigned count;
+    struct {
+        uint8_t op, mask, dot_lanes, zero, sign;
+        uint8_t source[4];      /* SGX_VEC_MOV */
+        bool crcomb_and;
+        SgxVecLane src[3][4];   /* the lanes vec_compute reads: source, lane */
+        SgxVecLane dest[4];
+    } op[SGX_VEC_OPS];
+} SgxVecPlan;
+
+/*
+ * Resolves count decoded operations for banks of words[] words; false when a lane read
+ * or written would fail in sgx_vec_execute(). The caller tests the predicate.
+ */
+bool sgx_vec_plan(const SgxVecInsn *vec, unsigned count, const unsigned words[4],
+                  SgxVecPlan *plan);
+/* sgx_vec_execute() of a plan: regs are the four banks and the 16 internal lanes. */
+void sgx_vec_run(const SgxVecPlan *plan, uint32_t *const regs[5]);
+/*
+ * sgx_vec_run() of four instances at once. Their registers are word-major, instance k's word
+ * n of bank b at regs[b][n * 4 + k], regs[3] unused: the secondary words, sa, are shared and
+ * only read, which the caller checks with sgx_vec_plan_writes_sa(). Only the instances in
+ * mask take the writes.
+ */
+void sgx_vec_run4(const SgxVecPlan *plan, uint32_t *const regs[5], const uint32_t *sa,
+                  unsigned mask);
+bool sgx_vec_plan_writes_sa(const SgxVecPlan *plan);
+
 /* IEEE binary16 to and from float: nearest, ties to even; NaN becomes 0x7e00. */
 float sgx_half_to_float(uint16_t half);
 uint16_t sgx_float_to_half(float value);
+/* The same of four values at once, as sgx_vec_run4() converts them. */
+void sgx_half_to_float4(const uint16_t half[4], float value[4]);
+void sgx_float_to_half4(const float value[4], uint16_t half[4]);
 /* A half float as an unsigned 10-bit float, rounded to nearest even; negatives are 0. */
 uint32_t sgx_f10_from_half(uint16_t h);
 

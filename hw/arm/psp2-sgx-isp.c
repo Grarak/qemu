@@ -117,6 +117,20 @@ struct IspRender {
     IspStream stream[SGX_NCORES * SGX_NPIPES];
 };
 
+/* A worker's compiled pixel programs (isp_quad_program), kept across renders. */
+#define ISP_QUAD_PROGRAMS   16
+
+typedef struct IspQuadEntry {
+    SgxQuadProgram *program;            /* NULL when the program was not compilable */
+    uint32_t cbase, pc;
+    unsigned generation;                /* the render that last checked it; 0 for none */
+} IspQuadEntry;
+
+typedef struct IspQuadCache {
+    IspQuadEntry entry[ISP_QUAD_PROGRAMS];
+    SgxQuadRegs regs;
+} IspQuadCache;
+
 /*
  * A pixel primary PDS program's run for a tile (isp_pixel_pds): what it issued, the program
  * at va of units data units with IR0 ir0 on a core and pipe.
@@ -166,15 +180,14 @@ typedef struct Isp {
     uint32_t o[ISP_TILE_SAMPLES][ISP_OWORDS];
     bool pending;                       /* some tag waits to be shaded */
     IspQuad *quad;
-    /* statistics */
-    uint64_t quads, instances, failed_quads, steps;
-    uint64_t invalid_writes;            /* invalid instances whose writes changed a pixel */
     /* a tile worker's: a tile failed; tile (0, 0)'s last PBE packet, for diagnostics */
     bool failed, packet_set;
     uint32_t packet[6], packet_sideband;
     IspPdsRun pds_runs[ISP_PDS_RUNS];   /* a worker's this render */
     /* a worker's memory writes through the SLC, held until the render ends (isp_write) */
     GArray *writes;
+    IspQuadCache *quad_cache;           /* a worker's */
+    unsigned generation;                /* the render's, never 0 */
 } Isp;
 
 /* Diagnostics: say what went wrong the first few times, not for every pixel. */
@@ -871,21 +884,23 @@ static void isp_attribute(const Isp *isp, const IspQuad *q, unsigned k, const Is
 
 /* Lanes into words: one F32 lane a word, or two F16 lanes, an odd last one alone. */
 static void isp_pack_lanes(const double value[4], unsigned lanes, bool f16, uint32_t *words,
-                           unsigned count)
+                           unsigned stride, unsigned count)
 {
     for (unsigned w = 0; w < count; w++) {
-        words[w] = 0;
+        uint32_t word = 0;
+
         if (f16) {
             for (unsigned h = 0; h < 2; h++) {
                 if (w * 2 + h < lanes) {
-                    words[w] |= (uint32_t)sgx_float_to_half(value[w * 2 + h]) << (16 * h);
+                    word |= (uint32_t)sgx_float_to_half(value[w * 2 + h]) << (16 * h);
                 }
             }
         } else if (w < lanes) {
             const float f = value[w];
 
-            memcpy(&words[w], &f, sizeof(f));
+            memcpy(&word, &f, sizeof(f));
         }
+        words[w * stride] = word;
     }
 }
 
@@ -900,15 +915,14 @@ static void isp_pack_lanes(const double value[4], unsigned lanes, bool f16, uint
  * every other instance read stale unified-store words. Which task is not settled, so pa, the program's own attribute writes, is not
  * used: the words the program's issues leave alone start at zero, standing in for stale.
  * Open: which task reads the words, and DOUTD in a pixel primary.
+ * isp_attributes() writes the iterated and sampled words into the instances' PA words,
+ * words[k] instance k's first and stride apart.
  */
-static bool isp_emit(void *opaque, SgxPixelInputs *pixel, const uint32_t *pa,
-                     const uint32_t *doutu)
+static bool isp_attributes(Isp *isp, IspQuad *q, const SgxPixelInputs *pixel,
+                           uint32_t *words[4], unsigned stride)
 {
-    Isp *isp = opaque;
     Psp2Sgx *s = isp->s;
-    IspQuad *q = isp->quad;
     const IspDraw *d = isp_draw(isp, isp_prim(isp, q->prim)->draw);
-    uint32_t *words[4];
     unsigned at = 0, unit = 0;
     static bool warned_pa;
 
@@ -916,19 +930,6 @@ static bool isp_emit(void *opaque, SgxPixelInputs *pixel, const uint32_t *pa,
         warned_pa = true;
         isp_warn(isp, "a pixel primary PDS program writes attributes with DOUTA or DOUTD; "
                  "on the DevKit most instances read stale words there, here zero");
-    }
-    /* The instances start with zero PA words, which the issues below fill in place. */
-    for (unsigned k = 0; k < 4; k++) {
-        SgxThread *t = sgx_start_thread(s, q->core, q->sideband, doutu, 0, NULL);
-        const unsigned sample = isp_sample(isp, q->px + (k & 1), q->py + (k >> 1), 0);
-
-        if (!t) {
-            return false;
-        }
-        t->invalid = !q->valid[k];
-        memcpy(t->o, isp->o[sample], sizeof(isp->o[sample]));
-        q->t[k] = t;
-        words[k] = sgx_thread_pa(s, t);
     }
     for (unsigned i = 0; i < MIN(pixel->iterators, SGX_PIXEL_ITERATORS); i++) {
         const uint32_t douti = pixel->douti[i];
@@ -945,7 +946,7 @@ static bool isp_emit(void *opaque, SgxPixelInputs *pixel, const uint32_t *pa,
 
                 isp_attribute(isp, q, k, d, use, lanes, douti & (1u << 24), false, value);
                 if (at + count <= SGX_NREG) {
-                    isp_pack_lanes(value, lanes, f16, words[k] + at, count);
+                    isp_pack_lanes(value, lanes, f16, words[k] + at * stride, stride, count);
                 }
             }
             at += count;
@@ -1009,11 +1010,38 @@ static bool isp_emit(void *opaque, SgxPixelInputs *pixel, const uint32_t *pa,
                 sgx_tex_sample(tex, coord[k], lod, rgba);
                 sgx_tex_result(tex, rgba, pixel->conversion[u], result);
                 for (unsigned w = 0; w < count && at + w < SGX_NREG; w++) {
-                    words[k][at + w] = w < 4 ? result[w] : 0;
+                    words[k][(at + w) * stride] = w < 4 ? result[w] : 0;
                 }
             }
             at += count;
         }
+    }
+    return true;
+}
+
+static bool isp_emit(void *opaque, SgxPixelInputs *pixel, const uint32_t *pa,
+                     const uint32_t *doutu)
+{
+    Isp *isp = opaque;
+    Psp2Sgx *s = isp->s;
+    IspQuad *q = isp->quad;
+    uint32_t *words[4];
+
+    /* The instances start with zero PA words, which the issues fill in place. */
+    for (unsigned k = 0; k < 4; k++) {
+        SgxThread *t = sgx_start_thread(s, q->core, q->sideband, doutu, 0, NULL);
+        const unsigned sample = isp_sample(isp, q->px + (k & 1), q->py + (k >> 1), 0);
+
+        if (!t) {
+            return false;
+        }
+        t->invalid = !q->valid[k];
+        memcpy(t->o, isp->o[sample], sizeof(isp->o[sample]));
+        q->t[k] = t;
+        words[k] = sgx_thread_pa(s, t);
+    }
+    if (!isp_attributes(isp, q, pixel, words, 1)) {
+        return false;
     }
     q->emitted = true;
     return true;
@@ -1146,8 +1174,8 @@ static bool isp_pds_record(void *opaque, SgxPixelInputs *pixel, const uint32_t *
  * for the tile's other quads. The words are the render's: the microkernel invalidates the PDS
  * caches before a kick, and the program is not rewritten while the render runs.
  */
-static bool isp_pixel_pds(Isp *isp, uint32_t va, unsigned units, uint32_t ir0, unsigned core,
-                          uint32_t sideband, SgxPixelInputs *pixel)
+static const IspPdsRun *isp_pixel_pds(Isp *isp, uint32_t va, unsigned units, uint32_t ir0,
+                                      unsigned core, uint32_t sideband)
 {
     IspPdsRun *run = &isp->pds_runs[(va / 16 ^ ir0 * 0x9e3779b1u) % ISP_PDS_RUNS];
 
@@ -1161,13 +1189,7 @@ static bool isp_pixel_pds(Isp *isp, uint32_t va, unsigned units, uint32_t ir0, u
         run->ok = sgx_run_pds(isp->s, va, units, ir0, 0, 0, core, sideband, false, false, NULL,
                               &record);
     }
-    if (!run->ok || !run->emitted) {
-        return run->ok;
-    }
-    *pixel = run->pixel;
-    pixel->emit = isp_emit;
-    pixel->opaque = isp;
-    return isp_emit(isp, pixel, NULL, pixel->doutu);
+    return run;
 }
 
 /*
@@ -1342,32 +1364,131 @@ static void isp_dump_draws(Isp *isp)
  * the sample's edge, clip and depth values, and each shading of the pixel: the instance's
  * first PA words and o0 as it starts, and o0 as it ends.
  */
-static bool isp_trace_xy(int *x, int *y)
+static int isp_trace_x = -2, isp_trace_y = -1;     /* X is -1 for none */
+
+/* Once, before the first render's workers start. */
+static void isp_trace_init(void)
 {
-    static int trace_x = -2, trace_y = -1;
-
-    if (trace_x == -2) {
+    if (isp_trace_x == -2) {
         const char *env = g_getenv("PSP2_SGX_ISP_TRACE");
-        int tx = -1, ty = -1;
+        int x = -1, y = -1;
 
-        if (!env || sscanf(env, "%d,%d", &tx, &ty) != 2) {
-            tx = -1;
+        if (!env || sscanf(env, "%d,%d", &x, &y) != 2) {
+            x = -1;
         }
-        trace_y = ty;
-        trace_x = tx;
+        isp_trace_y = y;
+        isp_trace_x = x;
     }
-    *x = trace_x;
-    *y = trace_y;
-    return trace_x >= 0;
 }
 
-static bool isp_traced(const Isp *isp, unsigned px, unsigned py, unsigned k)
+static inline bool isp_traced(const Isp *isp, unsigned px, unsigned py, unsigned k)
 {
-    int x, y;
+    return unlikely(isp_trace_x >= 0) &&
+           isp->tx * (ISP_TILE / isp->sx) + px + (k & 1) == (unsigned)isp_trace_x &&
+           isp->ty * (ISP_TILE / isp->sy) + py + (k >> 1) == (unsigned)isp_trace_y;
+}
 
-    return isp_trace_xy(&x, &y) &&
-           isp->tx * (ISP_TILE / isp->sx) + px + (k & 1) == (unsigned)x &&
-           isp->ty * (ISP_TILE / isp->sy) + py + (k >> 1) == (unsigned)y;
+/*
+ * Quad pixel k's output words o, from an instance that ran to its end: those of the samples
+ * the object covers, or for an invalid instance the words it changed, which reach the pixel.
+ * Open: which samples an invalid instance's words reach in a multisampled tile (all
+ * of the pixel's here).
+ */
+static void isp_store(Isp *isp, unsigned px, unsigned py, unsigned k, unsigned covered,
+                      const uint32_t *o)
+{
+    const unsigned x = px + (k & 1), y = py + (k >> 1);
+
+    if (covered) {
+        for (unsigned i = 0; i < isp->sx * isp->sy; i++) {
+            if (covered & (1u << i)) {
+                memcpy(isp->o[isp_sample(isp, x, y, i)], o, sizeof(isp->o[0]));
+            }
+        }
+        return;
+    }
+    {
+        const unsigned first = isp_sample(isp, x, y, 0);
+
+        for (unsigned w = 0; w < ISP_OWORDS; w++) {
+            if (o[w] != isp->o[first][w]) {
+                for (unsigned i = 0; i < isp->sx * isp->sy; i++) {
+                    isp->o[isp_sample(isp, x, y, i)][w] = o[w];
+                }
+            }
+        }
+    }
+}
+
+/* The program a pixel task starts at doutu compiled, from the worker's cache; NULL for none. */
+static const SgxQuadProgram *isp_quad_program(Isp *isp, const uint32_t *doutu)
+{
+    const unsigned cbase = doutu[0] & 0xf;
+    const uint32_t pc = (doutu[0] >> 4) & 0xfffff;
+    IspQuadEntry *e = &isp->quad_cache->entry[((pc ^ cbase << 20) * 0x9e3779b1u) >> 28];
+
+    if (e->generation && e->cbase == cbase && e->pc == pc) {
+        if (e->generation == isp->generation) {
+            return e->program;
+        }
+        if (e->program && sgx_quad_current(isp->s, e->program, cbase, pc)) {
+            e->generation = isp->generation;
+            return e->program;
+        }
+    }
+    g_free(e->program);
+    *e = (IspQuadEntry){
+        .program = sgx_quad_compile(isp->s, cbase, pc),
+        .cbase = cbase, .pc = pc, .generation = isp->generation,
+    };
+    return e->program;
+}
+
+/*
+ * A quad whose program sgx_quad_compile() took: its instances run on the quad's registers
+ * instead of USSE threads, to the same effect.
+ */
+static bool isp_shade_quad(Isp *isp, IspQuad *q, const SgxQuadProgram *program,
+                           const SgxPixelInputs *pixel, const uint8_t covered[4],
+                           bool killed[4], unsigned pipe, uint32_t out[4][ISP_OWORDS])
+{
+    SgxQuadRegs *regs = &isp->quad_cache->regs;
+    uint32_t *words[4];
+    unsigned reach[3];
+    bool invalid[4];
+
+    sgx_quad_words(program, reach);
+    memset(regs->r, 0, reach[0] * 4 * sizeof(uint32_t));
+    if (reach[1] > ISP_OWORDS) {
+        memset(regs->o + ISP_OWORDS * 4, 0, (reach[1] - ISP_OWORDS) * 4 * sizeof(uint32_t));
+    }
+    memset(regs->pa, 0, reach[2] * 4 * sizeof(uint32_t));
+    memset(regs->fpi, 0, sizeof(regs->fpi));
+    for (unsigned k = 0; k < 4; k++) {
+        const unsigned sample = isp_sample(isp, q->px + (k & 1), q->py + (k >> 1), 0);
+
+        invalid[k] = !q->valid[k];
+        for (unsigned w = 0; w < ISP_OWORDS; w++) {
+            regs->o[w * 4 + k] = isp->o[sample][w];
+        }
+        words[k] = regs->pa + k;
+    }
+    if (!isp_attributes(isp, q, pixel, words, 4)) {
+        return false;
+    }
+    sgx_quad_run(program, regs, isp->s->pixel_sa[isp->owner][pipe], invalid);
+    /* What the four threads' start counts (sgx_new_thread) and the steps they take. */
+    isp->e->dispatched[isp->owner][pipe] += 4;
+    for (unsigned k = 0; k < 4; k++) {
+        uint32_t o[ISP_OWORDS];
+
+        for (unsigned w = 0; w < ISP_OWORDS; w++) {
+            o[w] = regs->o[w * 4 + k];
+        }
+        killed[k] = false;
+        isp_store(isp, q->px, q->py, k, covered[k], o);
+    }
+    return true;
 }
 
 static bool isp_shade(Isp *isp, uint32_t prim, unsigned px, unsigned py, const uint8_t covered[4],
@@ -1392,7 +1513,9 @@ static bool isp_shade(Isp *isp, uint32_t prim, unsigned px, unsigned py, const u
         .prim = prim, .px = px, .py = py, .core = isp->owner + 1,
         .sideband = SGX_PDSSB3_DM_PIXEL | pipe << SGX_PDSSB3_PIPE_SHIFT,
     };
-    SgxPixelInputs pixel = { .emit = isp_emit, .opaque = isp };
+    SgxPixelInputs pixel;
+    const IspPdsRun *run;
+    const SgxQuadProgram *program = NULL;
     uint64_t stops;
     bool failed[4] = { false };
 
@@ -1413,9 +1536,31 @@ static bool isp_shade(Isp *isp, uint32_t prim, unsigned px, unsigned py, const u
         q.y[k] = y / 16.0;
         isp_barycentric(isp, p, x, y, q.b[k]);
     }
+    run = isp_pixel_pds(isp, va, word >> 27, ir0, q.core, q.sideband);
+    if (run->ok && run->emitted && isp_quad_mode() != ISP_QUAD_OFF &&
+        likely(isp_trace_x < 0)) {
+        program = isp_quad_program(isp, run->pixel.doutu);
+        if (program && isp_quad_mode() == ISP_QUAD_ON) {
+            if (isp_shade_quad(isp, &q, program, &run->pixel, covered, killed, pipe, NULL)) {
+                return true;
+            }
+            isp_warn(isp, "pixel PDS program at %08x (draw %d) emitted no task", va,
+                     p->draw == ISP_DRAW_BG ? -1 : (int)p->draw);
+            isp->failed_quads++;
+            return false;
+        }
+        check = program && isp_shade_quad(isp, &q, program, &run->pixel, covered, killed, pipe,
+                                          check_o);
+    }
     isp->quad = &q;
     stops = e->usse_stops;
-    if (!isp_pixel_pds(isp, va, word >> 27, ir0, q.core, q.sideband, &pixel) || !q.emitted) {
+    if (run->ok && run->emitted) {
+        pixel = run->pixel;
+        pixel.emit = isp_emit;
+        pixel.opaque = isp;
+        isp_emit(isp, &pixel, NULL, pixel.doutu);
+    }
+    if (!run->ok || !q.emitted) {
         isp->quad = NULL;
         for (unsigned k = 0; k < 4; k++) {
             if (q.t[k] && q.t[k]->active) {
@@ -1500,41 +1645,8 @@ static bool isp_shade(Isp *isp, uint32_t prim, unsigned px, unsigned py, const u
                      e->usse_stop_why);
         }
         killed[k] = failed[k] || e->thread_killed[t - e->thread];
-        if (isp_traced(isp, px, py, k)) {
-            fprintf(stderr, "psp2.sgx isp trace: draw %d pixel %u o0 %08x%s\n",
-                    p->draw == ISP_DRAW_BG ? -1 : (int)p->draw, k, t->o[0],
-                    killed[k] ? " killed" : "");
-        }
-        if (killed[k]) {
-            continue;
-        }
-        if (covered[k]) {
-            for (unsigned i = 0; i < isp->sx * isp->sy; i++) {
-                if (covered[k] & (1u << i)) {
-                    memcpy(isp->o[isp_sample(isp, px + (k & 1), py + (k >> 1), i)], t->o,
-                           sizeof(isp->o[0]));
-                }
-            }
-            continue;
-        }
-        /*
-         * An invalid instance's output words are its pixel's too: the words it changed
-         * reach the pixel. DevKit probe: which samples they reach in a multisampled tile
-         * (all of the pixel's here).
-         */
-        {
-            const unsigned first = isp_sample(isp, px + (k & 1), py + (k >> 1), 0);
-            bool changed = false;
-
-            for (unsigned w = 0; w < ISP_OWORDS; w++) {
-                if (t->o[w] != isp->o[first][w]) {
-                    changed = true;
-                    for (unsigned i = 0; i < isp->sx * isp->sy; i++) {
-                        isp->o[isp_sample(isp, px + (k & 1), py + (k >> 1), i)][w] = t->o[w];
-                    }
-                }
-            }
-            isp->invalid_writes += changed;
+        if (!killed[k]) {
+            isp_store(isp, px, py, k, covered[k], t->o);
         }
     }
     return true;
@@ -1689,22 +1801,7 @@ static void isp_prim_tile(Isp *isp, uint32_t index)
     uint32_t *mark = isp->tag;
     unsigned hits = 0;
     IspRange range;
-    int trace_x, trace_y;
-    unsigned traced = UINT_MAX;
 
-    if (isp_trace_xy(&trace_x, &trace_y) && trace_x * 16 >= tile_x0 && trace_x * 16 < tile_x1 &&
-        trace_y * 16 >= tile_y0 && trace_y * 16 < tile_y1) {
-        const unsigned cx = (trace_x * 16 - tile_x0) / 16 * isp->sx;
-        const unsigned cy = (trace_y * 16 - tile_y0) / 16 * isp->sy;
-
-        if (cx >= isp->x0 && cx < isp->x1 && cy >= isp->y0 && cy < isp->y1) {
-            traced = cy * ISP_TILE + cx;
-            fprintf(stderr, "psp2.sgx isp trace: %u draws, prim %u draw %d pass %u bbox "
-                    "%.2f..%.2f, %.2f..%.2f ispa %08x\n", isp->scene->draw_count, index,
-                    p->draw == ISP_DRAW_BG ? -1 : (int)p->draw, pass, p->x0 / 16.0,
-                    p->x1 / 16.0, p->y0 / 16.0, p->y1 / 16.0, ispa);
-        }
-    }
     if (p->x1 < tile_x0 || p->x0 >= tile_x1 || p->y1 < tile_y0 || p->y0 >= tile_y1) {
         return;
     }
@@ -2269,6 +2366,7 @@ typedef struct IspWorker {
     SgxExec *exec;
     Isp *isp;                           /* this render's copy */
     GArray *writes;                     /* its writes, kept for the next render */
+    IspQuadCache *quad_cache;           /* its compiled pixel programs */
 } IspWorker;
 
 static struct {
@@ -2394,6 +2492,7 @@ static unsigned isp_pool_start(void)
             w->exec->worker = true;
             w->isp = g_new0(Isp, 1);
             w->writes = g_array_new(false, false, sizeof(SgxWrite));
+            w->quad_cache = g_new0(IspQuadCache, 1);
             qemu_sem_init(&w->go, 0);
             qemu_thread_create(&w->thread, name, isp_worker, w, QEMU_THREAD_DETACHED);
         }
@@ -2424,6 +2523,7 @@ static bool isp_render_tiles(Isp *isp)
         *w->isp = *isp;
         w->isp->e = e;
         w->isp->writes = w->writes;
+        w->isp->quad_cache = w->quad_cache;
         w->isp->render = &render;
         e->isp_executing = true;
         e->isp_directory = s->exec.isp_directory;
@@ -2460,6 +2560,8 @@ static bool isp_render_tiles(Isp *isp)
         isp->failed_quads += w->failed_quads;
         isp->steps += w->steps;
         isp->invalid_writes += w->invalid_writes;
+        isp->quad_checked += w->quad_checked;
+        isp->quad_differed += w->quad_differed;
         if (w->failed) {
             ok = false;
             isp->tx = w->tx;
@@ -2474,6 +2576,8 @@ static bool isp_render_tiles(Isp *isp)
     sgx_tex_shared_destroy(&render.textures);
     return ok;
 }
+
+static unsigned isp_generation;
 
 void sgx_isp_soft_tick(Psp2Sgx *s)
 {
@@ -2493,6 +2597,8 @@ void sgx_isp_soft_tick(Psp2Sgx *s)
     isp = g_new0(Isp, 1);
     isp->s = s;
     isp->e = &s->exec;
+    /* The compiled programs a worker keeps are checked again once in each render. */
+    isp->generation = ++isp_generation ? isp_generation : ++isp_generation;
     isp->vertices = g_array_new(false, false, sizeof(IspVertex));
     isp->prims = g_array_new(false, false, sizeof(IspPrim));
     /* The ISP's own context: not the TA's, which isp->ta keeps meanwhile. */
@@ -2558,10 +2664,6 @@ void sgx_isp_soft_tick(Psp2Sgx *s)
     }
     isp->bin_start = g_new0(uint32_t, isp->tiles_x * isp->tiles_y + 1);
     isp_bin(isp);
-    isp->t_setup = g_get_monotonic_time() - started;
-    isp_dump_draws(isp);
-    EVENTLOG(s, "render start exec=%08x/%08x software draws=%u prims=%u", s->regs[0xa5c / 4],
-             s->regs[0xa60 / 4], isp->scene->draw_count, isp->prims->len);
     failure = "tile";
     if (!isp_render_tiles(isp)) {
         goto done;
@@ -2586,20 +2688,6 @@ done:
                                     isp->tiles_y * (ISP_TILE / isp->sy));
         bool reclaimed;
 
-        if (PSP2_ENV_SET("PSP2_SGX_TIMING")) {
-            fprintf(stderr, "psp2.sgx software render %ux%u at %08x format %08x sideband %x "
-                    "draws=%u prims=%u quads=%" PRIu64
-                    " instances=%" PRIu64 " failed=%" PRIu64 " steps=%" PRIu64
-                    " invalid-writes=%" PRIu64 " setup=%.2f wake=%.2f busy=%.1f/%.1f/%.1f"
-                    " tail=%.2f land=%.2f %.1f ms\n",
-                    width, height, isp->packet[1], isp->packet[0], isp->packet_sideband,
-                    isp->scene->draw_count, isp->prims->len, isp->quads,
-                    isp->instances, isp->failed_quads, isp->steps, isp->invalid_writes,
-                    isp->t_setup / 1000.0, isp->t_wake / 1000.0, isp->t_busy_min / 1000.0,
-                    isp->t_busy_sum / 1000.0 / isp_pool.count, isp->t_busy_max / 1000.0,
-                    isp->t_tail / 1000.0, isp->t_land / 1000.0,
-                    (g_get_monotonic_time() - started) / 1000.0);
-        }
         s->exec.isp_executing = true;
         isp_diagnostics(isp, isp->packet[0], isp->packet[1] & ~3u,
                         ((isp->packet[2] & 0x3fff) + 1) * 2, width, height);
