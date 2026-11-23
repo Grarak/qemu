@@ -94,7 +94,8 @@ void psp2_add_lpddr(MemoryRegion *sysmem);
  * syscon_touch: the machine's syscon-touch front panel contact schedule, or NULL.
  */
 void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic, const char *syscon_nvs_path,
-                 const char *syscon_input, const char *syscon_touch, bool has_cp);
+                 const char *syscon_input, const char *syscon_touch, bool has_cp,
+                 bool sub_memory);
 /*
  * DevKit Communication Processor DIP switch area: CP clock, CP version and board ID,
  * ASLR seed, then the SceDIPSW words for switches 0x80-0xff.  Second Loader copies it
@@ -158,6 +159,11 @@ void psp2_usbip_pump(Psp2Usbip *u);
 void psp2_add_display(MemoryRegion *sysmem, qemu_irq *pic);
 /* DMAC0..DMAC5 and the DMAC5 key ring. */
 void psp2_add_dmacs(MemoryRegion *sysmem, qemu_irq *pic);
+/* I2S0..7, the SrcMix rate converters, SPDIF and the audio clock generator. */
+void psp2_add_audio(MemoryRegion *sysmem, qemu_irq *pic);
+int psp2_audio_dma_rate(hwaddr address);
+void psp2_dmac_audio_clock_changed(void);
+bool psp2_pervasive_srcmix_clocked(unsigned unit);
 
 /*
  * The Cmep ("F00D") MeP security processor, in psp2-cmep.c.  Off by default:

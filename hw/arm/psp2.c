@@ -432,7 +432,7 @@ static void psp2_init(MachineState *machine)
 
     psp2_add_secmon(sysmem);
     psp2_add_io(sysmem, pic, syscon_nvs_path, syscon_input, syscon_touch,
-                psp2_dtype == 0x0101);
+                psp2_dtype == 0x0101, !psp2_pch1000);
     psp2_add_udcs(sysmem, pic);
     if (usb_host || usb_ip) {
         unsigned ip_bus = usb_ip_bus ? usb_ip_bus : usb_bus;
@@ -466,6 +466,8 @@ static void psp2_init(MachineState *machine)
     /* With the CP board below, the board hosts the debug SDIO cards. */
     psp2_add_debug_sdio(sysmem, pic, drive_get(IF_SD, 0, 3) != NULL, debug_sdio);
     psp2_add_dmacs(sysmem, pic);
+    /* After the DMACs: SceAudio's samples reach the mixer as DMAC4 writes. */
+    psp2_add_audio(sysmem, pic);
     psp2_add_display(sysmem, pic);
     psp2_add_sgx(sysmem, pic);
     /*

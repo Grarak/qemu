@@ -1657,8 +1657,9 @@ static void psp2_add_syscon(Psp2Spi *spi, Psp2Gpio *gpio, const char *nvs_path,
  * The Mailbox block, +0x6000, is the ARM side of the Venezia RPC: +0x110 + slot*4 is the doorbell the ARM writes 0x12345678 to,
  * +0x010 + slot*4 is the reply status it reads and writes back to clear, and slot n raises
  * INTID 0x50 + n. Storing the words is enough for the ARM half - SceCodecEngineWrapper rings
- * the doorbell exactly once per boot - but nothing wakes the MPEs to answer it yet, so
- * SceAvcodec's module_start never returns. See the plan.
+ * the doorbell exactly once per boot - but nothing wakes the MPEs to answer it yet, so no
+ * media decode runs. SceAvcodec's module_start itself returns (uart.log: "Starting...  OK").
+ * See the plan.
  */
 #define PSP2_PERVASIVE_BASE     0xE3100000
 #define PSP2_PERVASIVE_SIZE     0x10000
@@ -1702,6 +1703,7 @@ typedef struct Psp2Pervasive {
     MemoryRegion iomem;
     MemoryRegion iomem2;
     MemoryRegion baseclk;
+    uint32_t revision;
     uint32_t regs[PSP2_PERVASIVE_SIZE / 4];
     uint32_t usb_ready;
     uint32_t usb_irq_status;
@@ -1967,7 +1969,7 @@ static uint64_t psp2_pervasive_read(void *opaque, hwaddr addr, unsigned size)
 
 
     switch (addr) {
-    case 0x0000: return PSP2_PERVASIVE_REVISION;
+    case 0x0000: return p->revision;
     case 0x0004: return 0;
     default:     return p->regs[addr / 4];
     }
@@ -2011,6 +2013,7 @@ static void psp2_mailbox_update(Psp2Pervasive *p)
 static void psp2_pervasive_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
 {
     Psp2Pervasive *p = opaque;
+    uint32_t previous = p->regs[addr / 4];
 
     /*
      * Sony's secure ARM firmware writes bit 0 to +0x54/+0x58/+0x5c/+0x60,
@@ -2092,6 +2095,19 @@ static void psp2_pervasive_write(void *opaque, hwaddr addr, uint64_t value, unsi
     }
     if (addr == PSP2_MSIF_RESET || addr == PSP2_MSIF_GATE) {
         psp2_msif_pervasive_update(p);
+    }
+    if (((addr >= PSP2_PERVASIVE_SRCMIX_RESET &&
+          addr < PSP2_PERVASIVE_SRCMIX_RESET + 12) ||
+         (addr >= PSP2_PERVASIVE_SRCMIX_GATE &&
+          addr < PSP2_PERVASIVE_SRCMIX_GATE + 12)) &&
+        ((previous ^ value) & 1)) {
+        unsigned unit = ((addr & 0xfff) - 0xe0) / 4;
+
+        psp2_dmac_audio_clock_changed();
+        trace_psp2_srcmix_domain(unit,
+            p->regs[(PSP2_PERVASIVE_SRCMIX_GATE + 4 * unit) / 4] & 1,
+            p->regs[(PSP2_PERVASIVE_SRCMIX_RESET + 4 * unit) / 4] & 1,
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     }
     if (addr == PSP2_MSIF_DEVNULL_GATE) {
         psp2_msif_devnull_pervasive_update(p);
@@ -2214,7 +2230,8 @@ static const VMStateDescription vmstate_psp2_pervasive = {
     }
 };
 
-static void psp2_add_pervasive(MemoryRegion *sysmem, qemu_irq *pic)
+static void psp2_add_pervasive(MemoryRegion *sysmem, qemu_irq *pic,
+                              bool sub_memory)
 {
     Psp2Pervasive *p = g_new0(Psp2Pervasive, 1);
     unsigned i;
@@ -2224,6 +2241,7 @@ static void psp2_add_pervasive(MemoryRegion *sysmem, qemu_irq *pic)
     static const unsigned usb_vbus_intid[PSP2_USB_PORTS] = { 0xbf, 0xa5, 0xab };
 
     psp2_pervasive = p;
+    p->revision = PSP2_PERVASIVE_REVISION | (sub_memory ? 0 : 0x80000000u);
 
     for (i = 0; i < PSP2_USB_PORTS; i++) {
         p->usb_irq[i] = PSP2_IRQ(pic, usb_intid[i]);
@@ -2231,6 +2249,7 @@ static void psp2_add_pervasive(MemoryRegion *sysmem, qemu_irq *pic)
     }
     qemu_register_reset(psp2_usb_phy_reset, p);
     qemu_register_reset(psp2_vnzwin_reset, p);
+    qemu_register_reset(psp2_pervasive_audio_reset, p);
     vmstate_register(NULL, 0, &vmstate_psp2_pervasive, p);
 
     for (i = 0; i < PSP2_MAILBOX_SLOTS; i++) {
@@ -2288,7 +2307,10 @@ static void psp2_add_pervasive(MemoryRegion *sysmem, qemu_irq *pic)
 #define PSP2_I2C_UNITS      2
 #define PSP2_I2C_FIFO       64
 #define PSP2_I2C_READ       0x10        /* +0x14 bit 4: device to host */
+#define PSP2_I2C_CODEC      0x1a        /* 0x34 >> 1, WM1803E/WM8962-like */
 #define PSP2_I2C_CLOCKGEN   0x69        /* 0xD2 >> 1 */
+#define PSP2_CODEC_REGS     0x10000
+#define PSP2_CODEC_WSEQ_STATUS 0x005d
 
 /* +0x14 commands, and the +0x28 status each one completes with. */
 #define PSP2_I2C_CMD_DATA   2
@@ -2311,6 +2333,8 @@ typedef struct Psp2I2c {
     int rx_head, rx_count;
     uint8_t reg_index[128];         /* register pointer latched per 7-bit address */
     uint8_t clockgen[256];
+    uint16_t codec_index;
+    uint16_t codec[PSP2_CODEC_REGS];
 } Psp2I2c;
 
 /* The register file of the device at `addr`, or NULL if nothing is there. */
@@ -2323,14 +2347,60 @@ static uint8_t *psp2_i2c_device(Psp2I2c *b, uint8_t addr)
     return NULL;
 }
 
+/*
+ * The WM1803E uses the WM8962-style two-byte register address and two-byte,
+ * big-endian value protocol.  Register 0x5d is the write-sequencer status;
+ * bit 0 is hardware-owned and clears when a sequence finishes.  Audio only
+ * polls for completion, so sequences complete immediately in this functional
+ * model while the ordinary register file remains stateful.
+ */
+static void psp2_i2c_codec_data(Psp2I2c *b, uint32_t cmd, uint32_t n)
+{
+    uint32_t i;
+
+    if (cmd & PSP2_I2C_READ) {
+        b->rx_head = b->rx_count = 0;
+        for (i = 0; i < n; i++) {
+            uint16_t reg = b->codec_index + i / 2;
+            uint16_t value = b->codec[reg];
+
+            if (reg == PSP2_CODEC_WSEQ_STATUS) {
+                value &= ~1;       /* WSEQ_BUSY */
+            }
+            b->rx[b->rx_count++] = i & 1 ? value & 0xff : value >> 8;
+        }
+        b->codec_index += (n + 1) / 2;
+    } else if (n >= 2 && b->tx_count >= 2) {
+        b->codec_index = b->tx[0] << 8 | b->tx[1];
+        for (i = 2; i + 1 < n && i + 1 < (uint32_t)b->tx_count; i += 2) {
+            uint16_t reg = b->codec_index++;
+
+            if (reg != PSP2_CODEC_WSEQ_STATUS) {
+                b->codec[reg] = b->tx[i] << 8 | b->tx[i + 1];
+            }
+        }
+    }
+    b->tx_count = 0;
+}
+
 /* One data phase: the byte count and direction come from the command word. */
 static void psp2_i2c_data(Psp2I2c *b, uint32_t cmd)
 {
     uint8_t addr = b->regs[0x10 / 4] & 0x7f;    /* the driver writes the 7-bit address */
     uint32_t n = MIN((cmd >> 8) & 0x1ff, PSP2_I2C_FIFO);
-    uint8_t *dev = psp2_i2c_device(b, addr);
+    uint8_t *dev;
     uint8_t *idx = &b->reg_index[addr];
     uint32_t i;
+
+    if (b->bus == 0 && addr == PSP2_I2C_CODEC) {
+        psp2_i2c_codec_data(b, cmd, n);
+        qemu_log_mask(LOG_UNIMP,
+                      "psp2.i2c%d: codec %s %u byte(s) at reg 0x%04x\n",
+                      b->bus, (cmd & PSP2_I2C_READ) ? "read" : "write", n,
+                      b->codec_index);
+        return;
+    }
+    dev = psp2_i2c_device(b, addr);
 
     if (cmd & PSP2_I2C_READ) {
         b->rx_head = b->rx_count = 0;
@@ -2457,7 +2527,7 @@ static int psp2_i2c_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_psp2_i2c = {
     .name = "psp2.i2c",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = psp2_i2c_post_load,
     .fields = (const VMStateField[]) {
@@ -2469,6 +2539,8 @@ static const VMStateDescription vmstate_psp2_i2c = {
         VMSTATE_INT32(rx_count, Psp2I2c),
         VMSTATE_UINT8_ARRAY(reg_index, Psp2I2c, 128),
         VMSTATE_UINT8_ARRAY(clockgen, Psp2I2c, 256),
+        VMSTATE_UINT16_V(codec_index, Psp2I2c, 2),
+        VMSTATE_UINT16_ARRAY_V(codec, Psp2I2c, PSP2_CODEC_REGS, 2),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -2487,13 +2559,17 @@ static void psp2_add_i2c(MemoryRegion *sysmem, int unit, qemu_irq *pic)
      * spread-spectrum support, so 0x2f is the lowest value that satisfies both.
      */
     b->clockgen[0x80] = 0x2f;
+    /* WM8962-compatible reset value: customer id 0, chip revision 2. */
+    b->codec[0x01] = 0x049f;
+    b->codec[PSP2_CODEC_WSEQ_STATUS] = 0;
     vmstate_register(NULL, unit, &vmstate_psp2_i2c, b);
     memory_region_init_io(&b->iomem, NULL, &psp2_i2c_ops, b, name, 0x10000);
     memory_region_add_subregion_overlap(sysmem, PSP2_I2C_BASE + unit * 0x10000, &b->iomem, 1);
 }
 
 void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic, const char *syscon_nvs_path,
-                 const char *syscon_input, const char *syscon_touch, bool has_cp)
+                 const char *syscon_input, const char *syscon_touch, bool has_cp,
+                 bool sub_memory)
 {
     static const int gpio0_irqs[PSP2_GPIO_GATES] = { 248, 249, 250, 251, 252 };
     static const int gpio1_irqs[PSP2_GPIO_GATES] = { 253, 254, 49, 50, 51 };
@@ -2511,7 +2587,7 @@ void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic, const char *syscon_nvs_pat
     psp2_gpio0 = gpio0;
     psp2_add_gpio(sysmem, 1, PSP2_GPIO1_BASE, pic, gpio1_irqs);
     psp2_add_syscon(spi[0], gpio0, syscon_nvs_path, syscon_input, syscon_touch, has_cp);
-    psp2_add_pervasive(sysmem, pic);
+    psp2_add_pervasive(sysmem, pic, sub_memory);
 }
 
 static void psp2_io_register_types(void)

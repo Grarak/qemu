@@ -38,6 +38,7 @@
 #include "crypto/hash.h"
 #include "crypto/hmac.h"
 #include "psp2.h"
+#include "trace.h"
 
 /* --------------------------------------------------------------------------------------
  * DMA controllers (register, tag and command layout from the PS Vita developer wiki, "DMAC",
@@ -122,6 +123,19 @@ typedef struct Psp2DmacChan {
     uint32_t intr_status;
     bool busy;
     bool want_irq;
+    bool audio_pending;
+    bool audio_servicing;
+    bool streamed;
+    bool chaining;
+    uint32_t chain_ref;
+    uint32_t chain_hops;
+    uint32_t audio_src;
+    uint32_t audio_dst;
+    uint32_t audio_length;
+    uint32_t audio_offset;
+    uint32_t audio_rate;
+    uint64_t audio_phase;
+    int64_t audio_last_ns;
     QCryptoHash *hash;          /* between a HASH_INIT and its HASH_RESULT */
 } Psp2DmacChan;
 
@@ -135,6 +149,10 @@ struct Psp2Dmac {
     Psp2DmacChan ch[PSP2_DMAC_MAX_CHAN];
     uint32_t misc[0x1000 / 4];      /* gates, bus error registers, external keys */
 };
+
+static Psp2Dmac *psp2_dmacs[7];
+static void psp2_dmac_audio_tick(Psp2DmacChan *channel);
+static void psp2_dmac_run_chain(Psp2DmacChan *channel, uint32_t ref);
 
 /*
  * The key for this command: either the external key register of the channel or a key ring slot.
@@ -408,6 +426,10 @@ static void psp2_dmac_done(void *opaque)
 {
     Psp2DmacChan *c = opaque;
 
+    if (c->audio_pending) {
+        psp2_dmac_audio_tick(c);
+        return;
+    }
     c->busy = false;
     if (c->want_irq) {
         c->intr_status |= PSP2_DMAC_STAT_COMPLETE;
@@ -543,7 +565,177 @@ static void psp2_dmac_complete(Psp2DmacChan *c, bool want_irq)
 {
     c->busy = true;
     c->want_irq = want_irq;
-    timer_mod(c->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + PSP2_DMAC_BUSY_NS);
+    if (c->streamed) {
+        psp2_dmac_done(c);
+        return;
+    }
+    timer_mod(c->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              PSP2_DMAC_BUSY_NS);
+}
+
+static int psp2_dmac_audio_rate(uint32_t source, uint32_t destination)
+{
+    int source_rate = psp2_audio_dma_rate(source);
+    int destination_rate = psp2_audio_dma_rate(destination);
+
+    if (source_rate < 0) {
+        return destination_rate;
+    }
+    if (destination_rate < 0) {
+        return source_rate;
+    }
+    return MIN(source_rate, destination_rate);
+}
+
+static void psp2_dmac_audio_schedule(Psp2DmacChan *channel)
+{
+    channel->audio_rate = psp2_dmac_audio_rate(channel->audio_src,
+                                             channel->audio_dst);
+    if (channel->audio_rate) {
+        uint64_t delay = DIV_ROUND_UP(
+            NANOSECONDS_PER_SECOND - channel->audio_phase, channel->audio_rate);
+
+        timer_mod(channel->done, channel->audio_last_ns + delay);
+    } else {
+        timer_del(channel->done);
+    }
+}
+
+static void psp2_dmac_audio_trace(Psp2DmacChan *channel, const char *event)
+{
+    trace_psp2_dmac_audio_transfer(channel->dmac->name, channel->index, event,
+                                   channel->audio_src, channel->audio_dst,
+                                   channel->audio_length & 0x00ffffff,
+                                   channel->audio_offset, channel->audio_rate,
+                                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+}
+
+static void psp2_dmac_audio_tick(Psp2DmacChan *channel)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint64_t elapsed = MAX(now - channel->audio_last_ns, 0);
+    uint64_t frames = muldiv64(elapsed, channel->audio_rate,
+                               NANOSECONDS_PER_SECOND);
+    uint64_t phase = channel->audio_phase +
+        ((elapsed % NANOSECONDS_PER_SECOND) * channel->audio_rate) %
+        NANOSECONDS_PER_SECOND;
+    uint32_t length = channel->audio_length & 0x00ffffff;
+    uint32_t source_mod = psp2_dmac_mod_size(
+        (channel->audio_length >> 24) & 0xf);
+    uint32_t destination_mod = psp2_dmac_mod_size(channel->audio_length >> 28);
+
+    channel->audio_servicing = true;
+    frames += phase / NANOSECONDS_PER_SECOND;
+    channel->audio_phase = phase % NANOSECONDS_PER_SECOND;
+    channel->audio_last_ns = now;
+    while (frames && channel->audio_offset < length) {
+        uint32_t end = MIN(channel->audio_offset + 4, length);
+
+        frames--;
+        while (channel->audio_offset < end) {
+            uint8_t bytes[4];
+            uint32_t count = end - channel->audio_offset;
+            hwaddr source = psp2_dmac_mod_addr(
+                channel->audio_src, channel->audio_offset, source_mod);
+            hwaddr destination = psp2_dmac_mod_addr(channel->audio_dst,
+                                                   channel->audio_offset,
+                                                   destination_mod);
+
+            if ((source_mod &&
+                 (source & (source_mod - 1)) + count > source_mod) ||
+                (destination_mod && (destination & (destination_mod - 1)) +
+                 count > destination_mod)) {
+                count = 1;
+            }
+            address_space_read(&address_space_memory, source,
+                               MEMTXATTRS_UNSPECIFIED, bytes, count);
+            address_space_write(&address_space_memory, destination,
+                                MEMTXATTRS_UNSPECIFIED, bytes, count);
+            channel->audio_offset += count;
+        }
+    }
+    if (channel->audio_offset == length) {
+        psp2_dmac_audio_trace(channel, "complete");
+        timer_del(channel->done);
+        channel->audio_pending = false;
+        channel->audio_servicing = false;
+        if (channel->chaining) {
+            psp2_dmac_run_chain(channel, channel->chain_ref);
+        } else {
+            psp2_dmac_complete(channel, channel->want_irq);
+        }
+        return;
+    }
+    psp2_dmac_audio_schedule(channel);
+    channel->audio_servicing = false;
+}
+
+void psp2_dmac_audio_clock_changed(void)
+{
+    for (unsigned unit = 0; unit < ARRAY_SIZE(psp2_dmacs); unit++) {
+        Psp2Dmac *controller = psp2_dmacs[unit];
+
+        if (!controller) {
+            continue;
+        }
+        for (unsigned index = 0; index < controller->nchan; index++) {
+            Psp2DmacChan *channel = &controller->ch[index];
+
+            if (channel->audio_pending && !channel->audio_servicing) {
+                psp2_dmac_audio_tick(channel);
+            }
+        }
+    }
+}
+
+static bool psp2_dmac_dispatch(Psp2DmacChan *channel, uint32_t source,
+                               uint32_t destination, uint32_t length,
+                               uint32_t command, uint32_t keyslot,
+                               uint32_t context)
+{
+    if ((command & (PSP2_DMAC_CMD_OP | PSP2_DMAC_CMD_KEYRING_DST)) ==
+        PSP2_DMAC_OP_COPY && (length & 0x00ffffff) &&
+        psp2_dmac_audio_rate(source, destination) >= 0) {
+        channel->busy = true;
+        channel->audio_pending = true;
+        channel->streamed = true;
+        channel->audio_src = source;
+        channel->audio_dst = destination;
+        channel->audio_length = length;
+        channel->audio_offset = 0;
+        channel->audio_phase = 0;
+        channel->audio_last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        channel->want_irq |= (command & PSP2_DMAC_CMD_INTR) != 0;
+        psp2_dmac_audio_schedule(channel);
+        psp2_dmac_audio_trace(channel, "start");
+        return true;
+    }
+    channel->want_irq |= psp2_dmac_exec(channel, source, destination, length,
+                                       command, keyslot, context);
+    return false;
+}
+
+static void psp2_dmac_cancel(Psp2DmacChan *channel)
+{
+    if (channel->audio_pending) {
+        psp2_dmac_audio_trace(channel, "cancel");
+    }
+    timer_del(channel->done);
+    channel->busy = false;
+    channel->want_irq = false;
+    channel->audio_pending = false;
+    channel->audio_servicing = false;
+    channel->streamed = false;
+    channel->chaining = false;
+    channel->chain_ref = 0;
+    channel->chain_hops = 0;
+    channel->audio_src = 0;
+    channel->audio_dst = 0;
+    channel->audio_length = 0;
+    channel->audio_offset = 0;
+    channel->audio_rate = 0;
+    channel->audio_phase = 0;
+    channel->audio_last_ns = 0;
 }
 
 /*
@@ -553,11 +745,8 @@ static void psp2_dmac_complete(Psp2DmacChan *c, bool want_irq)
  */
 static void psp2_dmac_run_chain(Psp2DmacChan *c, uint32_t ref)
 {
-    bool want_irq = false;
-    int hops = 0;
 
-
-    while (ref && ref != PSP2_DMAC_TAG_END && hops++ < 256) {
+    while (ref && ref != PSP2_DMAC_TAG_END && c->chain_hops++ < 256) {
         hwaddr tag = ref & ~3u;
         uint32_t src = ldl_le_phys(&address_space_memory, tag + 0x00);
         uint32_t dst = ldl_le_phys(&address_space_memory, tag + 0x04);
@@ -565,12 +754,15 @@ static void psp2_dmac_run_chain(Psp2DmacChan *c, uint32_t ref)
         uint32_t cmd = ldl_le_phys(&address_space_memory, tag + 0x0c);
 
         c->regs[0x4c / 4] = ref;        /* the tag being executed, read by the driver's ISR */
-        want_irq |= psp2_dmac_exec(c, src, dst, len, cmd,
-                                   ldl_le_phys(&address_space_memory, tag + 0x10),
-                                   ldl_le_phys(&address_space_memory, tag + 0x14));
-        ref = ldl_le_phys(&address_space_memory, tag + 0x1c);
+        c->chain_ref = ldl_le_phys(&address_space_memory, tag + 0x1c);
+        if (psp2_dmac_dispatch(c, src, dst, len, cmd,
+                              ldl_le_phys(&address_space_memory, tag + 0x10),
+                              ldl_le_phys(&address_space_memory, tag + 0x14))) {
+            return;
+        }
+        ref = c->chain_ref;
     }
-    psp2_dmac_complete(c, want_irq);
+    psp2_dmac_complete(c, c->want_irq);
 }
 
 static uint64_t psp2_dmac_read(void *opaque, hwaddr addr, unsigned size)
@@ -615,16 +807,30 @@ static void psp2_dmac_write(void *opaque, hwaddr addr, uint64_t value, unsigned 
         switch (off) {
         case 0x1c:                      /* control: bit 0 starts a one-shot transfer */
             c->regs[off / 4] = value;
+            if (!(value & 1) && c->busy) {
+                /*
+                 * Stop.  SceKernelDmacMgr writes 0 and spins on busy (+0x24
+                 * bit 0) with interrupts off, then expects no completion in
+                 * +0x28 (0x81000000, 0x81000058).  A transfer paced by an
+                 * audio FIFO is still running at this point, so it ends here.
+                 */
+                psp2_dmac_cancel(c);
+                return;
+            }
             if (value & 1) {
-                bool irq = psp2_dmac_exec(c, c->regs[0x00 / 4], c->regs[0x04 / 4],
-                                          c->regs[0x08 / 4], c->regs[0x0c / 4],
-                                          c->regs[0x10 / 4], c->regs[0x14 / 4]);
+                psp2_dmac_cancel(c);
                 c->regs[0x4c / 4] = 0;
-                psp2_dmac_complete(c, irq);
+                if (!psp2_dmac_dispatch(c, c->regs[0x00 / 4], c->regs[0x04 / 4],
+                                       c->regs[0x08 / 4], c->regs[0x0c / 4],
+                                       c->regs[0x10 / 4], c->regs[0x14 / 4])) {
+                    psp2_dmac_complete(c, c->want_irq);
+                }
             }
             return;
         case 0x20:                      /* chain start: the physical address of the first tag */
             c->regs[off / 4] = value;
+            psp2_dmac_cancel(c);
+            c->chaining = true;
             psp2_dmac_run_chain(c, value);
             return;
         case 0x24:                      /* status: writing back clears the error bits */
@@ -679,22 +885,42 @@ static int psp2_dmac_post_load(void *opaque, int version_id)
 
     /* A saved state never holds an open hash (see pre_save), so drop a live one. */
     for (int i = 0; i < d->nchan; i++) {
+        if (d->ch[i].audio_pending &&
+            (!d->ch[i].busy ||
+             d->ch[i].audio_offset >= (d->ch[i].audio_length & 0x00ffffff) ||
+             d->ch[i].audio_phase >= NANOSECONDS_PER_SECOND)) {
+            return -EINVAL;
+        }
+        d->ch[i].audio_servicing = false;
         qcrypto_hash_free(d->ch[i].hash);
         d->ch[i].hash = NULL;
+        psp2_dmac_update_irq(&d->ch[i]);
     }
     return 0;
 }
 
 static const VMStateDescription vmstate_psp2_dmac_chan = {
     .name = "psp2.dmac-channel",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Psp2DmacChan, PSP2_DMAC_CH_SIZE / 4),
         VMSTATE_UINT32(intr_status, Psp2DmacChan),
         VMSTATE_BOOL(busy, Psp2DmacChan),
         VMSTATE_BOOL(want_irq, Psp2DmacChan),
         VMSTATE_TIMER_PTR(done, Psp2DmacChan),
+        VMSTATE_BOOL(audio_pending, Psp2DmacChan),
+        VMSTATE_BOOL(streamed, Psp2DmacChan),
+        VMSTATE_BOOL(chaining, Psp2DmacChan),
+        VMSTATE_UINT32(chain_ref, Psp2DmacChan),
+        VMSTATE_UINT32(chain_hops, Psp2DmacChan),
+        VMSTATE_UINT32(audio_src, Psp2DmacChan),
+        VMSTATE_UINT32(audio_dst, Psp2DmacChan),
+        VMSTATE_UINT32(audio_length, Psp2DmacChan),
+        VMSTATE_UINT32(audio_offset, Psp2DmacChan),
+        VMSTATE_UINT32(audio_rate, Psp2DmacChan),
+        VMSTATE_UINT64(audio_phase, Psp2DmacChan),
+        VMSTATE_INT64(audio_last_ns, Psp2DmacChan),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -702,8 +928,8 @@ static const VMStateDescription vmstate_psp2_dmac_chan = {
 /* Only the channels a controller has carry a completion timer, so nchan of them. */
 static const VMStateDescription vmstate_psp2_dmac = {
     .name = "psp2.dmac",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .pre_save = psp2_dmac_pre_save,
     .post_load = psp2_dmac_post_load,
     .fields = (const VMStateField[]) {
@@ -713,6 +939,23 @@ static const VMStateDescription vmstate_psp2_dmac = {
         VMSTATE_END_OF_LIST()
     }
 };
+
+static void psp2_dmac_reset(void *opaque)
+{
+    Psp2Dmac *controller = opaque;
+
+    memset(controller->misc, 0, sizeof(controller->misc));
+    for (unsigned index = 0; index < controller->nchan; index++) {
+        Psp2DmacChan *channel = &controller->ch[index];
+
+        psp2_dmac_cancel(channel);
+        memset(channel->regs, 0, sizeof(channel->regs));
+        channel->intr_status = 0;
+        qcrypto_hash_free(channel->hash);
+        channel->hash = NULL;
+        psp2_dmac_update_irq(channel);
+    }
+}
 
 static void psp2_add_dmac(MemoryRegion *sysmem, const char *name, int unit, hwaddr base,
                           qemu_irq *pic, int first_irq, int nchan, int chan_per_irq,
@@ -725,6 +968,7 @@ static void psp2_add_dmac(MemoryRegion *sysmem, const char *name, int unit, hwad
     d->nchan = nchan;
     d->chan_per_irq = chan_per_irq;
     d->crypto = crypto;
+    psp2_dmacs[unit] = d;
     for (i = 0; i < nchan / chan_per_irq; i++) {
         d->irq[i] = pic[first_irq + i - GIC_INTERNAL];
     }
@@ -736,6 +980,7 @@ static void psp2_add_dmac(MemoryRegion *sysmem, const char *name, int unit, hwad
     memory_region_init_io(&d->iomem, NULL, &psp2_dmac_ops, d, name, 0x1000);
     memory_region_add_subregion_overlap(sysmem, base, &d->iomem, 1);
     vmstate_register(NULL, unit, &vmstate_psp2_dmac, d);
+    qemu_register_reset(psp2_dmac_reset, d);
 }
 
 /*

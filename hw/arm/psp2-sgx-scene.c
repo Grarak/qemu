@@ -1365,7 +1365,7 @@ static bool sgx_scene_reclaim(Psp2Sgx *s, SgxScene *scene, const char **failure)
      * from and the 3D deallocates into; they do not name a scene. The microkernel can load a
      * scene's pool for 3D into the other slot than the TA allocated it from: it wrote 0x4 (ALLOC
      * 1, DALLOC 0) at A 0x0fc0 and loaded the 3D free list of a scene the TA had allocated with
-     * ALLOC 1. The pool and page link checks below tie the scene
+     * ALLOC 1, observed in a boot. The pool and page link checks below tie the scene
      * to the loaded list instead.
      */
     *failure = "3D context";
