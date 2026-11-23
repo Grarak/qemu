@@ -34,6 +34,16 @@ void sgx_tex_setup(SgxTexture *t)
     t->bias = ((int)((t->words[0] >> 21) & 63) - 31) / 8.0f;
 }
 
+/* n / 255.0f for each byte n, the same quotients as dividing. */
+static float tex_unorm8[256];
+
+static void __attribute__((constructor)) tex_unorm8_init(void)
+{
+    for (unsigned n = 0; n < 256; n++) {
+        tex_unorm8[n] = n / 255.0f;
+    }
+}
+
 /* A texel of a decoded level as floats; a depth-stencil texture reads (depth, stencil, 0, 1). */
 static void tex_texel(const SgxTexture *t, unsigned face, unsigned level, unsigned x,
                       unsigned y, float rgba[4])
@@ -53,7 +63,7 @@ static void tex_texel(const SgxTexture *t, unsigned face, unsigned level, unsign
         }
     } else {
         for (unsigned k = 0; k < 4; k++) {
-            rgba[k] = p[k] / 255.0f;
+            rgba[k] = tex_unorm8[p[k]];
         }
     }
 }
@@ -65,6 +75,9 @@ static void tex_texel(const SgxTexture *t, unsigned face, unsigned level, unsign
  */
 static unsigned tex_address(int64_t position, unsigned size, unsigned mode)
 {
+    if (mode == SGX_TEXTURE_ADDR_REPEAT && !(size & (size - 1))) {
+        return position & (size - 1);           /* the same as below, two's complement */
+    }
     if (mode == SGX_TEXTURE_ADDR_REPEAT) {
         int64_t wrapped = position % (int64_t)size;
 

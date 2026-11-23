@@ -26,40 +26,51 @@ static const uint16_t sgx_service_pixel_reg[4] = {
  * every core (program A 0x3d7), so a render's end-of-tile tasks
  * have to reach them.
  */
+void sgx_service_count(Psp2Sgx *s, unsigned core, unsigned pipe, unsigned dm, unsigned n)
+{
+    const uint16_t *reg = dm == SGX_PDSSB3_DM_PIXEL ? sgx_service_pixel_reg :
+                                                      sgx_service_event_reg;
+    uint32_t *service = &s->regs[(SGX_CORE_BANK(core - 1) + reg[pipe]) / 4];
+    uint32_t old = qatomic_read(service), seen;
+
+    /* Atomic: the device's queue refreshes EMPTY meanwhile (sgx_service_refresh). */
+    while ((seen = qatomic_cmpxchg(service, old, ((old + n) & SGX_SERV_EVENT_COUNT) |
+                                                 (old & ~SGX_SERV_EVENT_COUNT))) != old) {
+        old = seen;
+    }
+    if (core == 1) {
+        qatomic_set(&s->regs[reg[pipe] / 4], qatomic_read(service));
+    }
+}
+
 static SgxThread *sgx_new_thread(Psp2Sgx *s, unsigned core, unsigned pipe, unsigned dm)
 {
+    SgxExec *e = sgx_exec(s);
+
     for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
-        if (!s->thread[n].active) {
-            SgxThread *t = &s->thread[n];
+        if (!e->thread[n].active) {
+            SgxThread *t = &e->thread[n];
 
             memset(t, 0, sizeof(*t));
             t->active = 1;
             t->next_phase = -1;
-            t->id = ++s->next_id;
-            s->thread_core[n] = 0;
-            s->thread_pipe[n] = 0;
-            s->thread_dm[n] = dm;
-            s->thread_pa_is_sa[n] = 0;
+            t->id = ++e->next_id;
+            e->thread_core[n] = 0;
+            e->thread_pipe[n] = 0;
+            e->thread_dm[n] = dm;
+            e->thread_pa_is_sa[n] = 0;
             if (core && core <= SGX_NCORES) {
-                uint32_t bank = SGX_CORE_BANK(core - 1);
-                const uint16_t *reg = dm == SGX_PDSSB3_DM_PIXEL ?
-                                      sgx_service_pixel_reg : sgx_service_event_reg;
-
-                s->thread_core[n] = core;
-                s->thread_pipe[n] = pipe;
-                uint32_t *service = &s->regs[(bank + reg[pipe]) / 4];
+                e->thread_core[n] = core;
+                e->thread_pipe[n] = pipe;
                 /* COUNT is a wrapping dispatch counter.  The host recovery
                  * timer reads it to prove that EDM timer tasks are being
                  * scheduled; EMPTY independently describes live occupancy. */
-                *service = ((*service + 1) & SGX_SERV_EVENT_COUNT) |
-                           (*service & SGX_SERV_EVENT_EMPTY);
-                if (core == 1) {
-                    s->regs[reg[pipe] / 4] = *service;
+                if (e->worker) {
+                    e->dispatched[core - 1][pipe]++;
+                } else {
+                    sgx_service_count(s, core, pipe, dm, 1);
+                    sgx_dm_slot_change(s, n, core, pipe);
                 }
-                TRACE(s, "SGX      %s service core %u pipe %u dispatched count=%u\n",
-                      dm == SGX_PDSSB3_DM_PIXEL ? "pixel" : "event",
-                      core - 1, pipe, *service & SGX_SERV_EVENT_COUNT);
-                sgx_dm_slot_update_pipe(s, core, pipe);
             }
             return t;
         }
@@ -71,6 +82,7 @@ static SgxThread *sgx_new_thread(Psp2Sgx *s, unsigned core, unsigned pipe, unsig
 SgxThread *sgx_start_thread(Psp2Sgx *s, unsigned core, uint32_t sideband, const uint32_t *doutu,
                             uint32_t monitor, const uint32_t *pa)
 {
+    SgxExec *e = sgx_exec(s);
     SgxThread *t = sgx_new_thread(s, core, SGX_PDSSB3_PIPE(sideband), SGX_PDSSB3_DM(sideband));
 
     if (!t) {
@@ -79,11 +91,11 @@ SgxThread *sgx_start_thread(Psp2Sgx *s, unsigned core, uint32_t sideband, const 
     t->cbase = doutu[0] & 0xf;
     t->pc = (doutu[0] >> 4) & 0xfffff;
     t->monitor = monitor;
-    s->thread_pa_is_sa[t - s->thread] = !!(sideband & SGX_PDSSB3_PERSISTENCE);
-    s->thread_killed[t - s->thread] = 0;
-    memcpy(sgx_thread_pa(s, t), pa, SGX_NREG * sizeof(uint32_t));
-    TRACE(s, "SGX      DOUTU thread %u code base %u index 0x%x%s\n", t->id, t->cbase,
-          t->pc, s->thread_pa_is_sa[t - s->thread] ? " persistent" : "");
+    e->thread_pa_is_sa[t - e->thread] = !!(sideband & SGX_PDSSB3_PERSISTENCE);
+    e->thread_killed[t - e->thread] = 0;
+    if (pa) {
+        memcpy(sgx_thread_pa(s, t), pa, SGX_NREG * sizeof(uint32_t));
+    }
     return t;
 }
 
@@ -100,6 +112,7 @@ bool sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0, uint32
                  uint32_t monitor, unsigned core, uint32_t sideband, bool if0, bool if1,
                  uint32_t *task, SgxPixelInputs *pixel)
 {
+    const SgxExec *e = sgx_exec(s);
     uint32_t ds[2][64] = { { 0 } }, pa[SGX_NREG] = { 0 }, stack[8];
     uint32_t written[SGX_NREG / 32] = { 0 };    /* the pa words a DOUTA or DOUTD wrote */
     uint32_t w, code = exec + 16 * units, src[4], out[4], v, a, b, reg[3] = { ir0, ir1, 0 };
@@ -216,7 +229,7 @@ bool sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0, uint32
                         return false;
                     }
                     sa = sgx_thread_pa(s, t);
-                    for (unsigned n = 0; n < MIN(s->pixel_sa_words, SGX_NREG); n++) {
+                    for (unsigned n = 0; n < MIN(e->pixel_sa_words, SGX_NREG); n++) {
                         if (written[n / 32] & (1u << (n % 32))) {
                             sa[n] = pa[n];
                         }
@@ -242,16 +255,16 @@ bool sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0, uint32
                 if (ao + burst > SGX_NREG) {
                     return false;
                 }
-                uint32_t *attrs = s->ta_executing ? s->ta_sa : pa;
+                uint32_t *attrs = e->ta_executing ? s->ta_sa : pa;
 
                 for (unsigned n = 0; n < burst; n++) {
                     if (!sgx_vread(s, out[0] + 4 * n, 4, &attrs[ao + n], "DOUTD")) {
-                        s->ta_failed = s->ta_executing;
+                        if (e->ta_executing) {
+                            s->ta_failed = true;
+                        }
                         return false;
                     }
                     written[(ao + n) / 32] |= 1u << ((ao + n) % 32);
-                    TRACE2(s, "SGX      DOUTD %s[%u] <- 0x%08x = 0x%x\n",
-                           s->ta_executing ? "sa" : "pa", ao + n, out[0] + 4 * n, attrs[ao + n]);
                 }
             } else {
                 qemu_log_mask(LOG_UNIMP, "psp2.sgx: PDS movs to output %u\n", dest);

@@ -88,7 +88,7 @@ bool sgx_region_init(Psp2Sgx *s)
     SgxRegionLayout l;
     unsigned idx = (s->regs[SGX_BIF_BANK0 / 4] >> 4) & 15;
     uint32_t saved_dir = s->ta_directory;
-    bool saved_executing = s->ta_executing, ok = false;
+    bool saved_executing = s->exec.ta_executing, ok = false;
     unsigned bytes;
     g_autofree uint8_t *headers = NULL;
     /* At most 48 pages of headers, plus one when an array starts mid-page. */
@@ -103,7 +103,7 @@ bool sgx_region_init(Psp2Sgx *s)
     }
     bytes = l.count * l.count * l.width * l.height * 12;
     headers = g_malloc0(bytes);
-    s->ta_executing = true;
+    s->exec.ta_executing = true;
     s->ta_directory = s->regs[(idx ? SGX_BIF_DIR_LIST_BASE1 + (idx - 1) * 4 :
                               SGX_BIF_DIR_LIST_BASE0) / 4];
     /* Preflight every target page before writing any core's array. Shared
@@ -159,7 +159,7 @@ bool sgx_region_init(Psp2Sgx *s)
     ok = true;
 out:
     s->ta_directory = saved_dir;
-    s->ta_executing = saved_executing;
+    s->exec.ta_executing = saved_executing;
     return ok;
 }
 
@@ -837,8 +837,8 @@ static bool sgx_usse_vertices(Psp2Sgx *s, uint32_t task, SgxVertexOutput *out, E
 {
     for (unsigned n = 0; n < s->ta_vertex_count; n++) {
         SgxThread t = { .active = 1, .next_phase = -1, .cbase = task & 15,
-                        .pc = (task >> 4) & 0xfffff, .id = ++s->next_id };
-        const uint64_t stops = s->usse_stops;
+                        .pc = (task >> 4) & 0xfffff, .id = ++s->exec.next_id };
+        const uint64_t stops = s->exec.usse_stops;
         const float one = 1.0f;
         unsigned steps = 0;
 
@@ -848,12 +848,12 @@ static bool sgx_usse_vertices(Psp2Sgx *s, uint32_t task, SgxVertexOutput *out, E
         while (t.active && !s->ta_failed && steps++ < SGX_VERTEX_STEPS) {
             sgx_step(s, &t);
         }
-        if (t.active || s->ta_failed || s->usse_stops != stops || !s->ta_vertex_emitted) {
+        if (t.active || s->ta_failed || s->exec.usse_stops != stops || !s->ta_vertex_emitted) {
             error_setg(errp, "vertex %u of task %08x %s at %u:0x%05x%s%s", n, task,
-                       t.active ? "did not end" : s->usse_stops != stops ? "stopped" :
+                       t.active ? "did not end" : s->exec.usse_stops != stops ? "stopped" :
                        !s->ta_vertex_emitted ? "ended without EMITVTX" : "failed the TA",
-                       t.cbase, t.pc, s->usse_stops != stops ? ": " : "",
-                       s->usse_stops != stops ? s->usse_stop_why : "");
+                       t.cbase, t.pc, s->exec.usse_stops != stops ? ": " : "",
+                       s->exec.usse_stops != stops ? s->exec.usse_stop_why : "");
             if (t.active) {
                 sgx_thread_end(s, &t);
             }
@@ -863,6 +863,81 @@ static bool sgx_usse_vertices(Psp2Sgx *s, uint32_t task, SgxVertexOutput *out, E
         memcpy(out[n].varying, s->ta_vertex_out + 4, sizeof(out[n].varying));
     }
     return true;
+}
+
+/*
+ * Debugging only, with PSP2_SGX_VERTEX_CHECK=DIR under the software ISP: each draw's
+ * outputs from the USSE interpreter against the vertex decoder's (sgx_vertex_run, the
+ * host renderer's stage), the first difference of each program on stderr and its code
+ * window in DIR/vertex-ENTRY.bin for tools/ussedis.py. Programs that sample a texture
+ * are left out.
+ */
+static void sgx_vertex_check(Psp2Sgx *s, uint32_t task, uint32_t entry,
+                             const SgxVertexOutput *usse)
+{
+    static const char *dir;
+    static GHashTable *reported;
+    const SgxVertexMemory memory = { .read = sgx_host_vertex_load, .opaque = s };
+    const unsigned count = s->ta_vertex_count;
+    uint64_t code[SGX_USSE_WINDOW];
+    g_autofree SgxVertexOutput *decoder = NULL;
+    SgxCachedVertex *cached;
+    Error *err = NULL;
+
+    if (!reported) {
+        dir = g_getenv("PSP2_SGX_VERTEX_CHECK");
+        reported = g_hash_table_new(NULL, NULL);
+    }
+    if (!dir || g_hash_table_contains(reported, GUINT_TO_POINTER(entry))) {
+        return;
+    }
+    cached = sgx_vertex_cached(s, entry, (task >> 4) & 0xfffff, code, &err);
+    if (!cached || cached->program.texture_state[0] >= 0) {
+        error_free(err);
+        return;
+    }
+    decoder = g_new0(SgxVertexOutput, count);
+    if (!sgx_vertex_run(&cached->program, s->ta_sa, s->ta_vertex_pa, NULL, &memory, count,
+                        decoder, &err)) {
+        fprintf(stderr, "psp2.sgx: vertex check %08x: the decoder refused it: %s\n", entry,
+                error_get_pretty(err));
+        error_free(err);
+        g_hash_table_add(reported, GUINT_TO_POINTER(entry));
+        return;
+    }
+    for (unsigned n = 0; n < count; n++) {
+        for (unsigned k = 0; k < SGX_VERTEX_VARYINGS; k++) {
+            const float a = usse[n].varying[k], b = decoder[n].varying[k];
+            g_autofree char *path = NULL;
+
+            if (a == b || (isnan(a) && isnan(b))) {
+                continue;
+            }
+            fprintf(stderr, "psp2.sgx: vertex check %08x task %08x: vertex %u of %u, o%u "
+                    "usse %.9g decoder %.9g\n", entry, task, n, count, k + 4, a, b);
+            for (unsigned m = 0; m < MIN(count, 3u); m++) {
+                fprintf(stderr, "psp2.sgx: vertex check %08x vertex %u usse", entry, m);
+                for (unsigned w = 0; w < 12; w++) {
+                    fprintf(stderr, " %g", usse[m].varying[w]);
+                }
+                fprintf(stderr, " decoder");
+                for (unsigned w = 0; w < 12; w++) {
+                    fprintf(stderr, " %g", decoder[m].varying[w]);
+                }
+                fprintf(stderr, " pa");
+                for (unsigned w = 0; w < 8; w++) {
+                    fprintf(stderr, " %08x", s->ta_vertex_pa[m * SGX_NREG + w]);
+                }
+                fputc('\n', stderr);
+            }
+            path = g_strdup_printf("%s/vertex-%08x.bin", dir, entry);
+            if (!g_file_set_contents(path, (const char *)code, sizeof(code), NULL)) {
+                fprintf(stderr, "psp2.sgx: vertex check: cannot write %s\n", path);
+            }
+            g_hash_table_add(reported, GUINT_TO_POINTER(entry));
+            return;
+        }
+    }
 }
 
 /* Host vertex execution is synchronous: host load delays execution, not guest
@@ -1472,7 +1547,7 @@ void sgx_ta_tick(Psp2Sgx *s)
     if (s->ta_status != 1 || !sgx_ta_claim_scene(s)) {
         return;
     }
-    s->ta_executing = true;
+    s->exec.ta_executing = true;
     s->ta_failed = false;
     for (unsigned n = 0; n < 256; n++) {
         sgx_yield(s);
@@ -1569,7 +1644,7 @@ void sgx_ta_tick(Psp2Sgx *s)
     /* The stream stopped, so the draws these jobs were filling in go nowhere. */
     sgx_vertex_discard(s);
 done:
-    s->ta_executing = false;
+    s->exec.ta_executing = false;
 }
 
 /* ------------------------------------------------------------------ *
@@ -1578,7 +1653,7 @@ done:
 
 static bool sgx_pixel_event(Psp2Sgx *s, unsigned tx, unsigned ty, bool eor)
 {
-    uint32_t first = s->next_id;
+    uint32_t first = s->exec.next_id;
     /*
      * An end-of-tile task is a pixel task, and the tile belongs to the core its region
      * header names. EVENT_PIXEL_PDS_INFO (0x0a64) holds only an attribute size, where
@@ -1590,31 +1665,18 @@ static bool sgx_pixel_event(Psp2Sgx *s, unsigned tx, unsigned ty, bool eor)
                           tx | (ty << 9), 0, 0, owner + 1, SGX_PDSSB3_DM_PIXEL,
                           !eor, eor, NULL, NULL);
     for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
-        SgxThread *t = &s->thread[n];
+        SgxThread *t = &s->exec.thread[n];
         if (t->id > first) {
             for (unsigned step = 0; step < 1024 && ok && t->active && !s->ta_failed; step++) {
                 sgx_step(s, t);
             }
             if (t->active || s->ta_failed) {
-                if (s->state_trace) {
-                    fprintf(stderr, "SGX pixel event failed tile=%u,%u eor=%u "
-                            "thread=%u base=%u pc=%x link=%x active=%u failed=%u pbe=%u\n",
-                            tx, ty, eor, t->id, t->cbase, t->pc, t->lnk,
-                            t->active, s->ta_failed, s->pbe_pending);
-                }
                 sgx_thread_end(s, t);
                 ok = false;
             }
         }
     }
-    if ((!ok || s->ta_failed || !s->pbe_pending) && s->state_trace) {
-        fprintf(stderr, "SGX pixel event incomplete tile=%u,%u eor=%u "
-                "pds_ok=%u failed=%u pbe=%u first_id=%u next_id=%u exec=%08x/%08x "
-                "dir=%08x\n",
-                tx, ty, eor, ok, s->ta_failed, s->pbe_pending, first, s->next_id,
-                s->regs[0xa5c / 4], s->regs[0xa60 / 4], s->ta_directory);
-    }
-    return ok && !s->ta_failed && s->pbe_pending;
+    return ok && !s->ta_failed && s->exec.pbe_pending;
 }
 
 /*
@@ -1658,12 +1720,12 @@ static bool sgx_tile_pass_tile(SgxTilePass *p)
             p->failure = "tile pixel event";
             return false;
         }
-        if (memcmp(p->packet, s->pbe_words, sizeof(p->packet)) ||
-            s->pbe_sideband != p->sideband || s->pbe_flags != 1) {
+        if (memcmp(p->packet, s->exec.pbe_words, sizeof(p->packet)) ||
+            s->exec.pbe_sideband != p->sideband || s->exec.pbe_flags != 1) {
             p->failure = "tile PBE packet changed";
             return false;
         }
-        s->pbe_pending = 0;
+        s->exec.pbe_pending = 0;
     }
     if (++p->tx > p->l->xmax) {
         p->tx = 0;
@@ -2133,7 +2195,7 @@ void sgx_isp_tick(Psp2Sgx *s)
         return;
     }
     s->isp_status = 2;
-    if (!s->renderer || directory > 7 || !sgx_scenes_owned(s) || s->pbe_pending) {
+    if (!s->renderer || directory > 7 || !sgx_scenes_owned(s) || s->exec.pbe_pending) {
         /*
          * Leaving here keeps isp_status at 2, so every later kick is refused and
          * the GPU goes quiet with no completion. Say which condition did it: the
@@ -2151,7 +2213,7 @@ void sgx_isp_tick(Psp2Sgx *s)
         failure = "first pixel event";
         goto done;
     }
-    memcpy(packet, s->pbe_words, sizeof(packet));
+    memcpy(packet, s->exec.pbe_words, sizeof(packet));
     /*
      * Source 0 low holds the format, the count and a zero output offset;
      * source 0 high the framebuffer address above the rotation; source 1 low
@@ -2212,7 +2274,7 @@ void sgx_isp_tick(Psp2Sgx *s)
     }
     /* GAMMACORRECT on the one format that converts half floats to bytes. */
     if (format == SGX_PBE_U8U8U8U8_ABGR_F16 &&
-        (s->pbe_sideband & 0x3000) == SGX_PBESB_GAMMA) {
+        (s->exec.pbe_sideband & 0x3000) == SGX_PBESB_GAMMA) {
         sideband |= SGX_PBESB_GAMMA;
     }
     right = MIN(MIN((packet[5] & 0xfff) + 1, width), (l.xmax + 1) * tile);
@@ -2230,7 +2292,7 @@ void sgx_isp_tick(Psp2Sgx *s)
         (packet[1] & 3) || (packet[2] & ~0x3fffu) || packet[3] ||
         (packet[4] & 0xffffff) || (packet[5] & 0xff000000) || width > 2048 ||
         (uint64_t)framebuffer + extent > (1ULL << 32) ||
-        s->pbe_sideband != sideband || s->pbe_flags != 1) {
+        s->exec.pbe_sideband != sideband || s->exec.pbe_flags != 1) {
         failure = "PBE surface packet";
         goto done;
     }
@@ -2440,11 +2502,12 @@ void sgx_isp_tick(Psp2Sgx *s)
             }
         }
     }
-    if (!sgx_pixel_event(s, l.xmax, l.ymax, true) || s->pbe_words[0] || s->pbe_flags != 1) {
+    if (!sgx_pixel_event(s, l.xmax, l.ymax, true) || s->exec.pbe_words[0] ||
+        s->exec.pbe_flags != 1) {
         failure = "end-of-render event";
         goto done;
     }
-    s->pbe_pending = 0;
+    s->exec.pbe_pending = 0;
     if (!sgx_frame_span(frame_pages, origin, readback, width, bpp, tiled, 0, height, 0, width,
                         false) ||
         memcmp(readback, pixels, bytes)) {
@@ -2555,28 +2618,4 @@ done:
         error_report_err(err);
     }
     sgx_ta_context_swap(s, &ta);
-    /* Any status left set here means no completion was generated: the ISP is stranded. */
-    if (s->isp_status) {
-        EVENTLOG(s, "render incomplete status=%u reason=%s", s->isp_status,
-                 failure ? failure : "none");
-    }
-    if (s->isp_status == 2) {
-        TRACE(s, "SGX experimental ISP rejected unsupported work; no render completion\n");
-        if (s->state_trace) {
-            fprintf(stderr, "SGX ISP failed reason=%s word=%08x tile=%u,%u partition=%u "
-                    "directory=%u draws=%u scene_page=%u pbe=%u "
-                    "packet=%08x/%08x/%08x/%08x/%08x/%08x sideband=%x flags=%x "
-                    "aa=%x/%x isp_ms=%08x/%08x mte_ms=%08x pixelbe=%08x "
-                    "isp_mtile=%08x/%08x/%08x\n",
-                    failure, word, failure_tx, failure_ty, failure_partition, directory,
-                    retained ? retained->draw_count : 0, retained ? retained->pages[0] : 0,
-                    s->pbe_pending,
-                    s->pbe_words[0], s->pbe_words[1], s->pbe_words[2],
-                    s->pbe_words[3], s->pbe_words[4], s->pbe_words[5],
-                    s->pbe_sideband, s->pbe_flags, s->regs[0x42c / 4],
-                    s->regs[(SGX_CORE_BANK(0) + 0x42c) / 4], s->regs[0x4c8 / 4],
-                    s->regs[0x4cc / 4], s->regs[0x250 / 4], s->regs[0x400 / 4],
-                    s->regs[0x520 / 4], s->regs[0x524 / 4], s->regs[0x528 / 4]);
-        }
-    }
 }

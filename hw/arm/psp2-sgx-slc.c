@@ -96,10 +96,17 @@ static gpointer slc_page_key(hwaddr pa)
 
 #define SLC_MAP_PAGES           (1u << 20)      /* the 32-bit physical address space */
 
+/*
+ * The words lock-free readers poll change only when their value does, so that a tile worker's
+ * cached copy stays valid while other threads use the SLC.
+ */
 static void slc_busy_update(SgxSlc *c)
 {
-    qatomic_set(&c->busy, g_hash_table_size(c->lines) + c->stores->len);
-    qatomic_set(&c->pending, c->stores->len + c->requests);
+    const bool busy = c->line_count || c->stores->len;
+
+    if (qatomic_read(&c->busy) != busy) {
+        qatomic_set(&c->busy, busy);
+    }
 }
 
 /* The lock-free page map sgx_slc_clean() reads: a page's bit is set while it holds lines. */
@@ -108,20 +115,70 @@ static void slc_map_page(SgxSlc *c, hwaddr pa, bool held)
     const hwaddr page = pa / SLC_PAGE;
     unsigned long *word = &c->page_map[BIT_WORD(page)];
 
-    if (page < SLC_MAP_PAGES) {
-        qatomic_set(word, held ? *word | BIT_MASK(page) : *word & ~BIT_MASK(page));
+    if (page < SLC_MAP_PAGES && !!(*word & BIT_MASK(page)) != held) {
+        qatomic_set(word, *word ^ BIT_MASK(page));
     }
 }
 
+/* The page holding pa, created when asked for; NULL for none. */
+static SgxSlcPage *slc_page(SgxSlc *c, hwaddr pa, bool create)
+{
+    const hwaddr base = pa & ~(hwaddr)(SLC_PAGE - 1);
+    SgxSlcPage *page;
+
+    if (c->last_page && c->last_page->pa == base) {
+        return c->last_page;
+    }
+    page = g_hash_table_lookup(c->pages, slc_page_key(pa));
+    if (!page && create) {
+        page = g_new(SgxSlcPage, 1);
+        page->pa = base;
+        page->refs = 0;
+        page->present = 0;
+        g_hash_table_insert(c->pages, slc_page_key(pa), page);
+        slc_map_page(c, pa, true);
+    }
+    if (page) {
+        c->last_page = page;
+    }
+    return page;
+}
+
+/* A page's hold changes; it leaves the table, and the page map, when nothing holds it. */
+static void slc_page_ref(SgxSlc *c, hwaddr pa, int delta)
+{
+    SgxSlcPage *page = slc_page(c, pa, delta > 0);
+
+    page->refs += delta;
+    if (!page->refs) {
+        if (c->last_page == page) {
+            c->last_page = NULL;
+        }
+        slc_map_page(c, pa, false);
+        g_hash_table_remove(c->pages, slc_page_key(pa));
+    }
+}
+
+/* A store on its way holds the pages it reaches, one or two. */
+static void slc_store_ref(SgxSlc *c, const SgxSlcStore *st, int delta)
+{
+    slc_page_ref(c, st->pa, delta);
+    if ((st->pa ^ (st->pa + st->size - 1)) / SLC_PAGE) {
+        slc_page_ref(c, st->pa + st->size - 1, delta);
+    }
+}
+
+/*
+ * Without the lock: whether memory alone is what a GPU read of these bytes sees, their pages
+ * holding no lines and no stores on their way. What else is pending, a store or request due
+ * already included, changes only such pages.
+ */
 bool sgx_slc_clean(Psp2Sgx *s, hwaddr pa, unsigned length)
 {
     SgxSlc *c = &s->slc;
 
-    if (!qatomic_read(&c->busy)) {
+    if (!qatomic_read(&c->busy) || !length) {
         return true;
-    }
-    if (qatomic_read(&c->pending) || !length) {
-        return !length;
     }
     for (hwaddr page = pa / SLC_PAGE; page <= (pa + length - 1) / SLC_PAGE; page++) {
         if (page >= SLC_MAP_PAGES ||
@@ -138,8 +195,6 @@ static SgxSlcLine *slc_line(SgxSlc *c, hwaddr pa, bool create)
     const unsigned index = (pa & (SLC_PAGE - 1)) / SLC_LINE;
     SgxSlcLine *line;
 
-        gpointer page = slc_page_key(pa);
-
     if (!page) {
         return NULL;
     }
@@ -155,10 +210,6 @@ static SgxSlcLine *slc_line(SgxSlc *c, hwaddr pa, bool create)
         line->dirty = 0;
         line->dm = 0;
         line->since = ++c->arrivals;
-        g_hash_table_insert(c->lines, slc_key(pa), line);
-        g_hash_table_insert(c->pages, page,
-                            GUINT_TO_POINTER(GPOINTER_TO_UINT(g_hash_table_lookup(c->pages, page)) + 1));
-        slc_map_page(c, pa, true);
     }
     return line;
 }
@@ -166,16 +217,9 @@ static SgxSlcLine *slc_line(SgxSlc *c, hwaddr pa, bool create)
 /* Line index of page leaves the SLC. The page may go with it. */
 static void slc_line_remove(SgxSlc *c, SgxSlcPage *page, unsigned index)
 {
-    gpointer page = slc_page_key(line->pa);
-    unsigned count = GPOINTER_TO_UINT(g_hash_table_lookup(c->pages, page));
-
-    if (count > 1) {
-        g_hash_table_insert(c->pages, page, GUINT_TO_POINTER(count - 1));
-    } else {
-        g_hash_table_remove(c->pages, page);
-        slc_map_page(c, line->pa, false);
-    }
-    g_hash_table_remove(c->lines, slc_key(line->pa));
+    page->present &= ~(UINT64_C(1) << index);
+    c->line_count--;
+    slc_page_ref(c, page->pa, -1);
 }
 
 /* Bytes arriving in the SLC: they dirty their line, which the data master now selects too. */
@@ -249,6 +293,7 @@ static void slc_land(SgxSlc *c, unsigned index)
 
     g_array_remove_index(c->stores, index);
     slc_arrive(c, store.pa, store.data, store.size, store.dm);
+    slc_store_ref(c, &store, -1);
 }
 
 static const char *slc_kind_name(unsigned kind)
@@ -377,6 +422,18 @@ void sgx_slc_write(Psp2Sgx *s, hwaddr pa, const uint8_t *data, unsigned length, 
     slc_busy_update(c);
 }
 
+void sgx_slc_write_many(Psp2Sgx *s, const SgxWrite *w, unsigned n, unsigned dm)
+{
+    SgxSlc *c = &s->slc;
+
+    QEMU_LOCK_GUARD(&c->lock);
+    slc_advance(s, c, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    for (unsigned i = 0; i < n; i++) {
+        slc_arrive(c, w[i].pa, w[i].data, w[i].length, dm);
+    }
+    slc_busy_update(c);
+}
+
 void sgx_slc_store(Psp2Sgx *s, const SgxThread *t, unsigned dm, hwaddr pa, uint32_t value,
                    unsigned size)
 {
@@ -393,6 +450,7 @@ void sgx_slc_store(Psp2Sgx *s, const SgxThread *t, unsigned dm, hwaddr pa, uint3
                 spread % SLC_STORE_SPREAD_NS;
     stl_le_p(store.data, value);
     g_array_append_val(c->stores, store);
+    slc_store_ref(c, &store, 1);
     slc_busy_update(c);
 }
 
@@ -654,6 +712,7 @@ int sgx_slc_post_load(Psp2Sgx *s)
         }
         memcpy(st.data, p + 30, 4);
         g_array_append_val(c->stores, st);
+        slc_store_ref(c, &st, 1);
     }
     for (unsigned n = 0; n < requests; n++, p += SLC_BLOB_REQ) {
         c->request[n].done = ldq_le_p(p);

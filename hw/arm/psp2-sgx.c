@@ -23,6 +23,8 @@
  * PSP2_SGX_EVENTLOG=1 prints one line per microkernel event (host kick, queued and run PDS
  * events, TA start, tick and finish, ISP kick, render finished) stamped with guest time.
  * PSP2_SGX_SLICE=N overrides the USSE instructions a tick may run, for experiments.
+ * PSP2_SGX_ISP_THREADS=N (1 to 16, 8 by default) sets the host threads the software ISP renders
+ * a render's tiles on (psp2-sgx-isp.c); the pixels are the same for any N.
  * PSP2_SGX_TA_IN_RENDER=1 lets the TA advance while a render is in flight. It is off by
  * default: with it on the firmware's own core dump reports the GPU halted, so the two
  * pipelines are not independent in the way that change assumed.
@@ -31,6 +33,7 @@
 #include "qemu/osdep.h"
 #include <math.h>
 #include "qemu/log.h"
+#include "qemu/lockable.h"
 #include "qemu/timer.h"
 #include "qemu/bswap.h"
 #include "qemu/sockets.h"
@@ -74,7 +77,8 @@ void sgx_schedule(Psp2Sgx *s)
 /*
  * The guest RAM pages the SGX reaches, by host address, so that reading a word costs
  * no flat view lookup. A memory map change bumps the generation, which forgets them.
- * The pages are used under the device lock; the generation changes under the BQL.
+ * Each host thread keeps its own, the device's worker and the software ISP's tile
+ * workers alike; the generation changes under the BQL.
  *
  * Only RAM is modelled. Dispatch to a device would take the BQL while the device lock
  * is held, and nothing the firmware maps for the GPU is known to be anything but RAM.
@@ -88,8 +92,9 @@ typedef struct SgxRamPage {
     bool writable;
 } SgxRamPage;
 
-static SgxRamPage sgx_ram_pages[SGX_RAM_PAGES];
-static unsigned sgx_ram_generation, sgx_ram_cached = UINT_MAX;
+static __thread SgxRamPage sgx_ram_pages[SGX_RAM_PAGES];
+static __thread unsigned sgx_ram_cached = UINT_MAX;
+static unsigned sgx_ram_generation;
 
 static void sgx_ram_forget(MemoryListener *listener)
 {
@@ -133,6 +138,8 @@ static SgxRamPage *sgx_ram_page(hwaddr pa)
 
 /* The one SGX, whose system-level cache every GPU memory access goes through. */
 static Psp2Sgx *sgx_device;
+
+__thread SgxExec *sgx_exec_current;
 
 /*
  * Reads into out, or writes in by data master dm when out is NULL. A read sees the SLC's dirty
@@ -188,6 +195,27 @@ bool sgx_phys_write(hwaddr pa, const uint8_t *data, unsigned length, unsigned dm
     return sgx_phys_access(pa, NULL, data, length, dm);
 }
 
+void sgx_phys_write_many(const SgxWrite *w, unsigned n, unsigned dm)
+{
+    if (sgx_slc_enabled() && !(dm & SGX_SLC_BYPASS)) {
+        bool ram = true;
+
+        for (unsigned i = 0; i < n && ram; i++) {
+            const SgxRamPage *page = sgx_ram_page(w[i].pa);
+
+            ram = page && page->writable;
+        }
+        if (ram) {
+            sgx_slc_write_many(sgx_device, w, n, dm);
+            return;
+        }
+    }
+    /* Straight to memory, or a run outside RAM, which sgx_phys_write reports. */
+    for (unsigned i = 0; i < n; i++) {
+        sgx_phys_write(w[i].pa, w[i].data, w[i].length, dm);
+    }
+}
+
 static uint32_t sgx_phys_ldl(hwaddr pa)
 {
     const unsigned offset = pa & (SGX_RAM_PAGE_SIZE - 1);
@@ -199,6 +227,20 @@ static uint32_t sgx_phys_ldl(hwaddr pa)
     }
     sgx_phys_read(pa, buf, 4);
     return ldl_le_p(buf);
+}
+
+/* An 8-byte-aligned 64-bit little-endian word, as two sgx_phys_ldl() would read it. */
+static uint64_t sgx_phys_ldq(hwaddr pa)
+{
+    const unsigned offset = pa & (SGX_RAM_PAGE_SIZE - 1);
+    SgxRamPage *page = offset <= SGX_RAM_PAGE_SIZE - 8 ? sgx_ram_page(pa) : NULL;
+    uint8_t buf[8];
+
+    if (page && sgx_slc_clean(sgx_device, pa, 8)) {
+        return ldq_le_p(page->host + offset);
+    }
+    sgx_phys_read(pa, buf, 8);
+    return ldq_le_p(buf);
 }
 
 /*
@@ -241,15 +283,40 @@ void sgx_tex_invalidate(Psp2Sgx *s)
     }
 }
 
-SgxTexture *sgx_tex_get(Psp2Sgx *s, const uint32_t words[4], Error **errp)
+static GHashTable *sgx_tex_table_new(void)
 {
-    SgxTexture *t;
+    return g_hash_table_new_full(sgx_tex_hash, sgx_tex_equal, NULL, sgx_tex_free);
+}
+
+void sgx_tex_shared_init(SgxTexShared *shared)
+{
+    qemu_mutex_init(&shared->lock);
+    shared->table = sgx_tex_table_new();
+}
+
+void sgx_tex_shared_destroy(SgxTexShared *shared)
+{
+    g_hash_table_destroy(shared->table);
+    qemu_mutex_destroy(&shared->lock);
+}
+
+void sgx_exec_textures(SgxExec *e, SgxTexShared *shared)
+{
+    if (!e->texture_front) {
+        e->texture_front = g_hash_table_new(sgx_tex_hash, sgx_tex_equal);
+    }
+    g_hash_table_remove_all(e->texture_front);
+    e->texture_last = NULL;
+    e->textures = shared;
+}
+
+/* The texture in a table, decoded and added to it when it is not there yet. */
+static SgxTexture *sgx_tex_find(Psp2Sgx *s, GHashTable *table, const uint32_t words[4],
+                                Error **errp)
+{
+    SgxTexture *t = g_hash_table_lookup(table, words);
     uint64_t content;
 
-    if (!s->tex_table) {
-        s->tex_table = g_hash_table_new_full(sgx_tex_hash, sgx_tex_equal, NULL, sgx_tex_free);
-    }
-    t = g_hash_table_lookup(s->tex_table, words);
     if (t) {
         return t;
     }
@@ -266,31 +333,67 @@ SgxTexture *sgx_tex_get(Psp2Sgx *s, const uint32_t words[4], Error **errp)
         return NULL;
     }
     sgx_tex_setup(t);
-    g_hash_table_insert(s->tex_table, t->words, t);
+    g_hash_table_insert(table, t->words, t);
+    return t;
+}
+
+/*
+ * A tile worker looks in the textures it has used before without a lock, then in the ones
+ * the render's workers share, which it decodes into when no worker has yet.
+ */
+SgxTexture *sgx_tex_get(Psp2Sgx *s, const uint32_t words[4], Error **errp)
+{
+    SgxExec *e = sgx_exec(s);
+    SgxTexture *t;
+
+    if (!e->textures) {
+        if (!s->tex_table) {
+            s->tex_table = sgx_tex_table_new();
+        }
+        return sgx_tex_find(s, s->tex_table, words, errp);
+    }
+    if (e->texture_last && !memcmp(e->texture_last->words, words, 4 * sizeof(uint32_t))) {
+        return e->texture_last;
+    }
+    t = g_hash_table_lookup(e->texture_front, words);
+    if (t) {
+        e->texture_last = t;
+        return t;
+    }
+    WITH_QEMU_LOCK_GUARD(&e->textures->lock) {
+        t = sgx_tex_find(s, e->textures->table, words, errp);
+    }
+    if (t) {
+        g_hash_table_insert(e->texture_front, t->words, t);
+        e->texture_last = t;
+    }
     return t;
 }
 
 void sgx_isp_tlb_flush(Psp2Sgx *s)
 {
-    memset(s->isp_tlb, 0, sizeof(s->isp_tlb));
+    SgxExec *e = sgx_exec(s);
+
+    memset(e->isp_tlb, 0, sizeof(e->isp_tlb));
 }
 
 bool sgx_xlate_pte(Psp2Sgx *s, uint32_t va, hwaddr *pa, uint32_t *pte_out, const char *what)
 {
+    SgxExec *e = sgx_exec(s);
     uint32_t idx = s->regs[SGX_BIF_BANK0 / 4] & 0xf;
     uint32_t dir, pde, pte, page_shift, pt_entries, pt_index;
     hwaddr pde_pa, pte_pa;
-    struct SgxIspTlb *tlb = NULL;
+    SgxIspTlb *tlb = NULL;
 
-    if (s->isp_executing) {
-        tlb = &s->isp_tlb[(va >> 12) % ARRAY_SIZE(s->isp_tlb)];
+    if (e->isp_executing) {
+        tlb = &e->isp_tlb[(va >> 12) % ARRAY_SIZE(e->isp_tlb)];
         if (tlb->page == (va >> 12) + 1) {
             *pa = tlb->pa | (va & 4095);
             *pte_out = tlb->pte;
             return true;
         }
-        dir = s->isp_directory;
-    } else if (s->ta_executing) {
+        dir = e->isp_directory;
+    } else if (e->ta_executing) {
         dir = s->ta_directory;
     } else {
         if (idx > 7) {
@@ -309,7 +412,7 @@ bool sgx_xlate_pte(Psp2Sgx *s, uint32_t va, hwaddr *pa, uint32_t *pte_out, const
                       "psp2.sgx: %s: MMU fault va=0x%08x pde=0x%08x pde-pa=0x%" HWADDR_PRIx
                       " dir=0x%08x edm=%u bank=0x%08x ta=%u\n",
                       what, va, pde, pde_pa, dir, idx,
-                      s->regs[SGX_BIF_BANK0 / 4], s->ta_executing);
+                      s->regs[SGX_BIF_BANK0 / 4], e->ta_executing);
         return false;
     }
     page_shift = 12 + ((pde & 0xe) >> 1) * 2;
@@ -322,15 +425,40 @@ bool sgx_xlate_pte(Psp2Sgx *s, uint32_t va, hwaddr *pa, uint32_t *pte_out, const
                       "psp2.sgx: %s: MMU fault va=0x%08x pte=0x%08x pte-pa=0x%" HWADDR_PRIx
                       " pde=0x%08x pde-pa=0x%" HWADDR_PRIx " dir=0x%08x edm=%u bank=0x%08x ta=%u\n",
                       what, va, pte, pte_pa, pde, pde_pa, dir, idx,
-                      s->regs[SGX_BIF_BANK0 / 4], s->ta_executing);
+                      s->regs[SGX_BIF_BANK0 / 4], e->ta_executing);
         return false;
     }
     *pa = (pte & 0xfffff000) | (va & ((1u << page_shift) - 1));
     *pte_out = pte;
     if (tlb) {
-        *tlb = (struct SgxIspTlb){ (va >> 12) + 1, pte, *pa & ~(hwaddr)4095 };
+        const unsigned generation = qatomic_read(&sgx_ram_generation);
+        const SgxRamPage *ram = sgx_ram_page(*pa);
+
+        *tlb = (SgxIspTlb){ (va >> 12) + 1, pte, *pa & ~(hwaddr)4095, ram ? ram->host : NULL,
+                            generation };
     }
     return true;
+}
+
+/*
+ * A tile worker's read of n bytes in a page its TLB holds, RAM the SLC holds nothing of:
+ * straight from the host page, as sgx_phys_ldl would read them. NULL otherwise.
+ */
+static const uint8_t *sgx_isp_direct(Psp2Sgx *s, uint32_t va, unsigned n)
+{
+    const SgxExec *e = sgx_exec(s);
+    const SgxIspTlb *tlb;
+
+    if (!e->isp_executing) {
+        return NULL;
+    }
+    tlb = &e->isp_tlb[(va >> 12) % ARRAY_SIZE(e->isp_tlb)];
+    if (tlb->page != (va >> 12) + 1 || !tlb->host || (va & 4095) > 4096 - n ||
+        tlb->generation != qatomic_read(&sgx_ram_generation) ||
+        !sgx_slc_clean(s, tlb->pa, 4096)) {
+        return NULL;
+    }
+    return tlb->host + (va & 4095);
 }
 
 /*
@@ -356,9 +484,14 @@ unsigned sgx_slc_route(Psp2Sgx *s, uint32_t pte, unsigned dm)
 
 bool sgx_vread(Psp2Sgx *s, uint32_t va, unsigned n, uint32_t *val, const char *what)
 {
+    const uint8_t *direct = n == 4 ? sgx_isp_direct(s, va, 4) : NULL;
     uint8_t buf[4] = { 0 };
     hwaddr pa;
 
+    if (direct) {
+        *val = ldl_le_p(direct);
+        return true;
+    }
     if (!sgx_xlate(s, va, &pa, what)) {
         return false;
     }
@@ -368,6 +501,23 @@ bool sgx_vread(Psp2Sgx *s, uint32_t va, unsigned n, uint32_t *val, const char *w
     }
     sgx_phys_read(pa, buf, n);
     *val = ldl_le_p(buf);
+    return true;
+}
+
+/* A USSE instruction: eight bytes at an eight-byte-aligned address, one page. */
+bool sgx_vread_insn(Psp2Sgx *s, uint32_t va, uint64_t *insn)
+{
+    const uint8_t *direct = sgx_isp_direct(s, va, 8);
+    hwaddr pa;
+
+    if (direct) {
+        *insn = ldq_le_p(direct);
+        return true;
+    }
+    if (!sgx_xlate(s, va, &pa, "USSE fetch")) {
+        return false;
+    }
+    *insn = sgx_phys_ldq(pa);
     return true;
 }
 
@@ -422,7 +572,9 @@ bool sgx_vwrite(Psp2Sgx *s, uint32_t va, unsigned n, uint32_t val, unsigned dm,
 /* The SLC data master of a USSE task's data master (SGX_PDSSB3_DM_*). */
 static unsigned sgx_thread_slc_dm(Psp2Sgx *s, const SgxThread *t)
 {
-    switch (s->thread_dm[t - s->thread]) {
+    const SgxExec *e = sgx_exec(s);
+
+    switch (e->thread_dm[t - e->thread]) {
     case SGX_PDSSB3_DM_VERTEX:
         return SGX_SLC_VERTEX;
     case SGX_PDSSB3_DM_PIXEL:
@@ -543,24 +695,58 @@ static const uint16_t sgx_dm_slot_reg[4] = {
  * master field (0 vertex, 1 pixel, 3 event) makes a slot read its task's data master and 2 when
  * free. A slot reads its own thread's data master: end-of-tile tasks hold one as pixel while
  * they run, and the model's vertex tasks run to completion inside the operation that starts
- * them. A thread's slot is its index in s->thread: how the hardware picks a slot is unknown.
+ * them. A thread's slot is its index in s->exec.thread: how the hardware picks a slot is
+ * unknown. The software ISP's tile workers leave the words alone: their pixel tasks start and
+ * end within a tile, which the microkernel never sees in between (sgx_thread_end).
  */
-void sgx_dm_slot_update_pipe(Psp2Sgx *s, unsigned core, unsigned pipe)
+/* Slot n's two bits of a pipe's DM_SLOT word: its thread's data master while it runs there. */
+static uint32_t sgx_dm_slot_bits(Psp2Sgx *s, unsigned n, unsigned core, unsigned pipe)
 {
-    uint32_t slots = SGX_DM_SLOT_FREE;
+    const bool here = s->exec.thread_core[n] == core && s->exec.thread_pipe[n] == pipe &&
+                      s->exec.thread[n].active;
 
-    if (!core || core > SGX_NCORES || pipe >= ARRAY_SIZE(sgx_dm_slot_reg)) {
-        return;
-    }
-    for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
-        if (s->thread[n].active && s->thread_core[n] == core && s->thread_pipe[n] == pipe) {
-            slots = (slots & ~(3u << (n * 2))) | (uint32_t)(s->thread_dm[n] & 3) << (n * 2);
-        }
-    }
+    return (here ? s->exec.thread_dm[n] & 3 : SGX_DM_SLOT_FREE & 3) << (n * 2);
+}
+
+static void sgx_dm_slot_store(Psp2Sgx *s, unsigned core, unsigned pipe)
+{
+    const uint32_t slots = s->dm_slots[core - 1][pipe];
+
     s->regs[(SGX_CORE_BANK(core - 1) + sgx_dm_slot_reg[pipe]) / 4] = slots;
     if (core == 1) {
         s->regs[sgx_dm_slot_reg[pipe] / 4] = slots;
     }
+}
+
+static bool sgx_dm_slot_compute(Psp2Sgx *s, unsigned core, unsigned pipe)
+{
+    uint32_t slots = 0;
+
+    if (!core || core > SGX_NCORES || pipe >= ARRAY_SIZE(sgx_dm_slot_reg)) {
+        return false;
+    }
+    for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
+        slots |= sgx_dm_slot_bits(s, n, core, pipe);
+    }
+    s->dm_slots[core - 1][pipe] = slots;
+    return true;
+}
+
+void sgx_dm_slot_update_pipe(Psp2Sgx *s, unsigned core, unsigned pipe)
+{
+    if (sgx_dm_slot_compute(s, core, pipe)) {
+        sgx_dm_slot_store(s, core, pipe);
+    }
+}
+
+void sgx_dm_slot_change(Psp2Sgx *s, unsigned n, unsigned core, unsigned pipe)
+{
+    if (!core || core > SGX_NCORES || pipe >= ARRAY_SIZE(sgx_dm_slot_reg)) {
+        return;
+    }
+    s->dm_slots[core - 1][pipe] = (s->dm_slots[core - 1][pipe] & ~(3u << (n * 2))) |
+                                  sgx_dm_slot_bits(s, n, core, pipe);
+    sgx_dm_slot_store(s, core, pipe);
 }
 
 void sgx_dm_slot_update(Psp2Sgx *s)
@@ -579,15 +765,21 @@ void sgx_dm_slot_update(Psp2Sgx *s)
  */
 void sgx_thread_end(Psp2Sgx *s, SgxThread *t)
 {
+    const SgxExec *e = sgx_exec(s);
+
     t->active = 0;
     for (unsigned n = 0; n < ARRAY_SIZE(s->mutex_owner); n++) {
-        if (t->id && s->mutex_owner[n] == t->id) {
-            s->mutex_owner[n] = 0;
+        if (t->id && qatomic_read(&s->mutex_owner[n]) == t->id) {
+            qatomic_cmpxchg(&s->mutex_owner[n], t->id, 0);
         }
     }
+    if (e->worker) {
+        return;
+    }
     /* Only the ending thread's slot changes. */
-    if (t >= s->thread && t < s->thread + SGX_MAX_THREADS && s->thread_core[t - s->thread]) {
-        sgx_dm_slot_update_pipe(s, s->thread_core[t - s->thread], s->thread_pipe[t - s->thread]);
+    if (t >= e->thread && t < e->thread + SGX_MAX_THREADS && e->thread_core[t - e->thread]) {
+        sgx_dm_slot_change(s, t - e->thread, e->thread_core[t - e->thread],
+                           e->thread_pipe[t - e->thread]);
     } else {
         sgx_dm_slot_update(s);
     }
@@ -615,9 +807,14 @@ static void sgx_service_refresh_one(Psp2Sgx *s, unsigned core, unsigned pipe, un
         queued = s->pds_core[slot] == core && SGX_PDSSB3_PIPE(sb) == pipe &&
                  SGX_PDSSB3_DM(sb) == want;
     }
-    *service = (*service & SGX_SERV_EVENT_COUNT) | (queued ? 0 : SGX_SERV_EVENT_EMPTY);
+    /* Atomic: the software ISP's tile workers count in COUNT meanwhile (sgx_new_thread). */
+    if (queued) {
+        qatomic_and(service, ~SGX_SERV_EVENT_EMPTY);
+    } else {
+        qatomic_or(service, SGX_SERV_EVENT_EMPTY);
+    }
     if (core == 1) {
-        s->regs[reg[pipe] / 4] = *service;
+        qatomic_set(&s->regs[reg[pipe] / 4], qatomic_read(service));
     }
 }
 
@@ -634,23 +831,32 @@ void sgx_service_refresh(Psp2Sgx *s)
 
 void sgx_service_end(Psp2Sgx *s, SgxThread *t)
 {
-    if (t < s->thread || t >= s->thread + SGX_MAX_THREADS) {
+    SgxExec *e = sgx_exec(s);
+
+    if (t < e->thread || t >= e->thread + SGX_MAX_THREADS) {
         return;
     }
-    unsigned thread = t - s->thread;
-    unsigned core = s->thread_core[thread];
+    unsigned thread = t - e->thread;
+    unsigned core = e->thread_core[thread];
 
-    if (!core || core > SGX_NCORES || s->thread_pipe[thread] >= 4) {
+    if (!core || core > SGX_NCORES || e->thread_pipe[thread] >= 4) {
         return;
     }
-    unsigned pipe = s->thread_pipe[thread];
-    unsigned dm = s->thread_dm[thread];
+    unsigned pipe = e->thread_pipe[thread];
+    unsigned dm = e->thread_dm[thread];
 
-    s->thread_core[thread] = 0;
-    s->thread_pipe[thread] = 0;
+    e->thread_core[thread] = 0;
+    e->thread_pipe[thread] = 0;
+    /*
+     * A tile worker's task was never queued, so it leaves EMPTY as the queue has it, and
+     * the DM slots as the device's own threads make them (sgx_dm_slot_bits).
+     */
+    if (e->worker) {
+        return;
+    }
     /* The queue refreshes every register when it changes; only this one can have moved. */
     sgx_service_refresh_one(s, core, pipe, dm == SGX_PDSSB3_DM_PIXEL);
-    sgx_dm_slot_update_pipe(s, core, pipe);
+    sgx_dm_slot_change(s, thread, core, pipe);
 }
 
 static int64_t sgx_event_period_ns(uint32_t value)
@@ -1068,6 +1274,24 @@ static void sgx_unlock(Psp2Sgx *s)
 }
 
 /*
+ * For work that reaches the device's own state, such as its task queue or a register write:
+ * a tile worker takes the lock the device's work holds, the device's work has it already.
+ */
+void sgx_exec_lock(Psp2Sgx *s)
+{
+    if (sgx_exec(s)->worker) {
+        sgx_lock(s);
+    }
+}
+
+void sgx_exec_unlock(Psp2Sgx *s)
+{
+    if (sgx_exec(s)->worker) {
+        sgx_unlock(s);
+    }
+}
+
+/*
  * A read takes no lock. A register is one word, so a read that races the GPU's work
  * sees it before or after the work's write, as it would on the hardware; a vCPU's own
  * writes are complete before its next read.
@@ -1139,53 +1363,6 @@ static const MemoryRegionOps psp2_sgx_ops = {
  * PDS
  * ------------------------------------------------------------------ */
 
-/* Diagnostic: a state sample per guest second. */
-static void sgx_trace_state(Psp2Sgx *s)
-{
-    if ((s->trace || s->state_trace) &&
-        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= s->next_trace_ns) {
-        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        unsigned active = 0;
-
-        for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
-            active += s->thread[n].active != 0;
-        }
-
-        s->next_trace_ns = now + 1000 * SCALE_MS;
-        fprintf(stderr, "SGX STATE ns=%" PRId64 " pds=%u active=%u "
-                "ta=%u isp=%u scene=%u pbe=%u status=%08x/%08x "
-                "service=%08x/%08x pim=%08x dplist=%08x\n",
-                now, s->pds_count, active, s->ta_status, s->isp_status,
-                sgx_scenes_owned(s), s->pbe_pending,
-                s->regs[SGX_EVENT_STATUS / 4],
-                s->regs[SGX_EVENT_STATUS2 / 4],
-                s->regs[SGX_USE0_SERV_EVENT / 4],
-                s->regs[SGX_USE1_SERV_EVENT / 4],
-                s->regs[0x4360 / 4], s->regs[0x436c / 4]);
-        for (unsigned k = 0; k < s->pds_count && k < 4; k++) {
-            unsigned slot = (s->pds_head + k) % SGX_MAX_PDS;
-
-            fprintf(stderr, "SGX STATE pds[%u] exec=%08x core=%u sideband=%x ir0=%x ir1=%x mon=%u\n",
-                    k, s->pds_exec[slot], s->pds_core[slot], s->pds_sideband[slot],
-                    s->pds_ir0[slot], s->pds_ir1[slot], s->pds_monitor[slot]);
-        }
-        for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
-            SgxThread *t = &s->thread[n];
-
-            if (t->active) {
-                fprintf(stderr, "SGX STATE thread=%u slot=%u core=%u pipe=%u base=%u pc=%x link=%x "
-                        "p=%u%u%u%u r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x "
-                        "r16=%08x r17=%08x r18=%08x r19=%08x r20=%08x r21=%08x dm_slot=%08x\n",
-                        t->id, n, s->thread_core[n], s->thread_pipe[n], t->cbase, t->pc,
-                        t->lnk, t->p[0], t->p[1], t->p[2], t->p[3], t->r[0], t->r[1],
-                        t->r[2], t->r[3], t->r[4], t->r[16], t->r[17], t->r[18], t->r[19],
-                        t->r[20], t->r[21],
-                        s->regs[(SGX_CORE_BANK(0) + SGX_USE0_DM_SLOT) / 4]);
-            }
-        }
-    }
-}
-
 /*
  * Runs the queued PDS programs and at most SGX_SLICE instructions of the USSE threads;
  * waiting register writes go first between threads. A TA or ISP kick ends the slice:
@@ -1195,7 +1372,9 @@ static void sgx_trace_state(Psp2Sgx *s)
 static bool sgx_pipe_busy(Psp2Sgx *s, unsigned core, unsigned pipe)
 {
     for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
-        if (s->thread[n].active && s->thread_core[n] == core && s->thread_pipe[n] == pipe) {
+        /* The small per-slot arrays first: a thread's state is a cache line of its own. */
+        if (s->exec.thread_core[n] == core && s->exec.thread_pipe[n] == pipe &&
+            s->exec.thread[n].active) {
             return true;
         }
     }
@@ -1256,14 +1435,14 @@ static void sgx_run_usse(Psp2Sgx *s)
         waiting = sgx_run_queued_pds(s);
         any = false;
         for (unsigned k = 0; k < SGX_MAX_THREADS && budget && !s->kicked; k++) {
-            SgxThread *t = &s->thread[(s->rr + k) % SGX_MAX_THREADS];
+            SgxThread *t = &s->exec.thread[(s->rr + k) % SGX_MAX_THREADS];
             bool was_active = t->active;
 
             for (unsigned q = 0; q < SGX_THREAD_QUANTUM && t->active && budget && !s->kicked;
                  q++, budget--) {
-                s->blocked = false;
+                s->exec.blocked = false;
                 sgx_step(s, t);
-                if (s->blocked) {
+                if (s->exec.blocked) {
                     /* It waits for a mutex; the holder runs meanwhile. */
                     break;
                 }
@@ -1279,7 +1458,7 @@ static void sgx_run_usse(Psp2Sgx *s)
     } while (budget && !s->kicked && (s->pds_count > waiting || any));
 
     for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
-        if (s->thread[n].active) {
+        if (s->exec.thread[n].active) {
             sgx_schedule(s);
             break;
         }
@@ -1322,6 +1501,23 @@ void sgx_isp_service(Psp2Sgx *s, SgxTaContext *ta)
         sgx_schedule(s);
     }
     sgx_ta_context_swap(s, ta);
+}
+
+void sgx_isp_wait(Psp2Sgx *s, SgxTaContext *ta, const unsigned *done, unsigned count)
+{
+    for (;;) {
+        qemu_event_reset(&s->wake);
+        sgx_isp_service(s, ta);
+        /* Acquire: what the workers wrote before counting themselves done is seen. */
+        if (qatomic_load_acquire(done) == count) {
+            return;
+        }
+        if (!s->running || (!qatomic_read(&s->tick_due) && !qatomic_read(&s->event_due))) {
+            sgx_unlock(s);
+            qemu_event_wait(&s->wake);
+            qemu_mutex_lock(&s->lock);
+        }
+    }
 }
 
 typedef struct SgxRenderJob {
@@ -1584,11 +1780,11 @@ static void psp2_sgx_reset(void *opaque)
         scene->draw_count = scene->draw_words = 0;
     }
     s->ta_scene = 0;
-    s->pbe_pending = s->pbe_sideband = s->pbe_flags = 0;
-    memset(s->pbe_words, 0, sizeof(s->pbe_words));
-    s->pixel_sa_words = SGX_NREG;
+    s->exec.pbe_pending = s->exec.pbe_sideband = s->exec.pbe_flags = 0;
+    memset(s->exec.pbe_words, 0, sizeof(s->exec.pbe_words));
+    s->exec.pixel_sa_words = SGX_NREG;
     s->ta_pc = s->ta_directory = s->ta_status = s->ta_state_count = 0;
-    s->ta_executing = s->ta_failed = false;
+    s->exec.ta_executing = s->ta_failed = false;
     s->ta_vertex_count = s->ta_primitive = s->ta_index_count = 0;
     s->ta_next_pc = s->ta_clip_count = s->ta_draw_state_count = 0;
     memset(s->ta_clip, 0, sizeof(s->ta_clip));
@@ -1600,13 +1796,13 @@ static void psp2_sgx_reset(void *opaque)
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->sa, 0, sizeof(s->sa));
     sgx_slc_reset(s);
-    memset(s->thread, 0, sizeof(s->thread));
+    memset(s->exec.thread, 0, sizeof(s->exec.thread));
     memset(s->mutex_owner, 0, sizeof(s->mutex_owner));
-    memset(s->thread_core, 0, sizeof(s->thread_core));
-    memset(s->thread_pipe, 0, sizeof(s->thread_pipe));
+    memset(s->exec.thread_core, 0, sizeof(s->exec.thread_core));
+    memset(s->exec.thread_pipe, 0, sizeof(s->exec.thread_pipe));
     memset(s->pds_core, 0, sizeof(s->pds_core));
     memset(s->pds_sideband, 0, sizeof(s->pds_sideband));
-    s->pds_head = s->pds_count = s->next_id = s->rr = 0;
+    s->pds_head = s->pds_count = s->exec.next_id = s->rr = 0;
     memset(s->timer_pending, 0, sizeof(s->timer_pending));
     for (unsigned core = 0; core < SGX_NCORES; core++) {
         s->event_deadline[core] = INT64_MAX;
@@ -1766,7 +1962,12 @@ static int sgx_scene_post_load(SgxScene *scene)
 
 static int sgx_post_load(Psp2Sgx *s, int version_id)
 {
-    s->ta_executing = s->ta_failed = false;
+    for (unsigned core = 1; core <= SGX_NCORES; core++) {
+        for (unsigned pipe = 0; pipe < SGX_NPIPES; pipe++) {
+            sgx_dm_slot_compute(s, core, pipe);
+        }
+    }
+    s->exec.ta_executing = s->ta_failed = false;
     if (version_id < 6) {
         s->isp_status = 0;
     }
@@ -1774,10 +1975,10 @@ static int sgx_post_load(Psp2Sgx *s, int version_id)
         return -EINVAL;
     }
     if (version_id < 4) {
-        s->pbe_pending = s->pbe_sideband = s->pbe_flags = 0;
-        memset(s->pbe_words, 0, sizeof(s->pbe_words));
+        s->exec.pbe_pending = s->exec.pbe_sideband = s->exec.pbe_flags = 0;
+        memset(s->exec.pbe_words, 0, sizeof(s->exec.pbe_words));
     }
-    if (s->pbe_pending > 1) {
+    if (s->exec.pbe_pending > 1) {
         return -EINVAL;
     }
     if (version_id < 2) {
@@ -1795,8 +1996,8 @@ static int sgx_post_load(Psp2Sgx *s, int version_id)
     }
     if (version_id < 8) {
         memset(s->pds_core, 0, sizeof(s->pds_core));
-        memset(s->thread_core, 0, sizeof(s->thread_core));
-        memset(s->thread_pipe, 0, sizeof(s->thread_pipe));
+        memset(s->exec.thread_core, 0, sizeof(s->exec.thread_core));
+        memset(s->exec.thread_pipe, 0, sizeof(s->exec.thread_pipe));
         /* Version 7 could not represent event-task ownership.  Treat every
          * service pipe as idle until the next real event dispatch. */
         for (unsigned pipe = 0; pipe < ARRAY_SIZE(sgx_service_event_reg); pipe++) {
@@ -1817,14 +2018,14 @@ static int sgx_post_load(Psp2Sgx *s, int version_id)
     }
     if (version_id < 16) {
         /* Only event tasks were ever given a core before, so that is what a slot held. */
-        memset(s->thread_dm, SGX_PDSSB3_DM_EVENT, sizeof(s->thread_dm));
+        memset(s->exec.thread_dm, SGX_PDSSB3_DM_EVENT, sizeof(s->exec.thread_dm));
     }
     if (version_id < 19) {
         /* Every pipe shared the one SA, which loaded as core 0's pipe 0. */
         for (unsigned n = 1; n < SGX_NCORES * SGX_NPIPES; n++) {
             memcpy(s->sa[n / SGX_NPIPES][n % SGX_NPIPES], s->sa[0][0], sizeof(s->sa[0][0]));
         }
-        memset(s->thread_pa_is_sa, 0, sizeof(s->thread_pa_is_sa));
+        memset(s->exec.thread_pa_is_sa, 0, sizeof(s->exec.thread_pa_is_sa));
     }
     for (unsigned n = 0; n < SGX_MAX_PDS; n++) {
         if (s->pds_core[n] > SGX_NCORES) {
@@ -1832,8 +2033,9 @@ static int sgx_post_load(Psp2Sgx *s, int version_id)
         }
     }
     for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
-        if (s->thread_core[n] > SGX_NCORES ||
-            (s->thread_core[n] && s->thread_pipe[n] >= SGX_NPIPES) || s->thread_pa_is_sa[n] > 1) {
+        if (s->exec.thread_core[n] > SGX_NCORES ||
+            (s->exec.thread_core[n] && s->exec.thread_pipe[n] >= SGX_NPIPES) ||
+            s->exec.thread_pa_is_sa[n] > 1) {
             return -EINVAL;
         }
     }
@@ -1854,7 +2056,7 @@ static int sgx_post_load(Psp2Sgx *s, int version_id)
         bool valid = !s->mutex_owner[m];
 
         for (unsigned n = 0; n < SGX_MAX_THREADS && !valid; n++) {
-            valid = s->thread[n].active && s->thread[n].id == s->mutex_owner[m];
+            valid = s->exec.thread[n].active && s->exec.thread[n].id == s->mutex_owner[m];
         }
         if (!valid) {
             return -EINVAL;
@@ -1919,7 +2121,8 @@ static const VMStateDescription vmstate_psp2_sgx = {
             .info = &vmstate_info_uint32, .size = sizeof(uint32_t), .flags = VMS_ARRAY,
             .offset = offsetof(Psp2Sgx, sa),
         },
-        VMSTATE_STRUCT_ARRAY(thread, Psp2Sgx, SGX_MAX_THREADS, 1, vmstate_sgx_thread, SgxThread),
+        VMSTATE_STRUCT_ARRAY(exec.thread, Psp2Sgx, SGX_MAX_THREADS, 1, vmstate_sgx_thread,
+                             SgxThread),
         VMSTATE_UINT32_ARRAY(pds_exec, Psp2Sgx, SGX_MAX_PDS),
         VMSTATE_UINT32_ARRAY(pds_units, Psp2Sgx, SGX_MAX_PDS),
         VMSTATE_UINT32_ARRAY(pds_ir0, Psp2Sgx, SGX_MAX_PDS),
@@ -1929,13 +2132,13 @@ static const VMStateDescription vmstate_psp2_sgx = {
         VMSTATE_UINT32_ARRAY_V(pds_sideband, Psp2Sgx, SGX_MAX_PDS, 14),
         VMSTATE_UINT32(pds_head, Psp2Sgx),
         VMSTATE_UINT32(pds_count, Psp2Sgx),
-        VMSTATE_UINT32(next_id, Psp2Sgx),
+        VMSTATE_UINT32(exec.next_id, Psp2Sgx),
         VMSTATE_UINT32(rr, Psp2Sgx),
         VMSTATE_UINT32_ARRAY_V(mutex_owner, Psp2Sgx, 16, 14),
-        VMSTATE_UINT8_ARRAY_V(thread_core, Psp2Sgx, SGX_MAX_THREADS, 8),
-        VMSTATE_UINT8_ARRAY_V(thread_pipe, Psp2Sgx, SGX_MAX_THREADS, 8),
-        VMSTATE_UINT8_ARRAY_V(thread_dm, Psp2Sgx, SGX_MAX_THREADS, 16),
-        VMSTATE_UINT8_ARRAY_V(thread_pa_is_sa, Psp2Sgx, SGX_MAX_THREADS, 19),
+        VMSTATE_UINT8_ARRAY_V(exec.thread_core, Psp2Sgx, SGX_MAX_THREADS, 8),
+        VMSTATE_UINT8_ARRAY_V(exec.thread_pipe, Psp2Sgx, SGX_MAX_THREADS, 8),
+        VMSTATE_UINT8_ARRAY_V(exec.thread_dm, Psp2Sgx, SGX_MAX_THREADS, 16),
+        VMSTATE_UINT8_ARRAY_V(exec.thread_pa_is_sa, Psp2Sgx, SGX_MAX_THREADS, 19),
         VMSTATE_UINT32_V(ta_pc, Psp2Sgx, 2),
         VMSTATE_UINT32_V(ta_directory, Psp2Sgx, 2),
         VMSTATE_UINT32_V(ta_status, Psp2Sgx, 2),
@@ -1951,10 +2154,10 @@ static const VMStateDescription vmstate_psp2_sgx = {
         VMSTATE_UINT32_ARRAY_V(ta_vertex_task, Psp2Sgx, SGX_MAX_VERTICES * 3, 2),
         VMSTATE_UINT32_ARRAY_V(ta_sa, Psp2Sgx, SGX_NREG, 2),
         VMSTATE_UINT32_ARRAY_V(ta_state, Psp2Sgx, SGX_NREG, 2),
-        VMSTATE_UINT32_V(pbe_pending, Psp2Sgx, 4),
-        VMSTATE_UINT32_ARRAY_V(pbe_words, Psp2Sgx, 6, 4),
-        VMSTATE_UINT32_V(pbe_sideband, Psp2Sgx, 4),
-        VMSTATE_UINT32_V(pbe_flags, Psp2Sgx, 4),
+        VMSTATE_UINT32_V(exec.pbe_pending, Psp2Sgx, 4),
+        VMSTATE_UINT32_ARRAY_V(exec.pbe_words, Psp2Sgx, 6, 4),
+        VMSTATE_UINT32_V(exec.pbe_sideband, Psp2Sgx, 4),
+        VMSTATE_UINT32_V(exec.pbe_flags, Psp2Sgx, 4),
         VMSTATE_UINT32_V(isp_status, Psp2Sgx, 6),
         VMSTATE_UINT32_V(ta_scene, Psp2Sgx, 14),
         VMSTATE_STRUCT_SUB_ARRAY(scene, Psp2Sgx, 0, 4, 14, vmstate_sgx_scene, SgxScene),
@@ -1983,6 +2186,7 @@ void psp2_add_sgx(MemoryRegion *sysmem, qemu_irq *pic)
     memory_listener_register(&sgx_ram_listener, &address_space_memory);
     qemu_mutex_init(&s->lock);
     qemu_cond_init(&s->cond);
+    qemu_mutex_init(&s->texture_lock);
     qemu_event_init(&s->wake, false);
     s->irq_bh = qemu_bh_new(sgx_irq_bh, s);
     sgx_timers = iothread_create("psp2-sgx-timers", &error_fatal);

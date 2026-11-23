@@ -63,13 +63,15 @@ static bool sgx_merge_mte(Psp2Sgx *s, const uint32_t *packet, unsigned count)
 
 static bool sgx_stop(Psp2Sgx *s, SgxThread *t, const char *why, uint64_t insn)
 {
+    SgxExec *e = sgx_exec(s);
+
     qemu_log_mask(LOG_UNIMP, "psp2.sgx: thread %u stopped at %u:0x%05x (%016" PRIx64 "): %s\n",
                   t->id, t->cbase, t->pc - 1, insn, why);
-    s->usse_stops++;
-    snprintf(s->usse_stop_why, sizeof(s->usse_stop_why), "%s (%016" PRIx64 ")", why, insn);
+    e->usse_stops++;
+    snprintf(e->usse_stop_why, sizeof(e->usse_stop_why), "%s (%016" PRIx64 ")", why, insn);
     sgx_thread_end(s, t);
     sgx_service_end(s, t);
-    if (s->ta_executing) {
+    if (e->ta_executing) {
         s->ta_failed = true;
     }
     return false;
@@ -111,9 +113,11 @@ static bool sgx_get(Psp2Sgx *s, SgxThread *t, unsigned bank, unsigned num, uint3
         if (num & 0x40) {
             /* This bit selects the global registers;
              * of those only SLOTNUMBER is modelled (sgx_dm_slot_update). */
-            if ((num & 0x3f) == SGX_USE_GLOBAL_SLOTNUMBER && t >= s->thread &&
-                t < s->thread + SGX_MAX_THREADS) {
-                *v = t - s->thread;
+            const SgxExec *e = sgx_exec(s);
+
+            if ((num & 0x3f) == SGX_USE_GLOBAL_SLOTNUMBER && t >= e->thread &&
+                t < e->thread + SGX_MAX_THREADS) {
+                *v = t - e->thread;
                 return true;
             }
             return false;
@@ -232,12 +236,49 @@ static bool sgx_vector(Psp2Sgx *s, SgxThread *t, uint64_t insn)
 
 static SgxVecRegisters sgx_vec_registers(Psp2Sgx *s, SgxThread *t);
 
+/*
+ * Decoded vector instructions by their word and a repeated move's source offsets, per host
+ * thread: the decode depends on those alone, and a pixel program runs its few words for
+ * every instance. Host storage only.
+ */
+#define SGX_VEC_CACHE 256
+
+typedef struct SgxVecCached {
+    uint64_t insn;
+    uint32_t moe;                       /* the offsets with bit 31, or 0 for none */
+    unsigned count;                     /* 0 for an empty entry */
+    SgxVecInsn vec[SGX_VEC_OPS];
+} SgxVecCached;
+
+static const SgxVecInsn *sgx_vec_cached(uint64_t insn, const uint8_t *offsets,
+                                        unsigned *count, Error **errp)
+{
+    static __thread SgxVecCached *cache;
+    const uint32_t moe = offsets ? 1u << 31 | ldl_le_p(offsets) : 0;   /* each at most 63 */
+    SgxVecCached *e;
+
+    QEMU_BUILD_BUG_ON(SGX_VEC_OPS != 4);
+    if (!cache) {
+        cache = g_new0(SgxVecCached, SGX_VEC_CACHE);
+    }
+    e = &cache[((insn ^ moe) * 0x9e3779b97f4a7c15ull) >> 56];
+    if (e->count && e->insn == insn && e->moe == moe) {
+        *count = e->count;
+        return e->vec;
+    }
+    e->insn = insn;
+    e->moe = moe;
+    e->count = sgx_vec_decode_moe(insn, offsets, e->vec, errp);
+    *count = e->count;
+    return e->vec;
+}
+
 static bool sgx_vector_once(Psp2Sgx *s, SgxThread *t, uint64_t insn, const uint8_t *offsets)
 {
     SgxVecRegisters regs = sgx_vec_registers(s, t);
-    SgxVecInsn vec[SGX_VEC_OPS];
     Error *err = NULL;
-    const unsigned count = sgx_vec_decode(insn, vec, &err);
+    unsigned count;
+    const SgxVecInsn *vec = sgx_vec_cached(insn, offsets, &count, &err);
 
     if (!count) {
         goto fail;
@@ -1033,23 +1074,22 @@ static bool sgx_imad(Psp2Sgx *s, SgxThread *t, uint64_t i, unsigned op1)
  */
 static bool sgx_mutex(Psp2Sgx *s, SgxThread *t, uint32_t lo, uint32_t here)
 {
+    /* Atomic: the software ISP's tile workers run threads of their own. */
     uint32_t *owner = &s->mutex_owner[F(lo, 7, 4)];
+    uint32_t held;
 
     if (lo & 1) {
-        if (*owner == t->id) {
-            *owner = 0;
-        } else {
+        held = qatomic_cmpxchg(owner, t->id, 0);
+        if (held != t->id) {
             qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: thread %u releases mutex %u held by %u\n",
-                          t->id, F(lo, 7, 4), *owner);
+                          t->id, F(lo, 7, 4), held);
         }
         return true;
     }
-    if (*owner) {
+    if (qatomic_cmpxchg(owner, 0, t->id)) {
         t->pc = here;
-        s->blocked = true;
-        return true;
+        sgx_exec(s)->blocked = true;
     }
-    *owner = t->id;
     return true;
 }
 
@@ -1151,15 +1191,16 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
          * word is not read, so another ACMPMODE and DWDISABLE are not modelled, nor are SYNCS,
          * C10, PDSTENABLE, TWOSIDED, OPTDWD, DISABLEFEEDBACK and the other visibility tests.
          */
+        SgxExec *e = sgx_exec(s);
         const unsigned spred = F(hi, 10, 9);
-        const unsigned thread = t >= s->thread && t < s->thread + SGX_MAX_THREADS ?
-                                t - s->thread : SGX_MAX_THREADS;
+        const unsigned thread = t >= e->thread && t < e->thread + SGX_MAX_THREADS ?
+                                t - e->thread : SGX_MAX_THREADS;
 
         if (sub != 1 || !spred || (hi & 0x00c00078)) {
             return sgx_stop(s, t, "visibility test operation", i);
         }
         if (thread < SGX_MAX_THREADS && !sgx_pred(t, spred, false)) {
-            s->thread_killed[thread] = 1;
+            e->thread_killed[thread] = 1;
         }
         if (F(hi, 18, 18)) {
             sgx_end_phase(s, t);
@@ -1179,11 +1220,13 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
     case 5:                             /* lock / release */
         return sgx_mutex(s, t, lo, here);
     case 2:                             /* setm: attach a monitor to the task just emitted */
+        sgx_exec_lock(s);
         if (s->pds_count) {
             s->pds_monitor[(s->pds_head + s->pds_count - 1) % SGX_MAX_PDS] = F(lo, 3, 0);
         } else {
             qemu_log_mask(LOG_UNIMP, "psp2.sgx: setm #%u with no task queued\n", F(lo, 3, 0));
         }
+        sgx_exec_unlock(s);
         return true;
     case 3:                             /* emit */
         if (F(hi, 15, 14) == 0) {       /* SGX543 unified-store EMITPIX */
@@ -1193,9 +1236,10 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
                 src12_banks[F(hi, 16, 16)][F(lo, 29, 28)]
             };
             unsigned numbers[3] = { F(lo, 20, 14), F(lo, 13, 7), F(lo, 6, 0) };
+            SgxExec *e = sgx_exec(s);
             uint32_t words[6];
 
-            if (s->pbe_pending) {
+            if (e->pbe_pending) {
                 return sgx_stop(s, t, "PBE command awaits pixel writeback", i);
             }
             for (unsigned k = 0; k < 3; k++) {
@@ -1212,13 +1256,10 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
                     return sgx_stop(s, t, "PBE source pair", i);
                 }
             }
-            memcpy(s->pbe_words, words, sizeof(words));
-            s->pbe_sideband = (F(hi, 23, 22) << 12) | (F(hi, 8, 3) << 6) | F(lo, 27, 22);
-            s->pbe_flags = F(lo, 21, 21) | (F(hi, 1, 0) << 1);
-            s->pbe_pending = 1;
-            TRACE(s, "SGX PBE pending words=%08x/%08x/%08x/%08x/%08x/%08x sideband=%x flags=%x\n",
-                  words[0], words[1], words[2], words[3], words[4], words[5],
-                  s->pbe_sideband, s->pbe_flags);
+            memcpy(e->pbe_words, words, sizeof(words));
+            e->pbe_sideband = (F(hi, 23, 22) << 12) | (F(hi, 8, 3) << 6) | F(lo, 27, 22);
+            e->pbe_flags = F(lo, 21, 21) | (F(hi, 1, 0) << 1);
+            e->pbe_pending = 1;
             /* FREEP releases a pixel partition, not the USSE task. END is
              * independent and ends the phase only when explicitly encoded. */
             if (F(hi, 18, 18)) {
@@ -1226,7 +1267,7 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
             }
             return true;
         }
-        if (s->ta_executing && F(hi, 15, 14) == 1 && !F(hi, 12, 12)) {
+        if (sgx_exec(s)->ta_executing && F(hi, 15, 14) == 1 && !F(hi, 12, 12)) {
             if (!s->ta_export_words || s->ta_export_words > SGX_NREG) {
                 return sgx_stop(s, t, "invalid MTE state export size", i);
             }
@@ -1241,7 +1282,7 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
             }
             return true;
         }
-        if (s->ta_executing && F(hi, 15, 14) == 1 && F(hi, 13, 12) == 1) {
+        if (sgx_exec(s)->ta_executing && F(hi, 15, 14) == 1 && F(hi, 13, 12) == 1) {
             /*
              * EMITVTX: the vertex task hands its output
              * buffer to the MTE, which takes the words OUTSELECTS names (VTXSIZE); INCP
@@ -1271,15 +1312,19 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
          * thread's own pipe.
          */
         uint32_t sideband = F(hi, 23, 22) << 12 | F(hi, 8, 3) << 6 | F(lo, 27, 22);
-        unsigned thread = t >= s->thread && t < s->thread + SGX_MAX_THREADS ?
-                          t - s->thread : SGX_MAX_THREADS;
-        unsigned core = thread < SGX_MAX_THREADS ? s->thread_core[thread] : 0;
+        const SgxExec *e = sgx_exec(s);
+        unsigned thread = t >= e->thread && t < e->thread + SGX_MAX_THREADS ?
+                          t - e->thread : SGX_MAX_THREADS;
+        unsigned core = thread < SGX_MAX_THREADS ? e->thread_core[thread] : 0;
 
         if (sideband & SGX_PDSSB3_CURRENT_PIPE) {
             sideband = (sideband & ~SGX_PDSSB3_PIPE_MASK) |
-                       (thread < SGX_MAX_THREADS ? s->thread_pipe[thread] : 0) << SGX_PDSSB3_PIPE_SHIFT;
+                       (thread < SGX_MAX_THREADS ? e->thread_pipe[thread] : 0) <<
+                       SGX_PDSSB3_PIPE_SHIFT;
         }
+        sgx_exec_lock(s);
         sgx_queue_pds(s, s1 << 4, (s0 >> 23) & 0x1f, s2, 0, core, sideband);
+        sgx_exec_unlock(s);
         return true;
     case 4:                             /* limm */
         take = sgx_pred(t, F(hi, 11, 9), true);
@@ -1314,7 +1359,9 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
             if (!sgx_get(s, t, src12_banks[F(hi, 17, 17)][F(lo, 31, 30)], F(lo, 13, 7), &v)) {
                 return sgx_stop(s, t, "str source", i);
             }
+            sgx_exec_lock(s);
             sgx_reg_write(s, index * 4, v, false);
+            sgx_exec_unlock(s);
             return true;
         }
         if (index * 4 == SGX_MASTER_SLC_EVENT_STATUS) {
@@ -1373,14 +1420,8 @@ static bool sgx_skipped_end(uint64_t insn)
 bool sgx_fetch(Psp2Sgx *s, const SgxThread *t, uint64_t *insn)
 {
     uint32_t base = (s->regs[(SGX_USE_CODE_BASE0 + t->cbase * 4) / 4] & 0x03ffffff) << 6;
-    uint32_t lo, hi;
 
-    if (!sgx_vread(s, base + t->pc * 8, 4, &lo, "USSE fetch") ||
-        !sgx_vread(s, base + t->pc * 8 + 4, 4, &hi, "USSE fetch")) {
-        return false;
-    }
-    *insn = (uint64_t)hi << 32 | lo;
-    return true;
+    return sgx_vread_insn(s, base + t->pc * 8, insn);
 }
 
 void sgx_step(Psp2Sgx *s, SgxThread *t)

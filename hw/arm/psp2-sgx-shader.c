@@ -3415,20 +3415,26 @@ unsigned sgx_vec_decode_moe(uint64_t insn, const uint8_t *offsets,
     return count;
 }
 
+/*
+ * IEEE binary16 to float, exactly: a normal half rebiases its exponent (15 to 127), a
+ * subnormal one is its mantissa times 2^-24, and every NaN is the quiet NaN.
+ */
 static float vec_from_half(uint16_t half)
 {
-    const int exponent = (half >> 10) & 31;
-    const unsigned mantissa = half & 1023;
-    float magnitude;
+    const unsigned exponent = (half >> 10) & 31, mantissa = half & 1023;
+    uint32_t bits = (uint32_t)(half & 0x8000) << 16;
+    float value;
 
     if (exponent == 31) {
-        magnitude = mantissa ? NAN : INFINITY;
+        bits |= mantissa ? 0x7fc00000 : 0x7f800000;
     } else if (exponent) {
-        magnitude = ldexpf(1024 + mantissa, exponent - 25);
+        bits |= (exponent + 112) << 23 | mantissa << 13;
     } else {
-        magnitude = ldexpf(mantissa, -24);
+        value = mantissa * 0x1p-24f;
+        return half & 0x8000 ? -value : value;
     }
-    return half & 0x8000 ? -magnitude : magnitude;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
 }
 
 /*

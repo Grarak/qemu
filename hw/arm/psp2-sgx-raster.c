@@ -7,6 +7,7 @@
 #include "qemu/bswap.h"
 #include "qemu/host-utils.h"
 #include "qemu/log.h"
+#include "qemu/lockable.h"
 #include "psp2-sgx-internal.h"
 #include "psp2-sgx-shader.h"
 
@@ -202,7 +203,6 @@ static uint8_t *texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayo
     }
     decoded_bytes = sgx_texture_decoded_bytes(layout);
     hash = texture_source_hash(data, raw_bytes);
-    texture_log(words, layout, data, raw_bytes, hash);
     /*
      * The same state and source bytes decode to the same texels, so the renderer
      * takes this in place of hashing the decoded texels to share uploads.
@@ -218,21 +218,30 @@ static uint8_t *texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayo
             return NULL;
         }
     }
-    cached = decoded_bytes >= SGX_TEXTURE_CACHE_MIN ?
-             texture_cache_find(s, words, hash, raw_bytes) : NULL;
-    if (cached && cached->texels) {
-        cached->used = ++s->texture_cache_clock;
-        *layout = cached->layout;
-        return g_memdup2(cached->texels, cached->decoded_bytes);
+    /* The render's tile workers share the cache with the TA (Psp2Sgx.texture_lock). */
+    if (decoded_bytes >= SGX_TEXTURE_CACHE_MIN) {
+        QEMU_LOCK_GUARD(&s->texture_lock);
+
+        cached = texture_cache_find(s, words, hash, raw_bytes);
+        if (cached && cached->texels) {
+            cached->used = ++s->texture_cache_clock;
+            *layout = cached->layout;
+            return g_memdup2(cached->texels, cached->decoded_bytes);
+        }
     }
     texels = g_malloc(decoded_bytes);
     sgx_texture_decode(layout, data, data + layout->index_bytes, texels);
-    if (cached) {
+    if (decoded_bytes >= SGX_TEXTURE_CACHE_MIN) {
+        QEMU_LOCK_GUARD(&s->texture_lock);
+
         /* Seen before with these bytes: worth keeping now. */
-        *cached = (struct SgxTextureCacheEntry){ 0 };
-        texture_cache_insert(s, words, hash, raw_bytes, layout, texels, decoded_bytes);
-    } else if (decoded_bytes >= SGX_TEXTURE_CACHE_MIN) {
-        texture_cache_insert(s, words, hash, raw_bytes, layout, NULL, 0);
+        cached = texture_cache_find(s, words, hash, raw_bytes);
+        if (cached && !cached->texels) {
+            *cached = (struct SgxTextureCacheEntry){ 0 };
+            texture_cache_insert(s, words, hash, raw_bytes, layout, texels, decoded_bytes);
+        } else if (!cached) {
+            texture_cache_insert(s, words, hash, raw_bytes, layout, NULL, 0);
+        }
     }
     return texels;
 }
