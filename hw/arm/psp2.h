@@ -74,6 +74,7 @@ void psp2_add_secmon(MemoryRegion *sysmem);
 /* Long-range and word timers; unit 5 of the long-range block is the system time. */
 void psp2_add_timers(MemoryRegion *sysmem, qemu_irq *pic);
 /* SPI0..2 with the Syscon MCU and the OLED panel, GPIO0/1, and the pervasive registers. */
+void psp2_add_lpddr(MemoryRegion *sysmem);
 void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic);
 /* IFTU0/1 with their control blocks, the IFTU2 blitter and DSI0. */
 void psp2_add_display(MemoryRegion *sysmem, qemu_irq *pic);
