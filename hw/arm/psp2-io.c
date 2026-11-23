@@ -104,6 +104,17 @@ static void psp2_uart_module_watch(Psp2UartState *s, uint8_t ch)
                 }
             }
         }
+        if (s->line[0] == '[' && strstr((const char *)s->line, "]:Starting...")) {
+            const char *l = (const char *)s->line;
+            char name[32];
+            size_t len = strcspn(l + 1, " ]");
+
+            if (len < sizeof(name)) {
+                memcpy(name, l + 1, len);
+                name[len] = 0;
+                psp2_module_started(name);
+            }
+        }
         if (s->line[0] == '[' && strstr((const char *)s->line, "]:text=0x")) {
             const char *l = (const char *)s->line;
             const char *text = strstr(l, "text=0x"), *data = strstr(l, "data=0x");
@@ -1947,22 +1958,6 @@ void psp2_syscon_cp_wire(DeviceState *cp)
     psp2_cp_gio_output(cp, PSP2_CP_GIO_VITA_POWER_KEY,
                        qemu_allocate_irq(psp2_syscon_cp_power_key, sc, 0));
     qemu_register_reset(psp2_syscon_cp_reset, sc);
-}
-
-static void psp2_syscon_dump_context(Psp2Syscon *sc, const char *when)
-{
-    uint32_t ctx[0x68 / 4];
-
-    if (!sc->reset_context_pa) {
-        return;
-    }
-    address_space_read(&address_space_memory, sc->reset_context_pa,
-                       MEMTXATTRS_UNSPECIFIED, ctx, sizeof(ctx));
-    fprintf(stderr, "SYSCON context %s @%08x:", when, sc->reset_context_pa);
-    for (unsigned i = 0; i < ARRAY_SIZE(ctx); i++) {
-        fprintf(stderr, " %08x", ldl_le_p(&ctx[i]));
-    }
-    fprintf(stderr, "\n");
 }
 
 static void psp2_syscon_power_button(Psp2Syscon *sc, bool held)

@@ -36,6 +36,8 @@
 #include "system/address-spaces.h"
 #include "crypto/aes.h"
 #include "crypto/hash.h"
+#include "hw/intc/arm_gic.h"
+#include "hw/intc/gic_internal.h"
 #include "crypto/hmac.h"
 
 #include "psp2.h"
@@ -616,6 +618,7 @@ static void psp2_maika_arm2cry_ack(Psp2Maika *s, unsigned n)
 }
 
 /* The Cmep writing cry2arm[n] is what tells the ARM a request finished. */
+
 static void psp2_maika_cry2arm(Psp2Maika *s, unsigned n)
 {
     if (s->cry2arm_irq[n]) {

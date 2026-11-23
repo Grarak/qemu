@@ -1098,6 +1098,9 @@ static uint8_t gic_dist_readb(void *opaque, hwaddr offset, MemTxAttrs attrs)
                 res = 0;
             } else if (irq < GIC_INTERNAL) {
                 res = cm;
+            } else if (s->security_extn && !attrs.secure &&
+                       !GIC_DIST_TEST_GROUP(irq, 1 << cpu)) {
+                res = 0;        /* Group 0 target fields are RAZ/WI to Non-secure */
             } else {
                 res = GIC_DIST_TARGET(irq);
             }
@@ -1422,6 +1425,15 @@ static void gic_dist_writeb(void *opaque, hwaddr offset,
                 value = 0;
             } else if (irq < GIC_INTERNAL) {
                 value = ALL_CPU_MASK;
+            }
+            if (s->security_extn && !attrs.secure &&
+                !GIC_DIST_TEST_GROUP(irq, 1 << cpu)) {
+                /*
+                 * GICv2 (IHI 0048B) 4.3.12: with the Security Extensions the
+                 * target fields of Group 0 interrupts are RAZ/WI to Non-secure
+                 * accesses unless GICD_NSACR opens them (not modelled).
+                 */
+                return;
             }
             s->irq_target[irq] = value & ALL_CPU_MASK;
             if (irq >= GIC_INTERNAL && s->irq_state[irq].pending) {

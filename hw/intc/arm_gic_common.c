@@ -283,6 +283,15 @@ static void arm_gic_common_reset_hold(Object *obj, ResetType type)
     }
 
     memset(s->irq_state, 0, GIC_MAXIRQ * sizeof(gic_irq_state));
+    /*
+     * The Active Priority Registers reset to zero as well: the running
+     * priority is recomputed from them on every priority drop, so a bit
+     * left over from an interrupt that was active across the reset would
+     * mask everything at or below its priority from then on.
+     */
+    memset(s->apr, 0, sizeof(s->apr));
+    memset(s->nsapr, 0, sizeof(s->nsapr));
+    memset(s->h_apr, 0, sizeof(s->h_apr));
     arm_gic_common_reset_irq_state(s, 0, resetprio);
 
     if (s->virt_extn) {

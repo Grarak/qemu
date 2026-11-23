@@ -9288,7 +9288,8 @@ static void psp2_env_probe_add_one(CPUState *cpu, uint32_t va, unsigned id, unsi
  * loader banner appears; module bases change from boot to boot).  count (default 1) is
  * the number of hits; a probe that has hits left is re-armed by the next hit of any other
  * probe, so pair a repeating probe with another one on its path.  With PSP2_PROBES_AFTER
- * the probes stay unarmed until that guest time.  PSP2_PROBE_WATCH="addr,...|p:pa,..."
+ * the probes stay unarmed until that guest time.  Module probes go in at the module's
+ * "Starting..." line, after its relocations.  PSP2_PROBE_WATCH="addr,...|p:pa,...|sp:N"
  * prints those words at every hit, addr being absolute or "Module[.data]+0xoff".
  */
 static void psp2_env_probe_parse(const char *module)
@@ -9371,7 +9372,13 @@ void psp2_module_loaded(const char *name, uint32_t text, uint32_t data)
         m->text = text;
         m->data = data;
     }
-    if (getenv("PSP2_PROBES") && strstr(getenv("PSP2_PROBES"), name)) {
+}
+
+void psp2_module_started(const char *name);
+void psp2_module_started(const char *name)
+{
+    if (getenv("PSP2_PROBES") && strstr(getenv("PSP2_PROBES"), name) &&
+        psp2_module_find(name, strlen(name))) {
         psp2_env_probe_parse(name);
     }
 }
@@ -9387,6 +9394,25 @@ static void psp2_probe_watch(CPUState *cs)
     while (*spec) {
         char *end;
         bool phys = spec[0] == 'p' && spec[1] == ':';
+
+        if (spec[0] == 's' && spec[1] == 'p' && spec[2] == ':') {
+            /* sp:N dumps N words from the current SP (the stack frame at the hit) */
+            CPUARMState *env = cpu_env(cs);
+            unsigned n = strtoul(spec + 3, &end, 10);
+            uint32_t sp = env->regs[13];
+
+            for (unsigned i = 0; i < n && i < 256; i++) {
+                uint32_t word = 0xdeadbeef;
+
+                cpu_memory_rw_debug(cs, sp + 4 * i, &word, 4, false);
+                fprintf(stderr, " %08x=%08x", sp + 4 * i, word);
+            }
+            spec = *end == ',' ? end + 1 : end;
+            if (*end != ',' && *end) {
+                break;
+            }
+            continue;
+        }
         uint32_t addr = phys ? strtoul(spec + 2, &end, 16) : psp2_module_resolve(spec, &end);
         uint32_t word = 0xdeadbeef;
 

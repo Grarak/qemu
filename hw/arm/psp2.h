@@ -233,6 +233,7 @@ bool psp2_probe_arm_va(CPUState *cs, uint32_t va);
 void psp2_appmgr_probe_install(uint32_t text_va);
 void psp2_env_probe_install(void);
 void psp2_module_loaded(const char *name, uint32_t text, uint32_t data);
+void psp2_module_started(const char *name);
 void psp2_env_probes_pause(void);
 void psp2_pfsmgr_probe_install(uint32_t text_va);
 /* The MAIKA register file at 0xE0000000 that the ARM and the Cmep share. */
