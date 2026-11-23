@@ -76,7 +76,8 @@ void psp2_add_timers(MemoryRegion *sysmem, qemu_irq *pic);
 /* SPI0..2 with the Syscon MCU and the OLED panel, GPIO0/1, and the pervasive registers. */
 void psp2_add_debug_sdio(MemoryRegion *sysmem);
 void psp2_add_lpddr(MemoryRegion *sysmem);
-void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic);
+void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic,
+                 const char *syscon_nvs_path);
 /* Toshiba UDC2 cores at Kermit's two USB device-controller ports. */
 void psp2_add_udcs(MemoryRegion *sysmem, qemu_irq *pic);
 void psp2_udc_set_reset(unsigned bus, bool asserted);

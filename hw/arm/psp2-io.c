@@ -625,9 +625,62 @@ static Psp2Gpio *psp2_add_gpio(MemoryRegion *sysmem, int bus, hwaddr base, qemu_
 typedef struct Psp2Syscon {
     Psp2Spi *spi;
     Psp2Gpio *gpio;
+    uint8_t scratch[0x100];
+    uint8_t nvs[0xb60];
+    /*
+     * Ernie's power-on counter in half seconds, read with command 0x11 and set with
+     * 0x81. SceRtc works the current date out of it, so it has to keep counting from
+     * whatever was last set rather than restart or stand still.
+     */
+    uint32_t clock_ticks;
+    int64_t clock_ns;           /* virtual time clock_ticks was set at */
 } Psp2Syscon;
 
-static int psp2_syscon_reply(uint16_t cmd, const uint8_t *req, int req_len, uint8_t *data)
+static int psp2_syscon_read_store(const uint8_t *store, size_t store_size,
+                                 const uint8_t *req, int req_len, uint8_t *data)
+{
+    if (req_len < 3) {
+        return -1;
+    }
+    unsigned offset = lduw_le_p(req), length = req[2];
+    if (length > 64 || offset > store_size || length > store_size - offset) {
+        return -1;
+    }
+    memcpy(data, store + offset, length);
+    return length;
+}
+
+static int psp2_syscon_write_store(uint8_t *store, size_t store_size,
+                                   const uint8_t *req, int req_len)
+{
+    if (req_len < 3) {
+        return -1;
+    }
+    unsigned offset = lduw_le_p(req), length = req[2];
+    if (length > 64 || offset > store_size || length > store_size - offset ||
+        req_len < 3 + length) {
+        return -1;
+    }
+    memcpy(store + offset, req + 3, length);
+    return 0;
+}
+
+/*
+ * Ernie counts half seconds since it was powered on ("each second the counter
+ * automatically increases by 2"), and SceRtc turns that into the date: it reads the
+ * counter, resets it, and folds what it read into its own base (around its
+ * SceSysconForDriver_D7BEFF8B call). Answering 0x11 with no payload left that
+ * addition reading an unset value, so the count has to be real.
+ */
+static uint32_t psp2_syscon_clock(const Psp2Syscon *sc)
+{
+    int64_t elapsed = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - sc->clock_ns;
+
+    return sc->clock_ticks + (uint32_t)(elapsed / (NANOSECONDS_PER_SECOND / 2));
+}
+
+static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
+                             const uint8_t *req, int req_len, uint8_t *data)
 {
     if (getenv("PSP2_SYSCON_TRACE")) {
         fprintf(stderr, "SYSCON cmd=%04x len=%d sub=%02x\n", cmd, req_len,
@@ -650,13 +703,48 @@ static int psp2_syscon_reply(uint16_t cmd, const uint8_t *req, int req_len, uint
     case 0x0010:    /* wakeup factor: 0xff14 cold boot, 0xff80 resume */
         stw_le_p(data, 0xff14);
         return 2;
-    case 0x0090:    /* read scratch pad: offset, length */
-    case 0x1082:    /* read non-volatile storage: offset (2 bytes), length */
-        {
-            int n = req_len > 2 ? req[2] : 4;
-            memset(data, 0xff, MIN(n, 64));
-            return MIN(n, 64);
+    case 0x0011:    /* sceSysconGetClockForDriver: power-on time in half seconds */
+        stl_le_p(data, psp2_syscon_clock(sc));
+        return 4;
+    case 0x0081:    /* sceSysconSetClockForDriver: sets that counter */
+        if (req_len < 4) {
+            return -1;
         }
+        sc->clock_ticks = ldl_le_p(req);
+        sc->clock_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        return 0;
+    case 0x0090:    /* read scratch pad: offset, length */
+        return psp2_syscon_read_store(sc->scratch, sizeof(sc->scratch),
+                                      req, req_len, data);
+    case 0x0091:    /* write scratch pad: offset, length, data */
+        return psp2_syscon_write_store(sc->scratch, sizeof(sc->scratch),
+                                       req, req_len);
+    case 0x0801:
+        /*
+         * Cold reset (wiki sceSysconSetPowerModeForDriver type 2, sent without
+         * data; ScePower's cold reset ends in sceSysconErnieResetForDriver).
+         * Ernie restarts the SoC as a cold boot: wakeup factor bit 7 clear, so Second Loader reloads
+         * the KBL instead of resuming.
+         *
+         * Not modelled: the same packet sent raw by the secure kernel loader's
+         * SMC 0x11A power routine has been seen to blank the display without
+         * resetting a DevKit; what Ernie saw differently is unknown, so the
+         * model resets for both.
+         */
+        if (getenv("PSP2_SYSCON_TRACE")) {
+            fprintf(stderr, "SYSCON cold reset: SoC restart, wakeup=ff14\n");
+        }
+        timer_del(sc->reset_timer);
+        sc->wakeup_factor = 0xff14;
+        sc->soc_off = false;
+        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+        return 0;
+    case 0x1082:    /* read non-volatile storage: offset, length */
+        return psp2_syscon_read_store(sc->nvs, sizeof(sc->nvs),
+                                      req, req_len, data);
+    case 0x1083:    /* write non-volatile storage: offset, length, data */
+        return psp2_syscon_write_store(sc->nvs, sizeof(sc->nvs),
+                                       req, req_len);
     case 0x0100:    /* runtime controls: buttons are active low */
         if (getenv("PSP2_SYSCON_TRACE")) {
             fprintf(stderr, "SYSCON controls=%08x now=%" PRId64 "\n",
@@ -696,8 +784,9 @@ static int psp2_syscon_reply(uint16_t cmd, const uint8_t *req, int req_len, uint
 static void psp2_syscon_transact(Psp2Syscon *sc)
 {
     Psp2Spi *spi = sc->spi;
-    uint8_t req[128], rsp[128], data[64];
+    uint8_t req[128], rsp[128], data[64] = {};
     int i, req_len, n, len, sum;
+    bool failed;
     uint16_t cmd;
 
     for (i = 0; i < spi->tx_count; i++) {
@@ -708,13 +797,15 @@ static void psp2_syscon_transact(Psp2Syscon *sc)
     cmd = req[0] | (req[1] << 8);
     req_len = req[2];
 
-    n = psp2_syscon_reply(cmd, req + 3, req_len - 1, data);
+    n = psp2_syscon_reply(sc, cmd, req + 3, req_len - 1, data);
+    failed = n < 0;
+    n = MAX(n, 0);
     len = n + 2;                        /* result + data + checksum */
     memset(rsp, 0, sizeof(rsp));
     rsp[0] = 0;                         /* Ernie status: normal mode */
     rsp[1] = 0;
     rsp[2] = len;
-    rsp[3] = 0;                         /* result: ok (bit 5 = error) */
+    rsp[3] = failed ? 0x20 : 0;         /* result: bit 5 marks command error */
     memcpy(rsp + 4, data, n);
     for (sum = 0, i = 0; i < 4 + n; i++) {
         sum += rsp[i];
@@ -738,14 +829,48 @@ static void psp2_syscon_gpio_changed(Psp2Gpio *g, uint32_t old, uint32_t new)
     }
 }
 
-static void psp2_add_syscon(Psp2Spi *spi, Psp2Gpio *gpio)
+static const VMStateDescription vmstate_psp2_syscon = {
+    .name = "psp2.syscon",
+    .version_id = 2,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(scratch, Psp2Syscon, 0x100),
+        VMSTATE_UINT8_ARRAY(nvs, Psp2Syscon, 0xb60),
+        VMSTATE_UINT32_V(clock_ticks, Psp2Syscon, 2),
+        VMSTATE_INT64_V(clock_ns, Psp2Syscon, 2),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void psp2_add_syscon(Psp2Spi *spi, Psp2Gpio *gpio,
+                            const char *nvs_path)
 {
     Psp2Syscon *sc = g_new0(Psp2Syscon, 1);
+    g_autofree char *contents = NULL;
+    gsize length = 0;
 
     sc->spi = spi;
     sc->gpio = gpio;
+    gpio->mask[0] &= ~(1u << PSP2_GPIO_SYSCON_IN);
+    memset(sc->nvs, 0xff, sizeof(sc->nvs));
+    if (nvs_path) {
+        g_autoptr(GError) error = NULL;
+
+        if (!g_file_get_contents(nvs_path, &contents, &length, &error)) {
+            error_report("psp2.syscon: cannot read NVS image '%s': %s",
+                         nvs_path, error->message);
+            exit(EXIT_FAILURE);
+        }
+        if (length != 0x400 && length != sizeof(sc->nvs)) {
+            error_report("psp2.syscon: NVS image '%s' is %zu bytes; expected 0x400 or 0xb60",
+                         nvs_path, length);
+            exit(EXIT_FAILURE);
+        }
+        memcpy(sc->nvs, contents, length);
+    }
     gpio->slave = sc;
     gpio->output_changed = psp2_syscon_gpio_changed;
+    vmstate_register(NULL, 0, &vmstate_psp2_syscon, sc);
 }
 
 /* --------------------------------------------------------------------------------------
@@ -1504,7 +1629,8 @@ static void psp2_add_i2c(MemoryRegion *sysmem, int unit, qemu_irq *pic)
     memory_region_add_subregion_overlap(sysmem, PSP2_I2C_BASE + unit * 0x10000, &b->iomem, 1);
 }
 
-void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic)
+void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic,
+                 const char *syscon_nvs_path)
 {
     static const int gpio0_irqs[PSP2_GPIO_GATES] = { 248, 249, 250, 251, 252 };
     static const int gpio1_irqs[PSP2_GPIO_GATES] = { 253, 254, 49, 50, 51 };
@@ -1520,7 +1646,7 @@ void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic)
     }
     gpio0 = psp2_add_gpio(sysmem, 0, PSP2_GPIO0_BASE, pic, gpio0_irqs);
     psp2_add_gpio(sysmem, 1, PSP2_GPIO1_BASE, pic, gpio1_irqs);
-    psp2_add_syscon(spi[0], gpio0);
+    psp2_add_syscon(spi[0], gpio0, syscon_nvs_path);
     psp2_add_pervasive(sysmem, pic);
 }
 

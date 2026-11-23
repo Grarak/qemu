@@ -79,11 +79,25 @@ static uint16_t psp2_dtype = 0x0101;    /* the firmware booted is the DevKit bui
 static char *skbl_prefix;
 static char *skbl_auth_self;
 static char *skbl_prog_rvk;
+static char *syscon_nvs_path;
 
 /* --------------------------------------------------------------------------------------
  * kbl_param: SceBootArgs as SBL leaves it (layout: vitasdk psp2kern/kernel/kbl/kbl.h, enso_ex
  * core/nskbl.h).
  */
+/* Syscon NVS 0x486, or 0xff (not set) when no image reaches that far. */
+static uint8_t psp2_nvs_mc_emulation(void)
+{
+    g_autofree char *nvs = NULL;
+    gsize nvs_len = 0;
+
+    if (!syscon_nvs_path || !g_file_get_contents(syscon_nvs_path, &nvs, &nvs_len, NULL) ||
+        nvs_len <= 0x486) {
+        return 0xff;
+    }
+    return nvs[0x486];
+}
+
 static void psp2_build_kbl_param(uint8_t *b)
 {
     memset(b, 0, 0x200);
@@ -134,6 +148,12 @@ static void psp2_build_kbl_param(uint8_t *b)
      */
     static const uint8_t boot_flags[] = { 0xff, 0x00, 0x00, 0xff, 0xff, 0xff };
     memcpy(b + 0x30, boot_flags, sizeof(boot_flags));
+    /*
+     * The memory card emulation flag is the one the NVS image decides, as on hardware: with
+     * bit 0 clear ksceSysrootIsNonRemovableCardMode answers true and SceIofilemgr mounts ux0:
+     * from the eMMC's int-lp-ign-userext partition instead of the memory card's.
+     */
+    b[0x35] = psp2_nvs_mc_emulation();
     stl_le_p(b + 0xa8, 0x1d3a5b7f);        /* __stack_chk_guard, re-exported by SceSysmem */
     stl_le_p(b + 0xc0, 0x00000010);        /* sleep factor */
     stl_le_p(b + 0xc4, 0x0000ff14);        /* wakeup factor: cold boot */
@@ -322,7 +342,7 @@ static void psp2_init(MachineState *machine)
     create_unimplemented_device("psp2.mmio", PSP2_MMIO_BASE, PSP2_MMIO_SIZE);
 
     psp2_add_secmon(sysmem);
-    psp2_add_io(sysmem, pic);
+    psp2_add_io(sysmem, pic, syscon_nvs_path);
     psp2_add_udcs(sysmem, pic);
     psp2_add_lpddr(sysmem);
     psp2_add_debug_sdio(sysmem);
@@ -451,6 +471,17 @@ static void psp2_set_skbl_prog_rvk(Object *obj, const char *value, Error **errp)
 {
     g_free(skbl_prog_rvk);
     skbl_prog_rvk = g_strdup(value);
+}
+
+static char *psp2_get_syscon_nvs(Object *obj, Error **errp)
+{
+    return g_strdup(syscon_nvs_path);
+}
+
+static void psp2_set_syscon_nvs(Object *obj, const char *value, Error **errp)
+{
+    g_free(syscon_nvs_path);
+    syscon_nvs_path = g_strdup(value);
 }
 
 static char *psp2_get_cmep(Object *obj, Error **errp)
@@ -589,6 +620,12 @@ static void psp2_machine_class_init(ObjectClass *oc, const void *data)
                                   psp2_set_skbl_prog_rvk);
     object_class_property_set_description(oc, "skbl-prog-rvk",
         "original SLB2 prog_rvk.srvk placed after kprx_auth_sm.self");
+    object_class_property_add_str(oc, "syscon-nvs",
+                                  psp2_get_syscon_nvs,
+                                  psp2_set_syscon_nvs);
+    object_class_property_set_description(oc, "syscon-nvs",
+        "raw 0x400-byte secure or 0xb60-byte complete Syscon NVS image; "
+        "writes remain local to the running machine and snapshots");
 }
 
 static const TypeInfo psp2_machine_type = {
