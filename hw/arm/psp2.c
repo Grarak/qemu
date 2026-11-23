@@ -89,6 +89,7 @@ static char *syscon_touch;
 bool psp2_syscon_rtc_lost;
 static char *cp_usb;
 static char *usb_host;
+static char *usb_ip;
 static uint32_t usb_bus = 1;
 static uint32_t usb_ip_bus;    /* 0: usb-bus */
 
@@ -433,15 +434,33 @@ static void psp2_init(MachineState *machine)
     psp2_add_io(sysmem, pic, syscon_nvs_path, syscon_input, syscon_touch,
                 psp2_dtype == 0x0101);
     psp2_add_udcs(sysmem, pic);
-    if (usb_host) {
-        Chardev *chr = qemu_chr_find(usb_host);
+    if (usb_host || usb_ip) {
+        unsigned ip_bus = usb_ip_bus ? usb_ip_bus : usb_bus;
+        Chardev *chr = NULL;
 
-        if (!chr) {
-            error_report("psp2: usb-host names no chardev '%s'", usb_host);
+        if (usb_host && usb_ip && ip_bus == usb_bus) {
+            error_report("psp2: usb-host and usb-ip both take the far end of the "
+                         "same USB cable; put usb-ip on the other port with usb-ip-bus");
             exit(1);
         }
-        /* SceDbgUsb, DfMgr's USB transport for host0:, runs on bus 1. */
-        psp2_add_usb_host(1, chr);
+        if (usb_host) {
+            chr = qemu_chr_find(usb_host);
+            if (!chr) {
+                error_report("psp2: usb-host names no chardev '%s'", usb_host);
+                exit(1);
+            }
+        }
+        /*
+         * Bus 1 by default: SceDbgUsb, DfMgr's USB transport for host0:, runs there.
+         * Bus 2 is the multi-connector that SceUdcd and Linux's vita-udc drive.
+         * With both hosts, DECI keeps its port and USB/IP takes the other one.
+         */
+        if (usb_host && usb_ip) {
+            psp2_add_usb_host(usb_bus, chr, NULL);
+            psp2_add_usb_host(ip_bus, NULL, usb_ip);
+        } else {
+            psp2_add_usb_host(usb_ip ? ip_bus : usb_bus, chr, usb_ip);
+        }
     }
     psp2_add_lpddr(sysmem);
     /* With the CP board below, the board hosts the debug SDIO cards. */
@@ -778,6 +797,17 @@ static void psp2_set_usb_host(Object *obj, const char *value, Error **errp)
     usb_host = g_strdup(value);
 }
 
+static char *psp2_get_usb_ip(Object *obj, Error **errp)
+{
+    return g_strdup(usb_ip);
+}
+
+static void psp2_set_usb_ip(Object *obj, const char *value, Error **errp)
+{
+    g_free(usb_ip);
+    usb_ip = g_strdup(value);
+}
+
 static void psp2_get_usb_bus(Object *obj, Visitor *v, const char *name,
                              void *opaque, Error **errp)
 {
@@ -991,6 +1021,11 @@ static void psp2_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "usb-host",
         "chardev id for a PC on the Vita's own USB port: an HLE USB host plugs in the "
         "cable, enumerates the device and carries its bulk endpoints as DECI4p packets");
+    object_class_property_add_str(oc, "usb-ip", psp2_get_usb_ip, psp2_set_usb_ip);
+    object_class_property_set_description(oc, "usb-ip",
+        "socket address, such as tcp:127.0.0.1:3240, to offer the Vita's own USB port "
+        "on over USB/IP: once the device has enumerated, 'usbip attach' gives it to "
+        "this machine's kernel, which drives it as a real USB device");
     object_class_property_add(oc, "usb-bus", "uint32", psp2_get_usb_bus,
                               psp2_set_usb_bus, NULL, NULL);
     object_class_property_set_description(oc, "usb-bus",

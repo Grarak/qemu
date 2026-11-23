@@ -11,15 +11,23 @@
  * pair, and DECI4p's DfMgr sends the protocols of its USB unit there,
  * host0:'s DRFP among them.  Neither the PC's USB
  * host nor its software is in the firmware dump, so this device stands in
- * for the cable and the host, and a chardev carries the DECI4p stream to a
- * Target Manager stand-in.  udcd, SceDbgUsb and DfMgr stay LLE.
+ * for the cable and the host.  udcd, SceDbgUsb and DfMgr stay LLE.
+ *
+ * What happens once the device is enumerated depends on how it was asked for.
+ * A chardev carries the bulk endpoints as a DECI4p stream to a Target Manager
+ * stand-in.  The usbip property instead hands the enumerated device to the
+ * host's own kernel (psp2-usbip.c), which puts it in the host's USB tree, so
+ * Target Manager can be an ordinary libusb program.
  *
  * The cable is plugged in from power-on, so the port has VBUS when udcd
  * activates it.  The host works on the virtual clock, one poll per
  * millisecond.  Once the driver pulls DP up with USB_Ready it waits 100 ms of
  * attach debounce, drives a 10 ms high-speed bus reset, allows 10 ms of
  * reset recovery, then enumerates with standard requests only, each with
- * 5 seconds to complete, and selects configuration 1.
+ * 5 seconds to complete, and selects configuration 1.  With the usbip property
+ * it stops short of that last step and leaves the device unconfigured, because
+ * the importing kernel is then the host and configures it itself; SceDbgUsb
+ * takes a second SET_CONFIGURATION as a disconnection.
  *
  * SceDbgUsb keeps an OUT transfer only if it begins with a DECI4p header, so
  * each DECI4p packet from the chardev goes out as one transfer, followed by a
@@ -48,6 +56,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Psp2UsbHostState, PSP2_USB_HOST)
 #define HOST_CONTROL_MS         5000
 #define HOST_EP0_PACKET         64
 #define HOST_DESC_MAX           512
+#define HOST_DEVICE_DESC        18
 #define HOST_IN_MAX             0x4000
 #define HOST_OUT_MAX            0x11000     /* the largest DECI4p packet */
 #define HOST_OUT_BURST          16
@@ -83,6 +92,8 @@ struct Psp2UsbHostState {
 
     uint32_t bus;
     CharFrontend chr;
+    char *usbip_addr;
+    Psp2Usbip *usbip;
     QEMUTimer *timer;
 
     uint32_t phase;             /* HostPhase */
@@ -93,6 +104,11 @@ struct Psp2UsbHostState {
     uint32_t stage;             /* ControlStage */
     uint8_t desc[HOST_DESC_MAX];
     uint32_t desc_len;
+
+    /* Kept for psp2-usbip.c, which reports what an enumerated device is. */
+    uint8_t device_desc[HOST_DEVICE_DESC];
+    uint8_t config_desc[HOST_DESC_MAX];
+    uint32_t config_len;
 
     uint32_t bulk_in;
     uint32_t bulk_out;
@@ -186,11 +202,12 @@ static void host_enumerate(Psp2UsbHostState *s)
     }
     switch (s->step) {
     case ENUM_DEVICE:
-        if (s->desc_len < 18 || s->desc[1] != 1) {
+        if (s->desc_len < HOST_DEVICE_DESC || s->desc[1] != 1) {
             error_report("psp2.usb-host: no device descriptor");
             s->phase = HOST_FAILED;
             return;
         }
+        memcpy(s->device_desc, s->desc, HOST_DEVICE_DESC);
         info_report("psp2.usb-host: bus %u device %04x:%04x", s->bus,
                     lduw_le_p(s->desc + 8), lduw_le_p(s->desc + 10));
         s->step = ENUM_ADDRESS;
@@ -211,10 +228,34 @@ static void host_enumerate(Psp2UsbHostState *s)
                            MIN(lduw_le_p(s->desc + 2), HOST_DESC_MAX));
         break;
     case ENUM_CONFIG:
-        if (!host_parse_config(s)) {
+        /*
+         * The chardev pump needs a bulk pair; over USB/IP the importing host drives
+         * whatever the device has (a UVC camera's bulk IN alone).
+         */
+        if (!host_parse_config(s) && !s->usbip) {
             error_report("psp2.usb-host: the configuration has no bulk endpoint pair");
             s->phase = HOST_FAILED;
             return;
+        }
+        s->config_len = s->desc_len;
+        memcpy(s->config_desc, s->desc, s->desc_len);
+        if (s->usbip) {
+            /*
+             * A real DevKit has one host, so SceDbgUsb is configured once.  Over
+             * USB/IP the importing kernel is that host and sends its own
+             * SET_CONFIGURATION, and configuring the device here as well makes
+             * SceDbgUsb tear the connection down ("USB: disconnected", then
+             * "connecting") and leave its bulk endpoints unarmed, so every later
+             * transfer NAKs for good.  The descriptors read so far are all the
+             * import reply has to describe.
+             */
+            info_report("psp2.usb-host: bus %u enumerated; bulk IN %u, OUT %u, "
+                        "%u-byte packets, left for the importing host to configure",
+                        s->bus, s->bulk_in, s->bulk_out, s->bulk_max_packet);
+            s->phase = HOST_CONFIGURED;
+            psp2_usbip_export(s->usbip, s->device_desc, s->config_desc,
+                              s->config_len);
+            break;
         }
         s->step = ENUM_SET_CONFIG;
         host_control_start(s, 0x00, 9, 1, 0);           /* SET_CONFIGURATION 1 */
@@ -276,7 +317,12 @@ static void host_pump(Psp2UsbHostState *s)
     uint8_t buf[HOST_IN_MAX];
     int r, i;
 
-    for (i = 0; i < HOST_OUT_BURST; i++) {
+    /*
+     * A socket chardev drops writes until its peer connects (reconnect-ms polls): leave
+     * the Vita's IN data queued instead, as a PC that is not reading yet would. Otherwise
+     * dfmgr's early protocol announcements (TTYP0-7) vanish and those ports never open.
+     */
+    for (i = 0; i < HOST_OUT_BURST && qemu_chr_fe_backend_open(&s->chr); i++) {
         r = psp2_udc_host_in(s->bus, s->bulk_in, buf, sizeof(buf));
         if (r <= 0) {
             break;
@@ -284,6 +330,19 @@ static void host_pump(Psp2UsbHostState *s)
         qemu_chr_fe_write_all(&s->chr, buf, r);
     }
     for (i = 0; i < HOST_OUT_BURST && host_send_packet(s); i++) {
+    }
+}
+
+/*
+ * The device left the bus (the Vita dropped its pull-up, or the whole machine was reset):
+ * a PC sees its USB device vanish, so the link to the PC goes as well. The socket chardev
+ * reconnects by itself (reconnect-ms), and the PC's Target Manager starts a fresh link,
+ * as it would for a replugged device.
+ */
+static void host_unplug(Psp2UsbHostState *s)
+{
+    if (!s->usbip && qemu_chr_fe_backend_open(&s->chr)) {
+        qemu_chr_fe_disconnect(&s->chr);
     }
 }
 
@@ -297,6 +356,10 @@ static void host_tick(void *opaque)
             s->phase = HOST_DETACHED;
             s->out_len = 0;
             s->out_zlp = false;
+            if (s->usbip) {
+                psp2_usbip_unexport(s->usbip);
+            }
+            host_unplug(s);
             qemu_chr_fe_accept_input(&s->chr);
         }
     } else {
@@ -331,7 +394,11 @@ static void host_tick(void *opaque)
             host_enumerate(s);
             break;
         case HOST_CONFIGURED:
-            host_pump(s);
+            if (s->usbip) {
+                psp2_usbip_pump(s->usbip);
+            } else {
+                host_pump(s);
+            }
             break;
         case HOST_FAILED:
             break;
@@ -344,13 +411,22 @@ static int host_can_receive(void *opaque)
 {
     Psp2UsbHostState *s = opaque;
 
-    return s->phase == HOST_CONFIGURED ? sizeof(s->out) - s->out_len : 0;
+    return sizeof(s->out) - s->out_len;
 }
 
+/*
+ * What a PC writes while the device is not configured goes nowhere, as a write to an absent
+ * USB device fails. Held back instead, it all reached the Vita the moment dbgusb armed its
+ * two OUT requests at SET_CONFIGURATION, before DfMgr reads them: both requests then sat
+ * unread and the link never took another transfer (DfMgr stuck at "USB: connecting").
+ */
 static void host_receive(void *opaque, const uint8_t *buf, int size)
 {
     Psp2UsbHostState *s = opaque;
 
+    if (s->phase != HOST_CONFIGURED) {
+        return;
+    }
     memcpy(s->out + s->out_len, buf, size);
     s->out_len += size;
 }
@@ -359,6 +435,14 @@ static void host_reset(DeviceState *dev)
 {
     Psp2UsbHostState *s = PSP2_USB_HOST(dev);
 
+    if (s->phase != HOST_DETACHED) {
+        info_report("psp2.usb-host: bus %u device gone with the machine reset", s->bus);
+        if (s->usbip) {
+            /* The importing host's vhci port goes too; it imports the new device afresh. */
+            psp2_usbip_unexport(s->usbip);
+        }
+        host_unplug(s);
+    }
     s->phase = HOST_DETACHED;
     s->out_len = 0;
     s->out_zlp = false;
@@ -369,6 +453,12 @@ static void host_realize(DeviceState *dev, Error **errp)
 {
     Psp2UsbHostState *s = PSP2_USB_HOST(dev);
 
+    if (s->usbip_addr) {
+        s->usbip = psp2_usbip_new(s->usbip_addr, s->bus, errp);
+        if (!s->usbip) {
+            return;
+        }
+    }
     s->timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, host_tick, s);
     qemu_chr_fe_set_handlers(&s->chr, host_can_receive, host_receive, NULL, NULL,
                              s, NULL, true);
@@ -388,6 +478,9 @@ static const VMStateDescription vmstate_host = {
         VMSTATE_UINT32(stage, Psp2UsbHostState),
         VMSTATE_UINT8_ARRAY(desc, Psp2UsbHostState, HOST_DESC_MAX),
         VMSTATE_UINT32(desc_len, Psp2UsbHostState),
+        VMSTATE_UINT8_ARRAY(device_desc, Psp2UsbHostState, HOST_DEVICE_DESC),
+        VMSTATE_UINT8_ARRAY(config_desc, Psp2UsbHostState, HOST_DESC_MAX),
+        VMSTATE_UINT32(config_len, Psp2UsbHostState),
         VMSTATE_UINT32(bulk_in, Psp2UsbHostState),
         VMSTATE_UINT32(bulk_out, Psp2UsbHostState),
         VMSTATE_UINT32(bulk_max_packet, Psp2UsbHostState),
@@ -401,6 +494,7 @@ static const VMStateDescription vmstate_host = {
 static const Property host_properties[] = {
     DEFINE_PROP_UINT32("bus", Psp2UsbHostState, bus, 1),
     DEFINE_PROP_CHR("chardev", Psp2UsbHostState, chr),
+    DEFINE_PROP_STRING("usbip", Psp2UsbHostState, usbip_addr),
 };
 
 static void host_class_init(ObjectClass *oc, const void *data)
@@ -425,11 +519,16 @@ static const TypeInfo host_types[] = {
 
 DEFINE_TYPES(host_types)
 
-void psp2_add_usb_host(unsigned bus, Chardev *chr)
+void psp2_add_usb_host(unsigned bus, Chardev *chr, const char *usbip)
 {
     DeviceState *dev = qdev_new(TYPE_PSP2_USB_HOST);
 
     qdev_prop_set_uint32(dev, "bus", bus);
-    qdev_prop_set_chr(dev, "chardev", chr);
+    if (chr) {
+        qdev_prop_set_chr(dev, "chardev", chr);
+    }
+    if (usbip) {
+        qdev_prop_set_string(dev, "usbip", usbip);
+    }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
 }

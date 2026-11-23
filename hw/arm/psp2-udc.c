@@ -21,6 +21,8 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "system/address-spaces.h"
+#include "hw/core/cpu.h"
+#include "target/arm/cpu.h"
 
 #define TYPE_PSP2_UDC "psp2-udc"
 OBJECT_DECLARE_SIMPLE_TYPE(Psp2UdcState, PSP2_UDC)
@@ -44,6 +46,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Psp2UdcState, PSP2_UDC)
 #define UDC_DMA_CONTROL_RUN      1
 #define UDC_DMA_CONTROL_CANCEL   2
 #define UDC_DMA_STATUS_COMPLETE  1
+#define UDC_DMA_STATUS_STOPPED   (1u << 18)
 #define UDC_DMA_MAX_DESCRIPTORS  128
 #define UDC_DMA_MAX_TRANSFER     (16 * 1024 * 1024)
 
@@ -568,6 +571,19 @@ int psp2_udc_host_out(unsigned bus, unsigned ep, const uint8_t *data,
     if (psp2_udc_direct_access(s, ep)) {
         return psp2_udc_direct_transfer(s, ep, false, (uint8_t *)data, length);
     }
+    if (ep == 0) {
+        if (psp2_udc_stalled(s, 0)) {
+            return -EPIPE;
+        }
+        /*
+         * A control write's data stage NAKs until the driver has taken the
+         * SETUP (Setup_Received clears ep0_mask), as the read's IN tokens do:
+         * udcd queues the receive for it while it dispatches the SETUP.
+         */
+        if (psp2_udc_setup_pending(s)) {
+            return -EAGAIN;
+        }
+    }
     fifo = &s->fifo[ep * PSP2_UDC_FIFO_SIZE];
     amount = MIN(length, (size_t)PSP2_UDC_FIFO_SIZE - s->fifo_len[ep]);
     memcpy(fifo + s->fifo_len[ep], data, amount);
@@ -703,6 +719,16 @@ static void psp2_udc_write_word(Psp2UdcState *s, hwaddr offset,
                 psp2_udc_dma_start(s, ep);
             } else if (value == UDC_DMA_CONTROL_CANCEL) {
                 psp2_udc_dma_cancel(s, ep);
+            } else if (!(value & UDC_DMA_CONTROL_RUN) && psp2_udc_dma_active(s, ep)) {
+                /*
+                 * udcd stops a busy channel by clearing RUN and leaves its
+                 * request to the DMA interrupt (UdcdAbortEndpoint 0x81006260),
+                 * whose status bit 18 completes it as cancelled and clears the
+                 * endpoint's transfer state (UdcdDmaIntrHandler 0x81006f90).
+                 * A host that stops reading mid-transfer (uvcvideo's
+                 * CLEAR_FEATURE(HALT) at stream off) leaves it so.
+                 */
+                psp2_udc_dma_complete(s, ep, UDC_DMA_STATUS_STOPPED);
             } else {
                 s->regs[offset >> 2] = value;
             }
@@ -854,10 +880,6 @@ void psp2_udc_set_reset(unsigned bus, bool asserted)
         return;
     }
     s = PSP2_UDC(psp2_udc_devices[bus]);
-    if (PSP2_ENV_SET("PSP2_UDC_TRACE") && asserted != s->held_in_reset) {
-        fprintf(stderr, "UDC%u reset %s ns=%" PRId64 "\n", bus,
-                asserted ? "asserted" : "released", qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
-    }
     if (asserted && !s->held_in_reset) {
         device_cold_reset(DEVICE(s));
     }

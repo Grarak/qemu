@@ -600,6 +600,24 @@ static const VMStateDescription vmstate_psp2_gpio = {
     }
 };
 
+/*
+ * UDC bus 2's cable sense on GPIO0 (SceUdcd sets its per-bus GPIO-VBUS flag for
+ * bus 2): port 5 is active low and is the attach interrupt (GpioSetIntrMode(0,5),
+ * EnableSubIntr(0xFA, 5), "SceUdcdAttachSubIntr" runs when it reads 0); port 12
+ * is read only after port 5 reads 0, and udcd keeps the port powered only when
+ * it reads 1 (udcd 0x8100598c, otherwise Pervasive powers port 2 down). Both
+ * follow the bus-2 cable, as Pervasive's VBUS state does.
+ */
+#define PSP2_GPIO0_USB2_ATTACH_N    5
+#define PSP2_GPIO0_USB2_PRESENT     12
+static Psp2Gpio *psp2_gpio0;
+static bool psp2_gpio0_usb2_cable;
+
+static uint32_t psp2_gpio0_usb2_levels(bool cable)
+{
+    return cable ? 1u << PSP2_GPIO0_USB2_PRESENT : 1u << PSP2_GPIO0_USB2_ATTACH_N;
+}
+
 static Psp2Gpio *psp2_add_gpio(MemoryRegion *sysmem, int bus, hwaddr base, qemu_irq *pic, const int *irqs)
 {
     Psp2Gpio *g = g_new0(Psp2Gpio, 1);
@@ -1850,6 +1868,11 @@ void psp2_io_set_usb_cable(unsigned port, bool present)
     p->usb_vbus = p->usb_cable;
     p->usb_vbus_irq_status |= 1u << (port * 4 + !present);
     psp2_usb_phy_update(p);
+    if (port == 2 && psp2_gpio0) {
+        psp2_gpio0_usb2_cable = present;
+        psp2_gpio_input_event_all_gates(psp2_gpio0, PSP2_GPIO0_USB2_PRESENT, present);
+        psp2_gpio_input_event_all_gates(psp2_gpio0, PSP2_GPIO0_USB2_ATTACH_N, !present);
+    }
 }
 
 static void psp2_pervasive2_write(void *opaque, hwaddr addr,
@@ -2485,6 +2508,7 @@ void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic, const char *syscon_nvs_pat
         psp2_add_i2c(sysmem, n, pic);
     }
     gpio0 = psp2_add_gpio(sysmem, 0, PSP2_GPIO0_BASE, pic, gpio0_irqs);
+    psp2_gpio0 = gpio0;
     psp2_add_gpio(sysmem, 1, PSP2_GPIO1_BASE, pic, gpio1_irqs);
     psp2_add_syscon(spi[0], gpio0, syscon_nvs_path, syscon_input, syscon_touch, has_cp);
     psp2_add_pervasive(sysmem, pic);

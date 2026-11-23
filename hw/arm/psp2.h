@@ -136,9 +136,24 @@ int psp2_udc_host_status(unsigned bus);
 void psp2_io_set_usb_cable(unsigned port, bool present);
 /*
  * An HLE PC USB host on UDC bus @bus (psp2-usb-host.c): it plugs in the cable,
- * enumerates the device and carries its bulk endpoints to and from @chr.
+ * enumerates the device and then either carries its bulk endpoints to and from
+ * @chr, or, when @usbip names a socket address, hands the enumerated device to
+ * the host's own kernel over USB/IP (psp2-usbip.c).
  */
-void psp2_add_usb_host(unsigned bus, Chardev *chr);
+void psp2_add_usb_host(unsigned bus, Chardev *chr, const char *usbip);
+/*
+ * A USB/IP server offering UDC bus @bus's device on @addr, as usbip-host does
+ * on a PC.  psp2_usbip_export() offers the device and describes it from the
+ * @device and @config descriptors the enumeration read, psp2_usbip_unexport()
+ * withdraws it when the cable goes away, and psp2_usbip_pump() moves the
+ * transfers the importing kernel has queued.
+ */
+typedef struct Psp2Usbip Psp2Usbip;
+Psp2Usbip *psp2_usbip_new(const char *addr, unsigned bus, Error **errp);
+void psp2_usbip_export(Psp2Usbip *u, const uint8_t *device,
+                       const uint8_t *config, size_t config_len);
+void psp2_usbip_unexport(Psp2Usbip *u);
+void psp2_usbip_pump(Psp2Usbip *u);
 /* IFTU0/1 with their control blocks, the IFTU2 blitter and DSI0. */
 void psp2_add_display(MemoryRegion *sysmem, qemu_irq *pic);
 /* DMAC0..DMAC5 and the DMAC5 key ring. */
