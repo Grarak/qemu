@@ -91,6 +91,18 @@ static char *qaf_root_path;
 static char *npdrm_rsa_root_path;
 bool psp2_npdrm_rsa_root_set;
 uint8_t psp2_npdrm_rsa_root[0x100];
+static char *msif_ecdsa_root_path;
+bool psp2_msif_ecdsa_root_set;
+uint8_t psp2_msif_ecdsa_root[PSP2_MSIF_ECDSA_TABLE_SIZE];
+static char *msif_media_key_path;
+bool psp2_msif_media_key_set;
+uint8_t psp2_msif_media_key[PSP2_MSIF_MEDIA_KEY_SIZE];
+static char *msif_auth_key_path;
+bool psp2_msif_auth_key_set;
+uint8_t psp2_msif_auth_key[PSP2_MSIF_AUTH_KEY_SIZE];
+static char *msif_card_cert_path;
+bool psp2_msif_card_cert_set;
+uint8_t psp2_msif_card_cert[PSP2_MSIF_CARD_CERT_SIZE];
 static uint8_t psp2_qa_flags[PSP2_QA_FLAGS_SIZE];
 bool psp2_syscon_rtc_lost;
 static char *cp_usb;
@@ -864,6 +876,114 @@ static void psp2_set_npdrm_rsa_root(Object *obj, const char *value, Error **errp
     psp2_npdrm_rsa_root_set = true;
 }
 
+static char *psp2_get_msif_ecdsa_root(Object *obj, Error **errp)
+{
+    return g_strdup(msif_ecdsa_root_path);
+}
+
+static void psp2_set_msif_ecdsa_root(Object *obj, const char *value,
+                                     Error **errp)
+{
+    g_autofree char *table = NULL;
+    gsize len = 0;
+
+    g_free(msif_ecdsa_root_path);
+    psp2_msif_ecdsa_root_set = false;
+    msif_ecdsa_root_path = g_strdup(value);
+    if (!msif_ecdsa_root_path) {
+        return;
+    }
+    if (!g_file_get_contents(msif_ecdsa_root_path, &table, &len, NULL) ||
+        len != PSP2_MSIF_ECDSA_TABLE_SIZE) {
+        error_setg(errp, "psp2: msif-ecdsa-root needs a 0x%x-byte file",
+                   PSP2_MSIF_ECDSA_TABLE_SIZE);
+        return;
+    }
+    memcpy(psp2_msif_ecdsa_root, table, PSP2_MSIF_ECDSA_TABLE_SIZE);
+    psp2_msif_ecdsa_root_set = true;
+}
+
+static char *psp2_get_msif_media_key(Object *obj, Error **errp)
+{
+    return g_strdup(msif_media_key_path);
+}
+
+static void psp2_set_msif_media_key(Object *obj, const char *value,
+                                    Error **errp)
+{
+    g_autofree char *key = NULL;
+    gsize len = 0;
+
+    g_free(msif_media_key_path);
+    psp2_msif_media_key_set = false;
+    msif_media_key_path = g_strdup(value);
+    if (!msif_media_key_path) {
+        return;
+    }
+    if (!g_file_get_contents(msif_media_key_path, &key, &len, NULL) ||
+        len != PSP2_MSIF_MEDIA_KEY_SIZE) {
+        error_setg(errp, "psp2: msif-media-key needs a %u-byte file",
+                   PSP2_MSIF_MEDIA_KEY_SIZE);
+        return;
+    }
+    memcpy(psp2_msif_media_key, key, sizeof(psp2_msif_media_key));
+    psp2_msif_media_key_set = true;
+}
+
+static char *psp2_get_msif_auth_key(Object *obj, Error **errp)
+{
+    return g_strdup(msif_auth_key_path);
+}
+
+static void psp2_set_msif_auth_key(Object *obj, const char *value,
+                                   Error **errp)
+{
+    g_autofree char *key = NULL;
+    gsize len = 0;
+
+    g_free(msif_auth_key_path);
+    psp2_msif_auth_key_set = false;
+    msif_auth_key_path = g_strdup(value);
+    if (!msif_auth_key_path) {
+        return;
+    }
+    if (!g_file_get_contents(msif_auth_key_path, &key, &len, NULL) ||
+        len != PSP2_MSIF_AUTH_KEY_SIZE) {
+        error_setg(errp, "psp2: msif-auth-key needs a %u-byte file",
+                   PSP2_MSIF_AUTH_KEY_SIZE);
+        return;
+    }
+    memcpy(psp2_msif_auth_key, key, sizeof(psp2_msif_auth_key));
+    psp2_msif_auth_key_set = true;
+}
+
+static char *psp2_get_msif_card_cert(Object *obj, Error **errp)
+{
+    return g_strdup(msif_card_cert_path);
+}
+
+static void psp2_set_msif_card_cert(Object *obj, const char *value,
+                                    Error **errp)
+{
+    g_autofree char *certificate = NULL;
+    gsize len = 0;
+
+    g_free(msif_card_cert_path);
+    psp2_msif_card_cert_set = false;
+    msif_card_cert_path = g_strdup(value);
+    if (!msif_card_cert_path) {
+        return;
+    }
+    if (!g_file_get_contents(msif_card_cert_path, &certificate, &len, NULL) ||
+        len != PSP2_MSIF_CARD_CERT_SIZE) {
+        error_setg(errp, "psp2: msif-card-certificate needs a %u-byte file",
+                   PSP2_MSIF_CARD_CERT_SIZE);
+        return;
+    }
+    memcpy(psp2_msif_card_cert, certificate, sizeof(psp2_msif_card_cert));
+    psp2_msif_card_cert_set = true;
+}
+
 static char *psp2_get_syscon_touch(Object *obj, Error **errp)
 {
     return g_strdup(syscon_touch);
@@ -1121,6 +1241,57 @@ static void psp2_machine_class_init(ObjectClass *oc, const void *data)
         "0x100-byte RSA modulus standing in for Sony's rif signing key: the four rif "
         "moduli in SceNpDrm's text are replaced with it as the module loads, so the "
         "genuine rif verify accepts licences signed by tools/mkrif.py's private key");
+    object_class_property_add_str(oc, "msif-ecdsa-root",
+                                  psp2_get_msif_ecdsa_root,
+                                  psp2_set_msif_ecdsa_root);
+    object_class_property_set_description(oc, "msif-ecdsa-root",
+        "0xe0-byte encrypted SceMsif ECDSA table from tools/mkmsif.py: substitutes an "
+        "owned public memory-card root while preserving the genuine curve and verifier");
+    object_class_property_add_str(oc, "msif-media-key",
+                                  psp2_get_msif_media_key,
+                                  psp2_set_msif_media_key);
+    object_class_property_set_description(oc, "msif-media-key",
+        "16-byte memory-card value disclosed by command 0x49 and certified by 0x4b");
+    object_class_property_add_str(oc, "msif-auth-key",
+                                  psp2_get_msif_auth_key,
+                                  psp2_set_msif_auth_key);
+    object_class_property_set_description(oc, "msif-auth-key",
+        "24-byte 3DES authentication key derived by rmauth from msif-media-key");
+    object_class_property_add_str(oc, "msif-card-certificate",
+                                  psp2_get_msif_card_cert,
+                                  psp2_set_msif_card_cert);
+    object_class_property_set_description(oc, "msif-card-certificate",
+        "60-byte ECDSA memory-card certificate from tools/mkmsif.py");
+    object_class_property_add_bool(oc, "hdmi", psp2_get_hdmi, psp2_set_hdmi);
+    object_class_property_set_description(oc, "hdmi",
+        "a TV on the HDMI port: the ADV7533 bridge answers SceHdmi (default off)");
+    object_class_property_add_str(oc, "frame-stream", psp2_get_frame_stream,
+                                  psp2_set_frame_stream);
+    object_class_property_set_description(oc, "frame-stream",
+        "file to record the display and every SGX render to, on the guest clock");
+    object_class_property_add(oc, "frame-stream-fps", "uint32", psp2_get_frame_stream_fps,
+                              psp2_set_frame_stream_fps, NULL, NULL);
+    object_class_property_set_description(oc, "frame-stream-fps",
+        "how often the display is sampled for the frame stream (1..60, default 30)");
+    object_class_property_add_str(oc, "audio-stream", psp2_get_audio_stream,
+                                  psp2_set_audio_stream);
+    object_class_property_set_description(oc, "audio-stream",
+        "file to record the PCM written to the audio ports to, with guest timestamps");
+    object_class_property_add_str(oc, "camera-back", psp2_get_camera_back,
+                                  psp2_set_camera_back);
+    object_class_property_set_description(oc, "camera-back",
+        "framed YUV422 input for the back camera, a file or a FIFO");
+    object_class_property_add_str(oc, "camera-front", psp2_get_camera_front,
+                                  psp2_set_camera_front);
+    object_class_property_set_description(oc, "camera-front",
+        "framed YUV422 input for the front camera, a file or a FIFO");
+    object_class_property_add_str(oc, "sgx-renderer", psp2_get_sgx_renderer,
+                                  psp2_set_sgx_renderer);
+    object_class_property_set_description(oc, "sgx-renderer",
+        "software (default, accurate) or vulkan (faster, not pixel-equivalent)");
+    object_class_property_add_bool(oc, "sgx-slc", psp2_get_sgx_slc, psp2_set_sgx_slc);
+    object_class_property_set_description(oc, "sgx-slc",
+        "model the system-level cache (default on); off makes GPU stores visible at once");
     object_class_property_add_bool(oc, "syscon-rtc-lost",
                                    psp2_get_syscon_rtc_lost,
                                    psp2_set_syscon_rtc_lost);

@@ -71,12 +71,11 @@ struct Psp2UartState {
 };
 
 /*
- * The kernel's module loader prints "[SceNpDrm ... ]:text=0x........(...)" once
- * it has placed the module text.  That banner is the earliest deterministic
- * "npdrm text is resident" signal this machine offers, and no rif is verified
- * before a game launches: hand the base to the own-root moduli patch.
+ * The kernel's module loader prints each module's text address once it is
+ * resident.  Use those deterministic banners to install opt-in own roots
+ * before SceNpDrm or SceMsif can perform their genuine signature checks.
  */
-static void psp2_uart_npdrm_watch(Psp2UartState *s, uint8_t ch)
+static void psp2_uart_module_watch(Psp2UartState *s, uint8_t ch)
 {
     if (ch == '\n' || ch == '\r' || s->line_len >= sizeof(s->line) - 1) {
         s->line[s->line_len] = 0;
@@ -86,6 +85,18 @@ static void psp2_uart_npdrm_watch(Psp2UartState *s, uint8_t ch)
                 uint32_t base = (uint32_t)strtoul(text + 7, NULL, 16);
                 if (base) {
                     psp2_npdrm_patch_moduli(base);
+                }
+            }
+        }
+        if (strstr((const char *)s->line, "[SceMsif")) {
+            const char *text = strstr((const char *)s->line, "text=0x");
+            if (text) {
+                const char *end;
+                unsigned long base;
+
+                if (!qemu_strtoul(text + 7, &end, 16, &base) &&
+                    *end == '(' && base && base <= UINT32_MAX) {
+                    psp2_msif_patch_ecdsa_root((uint32_t)base);
                 }
             }
         }
@@ -162,7 +173,7 @@ static void psp2_uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned 
     if (addr % PSP2_UART_REGS == 0x70) {
         ch = value & 0xff;
         qemu_chr_fe_write_all(&s->chr, &ch, 1);
-        psp2_uart_npdrm_watch(s, ch);
+        psp2_uart_module_watch(s, ch);
         return;
     }
     s->regs[(addr % PSP2_UART_REGS) / 4] = value;

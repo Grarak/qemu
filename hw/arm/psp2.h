@@ -64,6 +64,10 @@ typedef struct DriveInfo DriveInfo;
 #define PSP2_IRQ_MSIF_INS   60
 #define PSP2_IRQ_MSIF_SMSHC 61
 
+#define PSP2_MSIF_MEDIA_KEY_SIZE 16
+#define PSP2_MSIF_AUTH_KEY_SIZE 24
+#define PSP2_MSIF_CARD_CERT_SIZE 60
+
 /* The GIC's first 32 interrupts are per-CPU, so pic[] is indexed by external number - 32. */
 #define PSP2_GIC_INTERNAL   32
 #define PSP2_IRQ(pic, n)    ((pic)[(n) - PSP2_GIC_INTERNAL])
@@ -108,6 +112,12 @@ void psp2_io_set_msif_present(bool present);
 /* Pervasive's MSIF reset and clock gate determine whether transactions run. */
 void psp2_msif_set_enabled(bool enabled);
 void psp2_msif_set_devnull_enabled(bool enabled);
+extern bool psp2_msif_media_key_set;
+extern uint8_t psp2_msif_media_key[PSP2_MSIF_MEDIA_KEY_SIZE];
+extern bool psp2_msif_auth_key_set;
+extern uint8_t psp2_msif_auth_key[PSP2_MSIF_AUTH_KEY_SIZE];
+extern bool psp2_msif_card_cert_set;
+extern uint8_t psp2_msif_card_cert[PSP2_MSIF_CARD_CERT_SIZE];
 /* MSIF removable-memory controller.  A third legacy SD drive is its card backend. */
 void psp2_add_msif(MemoryRegion *sysmem, qemu_irq ins_irq, qemu_irq smshc_irq,
                    DriveInfo *dinfo);
@@ -186,6 +196,15 @@ bool psp2_hle_update_service(hwaddr ctx);
 extern bool psp2_npdrm_rsa_root_set;
 extern uint8_t psp2_npdrm_rsa_root[0x100];
 void psp2_npdrm_patch_moduli(uint32_t text_va);
+/*
+ * Encrypted SceMsif ECDSA table produced by tools/mkmsif.py.  The table keeps
+ * the firmware's curve and substitutes only a public root whose private half
+ * is locally owned; SceMsif's genuine portability decrypt and verifier run.
+ */
+#define PSP2_MSIF_ECDSA_TABLE_SIZE 0xe0
+extern bool psp2_msif_ecdsa_root_set;
+extern uint8_t psp2_msif_ecdsa_root[PSP2_MSIF_ECDSA_TABLE_SIZE];
+void psp2_msif_patch_ecdsa_root(uint32_t text_va);
 /*
  * Appmgr launch probes (PSP2_APP_TRACE=1): psp2_probe_add/psp2_probe_arm_va are
  * defined in target/arm/helper.c next to the BKPT interception; probe hits are

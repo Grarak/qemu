@@ -406,7 +406,7 @@ static bool psp2_maika_bigmac_transfer(Psp2Maika *s, unsigned channel)
         size_t key_len = 8 + 8 * ((cmd & 0x300) >> 8);
         unsigned key_base = (0x200 + channel * 0x80) / 4;
         g_autofree uint8_t *crypt = NULL;
-        uint8_t key[32], iv[16], previous[16];
+        uint8_t key[32], iv[16], initial_iv[16], previous[16], input[64];
         AES_KEY aes;
 
         if (!(cmd & 0x80) || key_len < 16 || key_len > sizeof(key) ||
@@ -417,9 +417,15 @@ static bool psp2_maika_bigmac_transfer(Psp2Maika *s, unsigned channel)
         if (cbc && !psp2_cmep_dma_read(s->cmep, iv_addr, iv, sizeof(iv))) {
             return false;
         }
+        if (cbc) {
+            memcpy(initial_iv, iv, sizeof(initial_iv));
+        }
         crypt = g_malloc(left ? left : 1);
         if (!psp2_cmep_dma_read(s->cmep, src, crypt, left)) {
             return false;
+        }
+        if (left <= sizeof(input)) {
+            memcpy(input, crypt, left);
         }
         if (decrypt) {
             AES_set_decrypt_key(key, key_len * 8, &aes);

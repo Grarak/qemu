@@ -67,8 +67,9 @@
  * address against +0x4c to find how far the chain got, so that register must name the last tag
  * executed or the handler runs off the end of the list.
  *
- * The commands are done for real: AES-ECB/CBC/CTR through QEMU's own AES, DES-ECB/CBC through
- * qcrypto's DES, SHA-1/224/256 and their HMACs through qcrypto. What cannot be real is the key
+ * The commands are done for real: AES-ECB/CBC/CTR through QEMU's own AES,
+ * DES/3DES-ECB/CBC through qcrypto, and SHA-1/224/256 plus their HMACs
+ * through qcrypto. What cannot be real is the key
  * material: the key ring at 0xE04E0000 is loaded by the secure world from keys derived in
  * hardware, and neither the eFuses nor the F00D firmware are in the dump. Keys the guest puts
  * in a slot (or in the external key register) itself work exactly; a slot the secure boot chain
@@ -244,7 +245,21 @@ static bool psp2_dmac_cipher(Psp2DmacChan *c, uint32_t op, uint32_t cmd, uint32_
         address_space_read(&address_space_memory, ivpa, MEMTXATTRS_UNSPECIFIED, iv, blk);
     }
     if (is_des) {
-        des = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_DES, QCRYPTO_CIPHER_MODE_ECB, key, 8, NULL);
+        QCryptoCipherAlgo algorithm = QCRYPTO_CIPHER_ALGO_DES;
+        size_t cipher_key_len = 8;
+
+        if (klen == 16) {
+            memcpy(key + 16, key, 8);
+            algorithm = QCRYPTO_CIPHER_ALGO_3DES;
+            cipher_key_len = 24;
+        } else if (klen == 24) {
+            algorithm = QCRYPTO_CIPHER_ALGO_3DES;
+            cipher_key_len = 24;
+        } else if (klen != 8) {
+            return false;
+        }
+        des = qcrypto_cipher_new(algorithm, QCRYPTO_CIPHER_MODE_ECB,
+                                 key, cipher_key_len, NULL);
         if (!des) {
             return false;
         }

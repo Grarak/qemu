@@ -30,6 +30,7 @@
 #include "system/blockdev.h"
 #include "system/address-spaces.h"
 #include "migration/vmstate.h"
+#include "crypto/cipher.h"
 #include "psp2.h"
 
 #define TYPE_PSP2_MSIF "psp2-msif"
@@ -80,6 +81,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Psp2MsifState, PSP2_MSIF)
 #define MS_INT_CMDNK  0x01
 
 /* Memory Stick PRO commands. */
+#define MSPRO_CMD_SLEEP       0x11
 #define MSPRO_CMD_READ_DATA   0x20
 #define MSPRO_CMD_WRITE_DATA  0x21
 #define MSPRO_CMD_READ_ATRB   0x24
@@ -118,6 +120,8 @@ struct Psp2MsifState {
     uint8_t regs[PSP2_MSIF_SIZE];
     uint8_t command_fifo[256];
     uint32_t command_fifo_len;
+    uint16_t program[0x100];
+    uint16_t program_write_pc;
     /* The card on the bus: its register file, the window SET_RW_REG_ADRS selected, and the
      * TPC in flight with its data. */
     uint8_t card_regs[256];
@@ -131,6 +135,13 @@ struct Psp2MsifState {
     BlockBackend *blk;
     bool enabled;
     bool devnull_enabled;
+    uint8_t auth_command;
+    uint8_t auth_stage;
+    uint8_t auth_session[8];
+    uint8_t auth_challenge[8];
+    uint8_t auth_expected[8];
+    uint8_t auth_response[64];
+    uint32_t auth_response_len;
     /* A block command set by EX_SET_CMD for PIO: sectors move through the data FIFO. */
     uint8_t pio_command;
     uint32_t pio_sector, pio_count;
@@ -174,6 +185,76 @@ static void psp2_msif_store(uint8_t *p, uint64_t value, unsigned size)
     for (unsigned i = 0; i < size; i++) {
         p[i] = value >> (i * 8);
     }
+}
+
+static bool psp2_msif_auth_configured(void)
+{
+    return psp2_msif_media_key_set && psp2_msif_auth_key_set &&
+           psp2_msif_card_cert_set;
+}
+
+static bool psp2_msif_3des_block(QCryptoCipher *cipher, uint8_t block[8])
+{
+    uint8_t output[8];
+
+    if (qcrypto_cipher_encrypt(cipher, block, output, sizeof(output), NULL)) {
+        return false;
+    }
+    memcpy(block, output, sizeof(output));
+    return true;
+}
+
+static bool psp2_msif_cmac(const uint8_t *data, size_t len, uint8_t mac[8])
+{
+    uint8_t key[24], subkey[8] = { 0 }, state[8] = { 0 }, last[8] = { 0 };
+    g_autoptr(QCryptoCipher) cipher = NULL;
+    size_t blocks = len ? (len + 7) / 8 : 1;
+    bool complete = len && !(len & 7);
+
+    memcpy(key, psp2_msif_auth_key, sizeof(key));
+    cipher = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_3DES,
+                                QCRYPTO_CIPHER_MODE_ECB,
+                                key, sizeof(key), NULL);
+    if (!cipher || !psp2_msif_3des_block(cipher, subkey)) {
+        return false;
+    }
+    for (unsigned round = 0; round < (complete ? 1 : 2); round++) {
+        uint8_t carry = subkey[0] >> 7;
+
+        for (unsigned i = 0; i < sizeof(subkey) - 1; i++) {
+            subkey[i] = (subkey[i] << 1) | (subkey[i + 1] >> 7);
+        }
+        subkey[sizeof(subkey) - 1] <<= 1;
+        if (carry) {
+            subkey[sizeof(subkey) - 1] ^= 0x1b;
+        }
+    }
+    for (size_t block = 0; block + 1 < blocks; block++) {
+        for (unsigned i = 0; i < sizeof(state); i++) {
+            state[i] ^= data[block * 8 + i];
+        }
+        if (!psp2_msif_3des_block(cipher, state)) {
+            return false;
+        }
+    }
+    if (complete) {
+        memcpy(last, data + (blocks - 1) * 8, sizeof(last));
+    } else {
+        size_t tail = len - (blocks - 1) * 8;
+
+        if (tail) {
+            memcpy(last, data + (blocks - 1) * 8, tail);
+        }
+        last[tail] = 0x80;
+    }
+    for (unsigned i = 0; i < sizeof(last); i++) {
+        state[i] ^= last[i] ^ subkey[i];
+    }
+    if (!psp2_msif_3des_block(cipher, state)) {
+        return false;
+    }
+    memcpy(mac, state, sizeof(state));
+    return true;
 }
 
 /*
@@ -227,6 +308,10 @@ static bool psp2_msif_memory_command(Psp2MsifState *s)
     if (command != 0x20 && command != 0x21 && command != 0x24) {
         return true;
     }
+    if (command != MSPRO_CMD_READ_ATRB && psp2_msif_auth_configured() &&
+        s->auth_stage != 2) {
+        return false;
+    }
     count = ((uint32_t)s->command_fifo[1] << 8) | s->command_fifo[2];
     sector = ((uint32_t)s->command_fifo[3] << 24) |
              ((uint32_t)s->command_fifo[4] << 16) |
@@ -279,13 +364,13 @@ static bool psp2_msif_memory_command(Psp2MsifState *s)
  * of +0x08 with a zero exit code; the driver's programs leave 1, 3, 4 or 0xb as the code of a
  * failure, 4 being the one for a transfer that did not complete.
  */
-static void psp2_msif_complete(Psp2MsifState *s, bool successful)
+static void psp2_msif_complete(Psp2MsifState *s, uint8_t result)
 {
     uint16_t command = lduw_le_p(s->regs + PSP2_MSIF_COMMAND);
 
     command = (command & ~PSP2_MSIF_COMMAND_START) | PSP2_MSIF_COMMAND_DONE;
     stw_le_p(s->regs + PSP2_MSIF_COMMAND, command);
-    stw_le_p(s->regs + PSP2_MSIF_RESULT, PSP2_MSIF_RESULT_ENDED | (successful ? 0 : 4));
+    stw_le_p(s->regs + PSP2_MSIF_RESULT, PSP2_MSIF_RESULT_ENDED | (result & 0xf));
     qemu_irq_raise(s->smshc_irq);
 }
 
@@ -314,16 +399,87 @@ static void psp2_msif_card_int(Psp2MsifState *s, uint8_t value)
 }
 
 /*
- * A command set over the bus rather than by a microcode program. STOP ends nothing here,
- * since no transfer outlives its command. Anything else, the PS Vita card's own commands
- * 0x48 to 0x4b among them, is one this card does not have: it answers with CMDNK as a
- * Memory Stick does.
+ * Commands set directly over the bus. Authentication uses short-data TPCs
+ * and gates normal data access until the console proves possession of the
+ * media key.
  */
+static bool psp2_msif_auth_response(Psp2MsifState *s)
+{
+    uint8_t input[40];
+
+    memset(s->auth_response, 0, sizeof(s->auth_response));
+    memcpy(s->auth_response, psp2_msif_media_key, PSP2_MSIF_MEDIA_KEY_SIZE);
+    memcpy(s->auth_challenge, psp2_msif_card_cert + 4,
+           sizeof(s->auth_challenge));
+    memcpy(s->auth_response + 24, s->auth_challenge,
+           sizeof(s->auth_challenge));
+    memcpy(input, s->auth_response, 32);
+    memcpy(input + 32, s->auth_session, sizeof(s->auth_session));
+    if (!psp2_msif_cmac(input, sizeof(input), s->auth_response + 32)) {
+        return false;
+    }
+    memcpy(input, s->auth_session, sizeof(s->auth_session));
+    memcpy(input + 8, s->auth_challenge, sizeof(s->auth_challenge));
+    return psp2_msif_cmac(input, 16, s->auth_expected);
+}
+
+static bool psp2_msif_auth_write(Psp2MsifState *s)
+{
+    if (s->auth_command == 0x48 && s->tpc_len == 32) {
+        memcpy(s->auth_session, s->tpc_data, sizeof(s->auth_session));
+        s->auth_stage = 1;
+        return true;
+    }
+    if (s->auth_command == 0x4a && s->tpc_len == 32 &&
+        s->auth_stage == 1 &&
+        !memcmp(s->tpc_data, s->auth_expected, sizeof(s->auth_expected))) {
+        s->auth_stage = 2;
+        return true;
+    }
+    return false;
+}
+
 static void psp2_msif_card_command(Psp2MsifState *s, uint8_t command)
 {
-    if (command == MSPRO_CMD_STOP) {
+    if (command == MSPRO_CMD_STOP || command == MSPRO_CMD_SLEEP) {
         psp2_msif_card_int(s, MS_INT_CED);
         return;
+    }
+    if (command == MSPRO_CMD_READ_DATA || command == MSPRO_CMD_WRITE_DATA ||
+        command == MSPRO_CMD_READ_ATRB) {
+        psp2_msif_card_int(s, MS_INT_BREQ);
+        return;
+    }
+    if (psp2_msif_auth_configured()) {
+        s->auth_command = command;
+        switch (command) {
+        case 0x48:
+            s->auth_stage = 0;
+            psp2_msif_card_int(s, MS_INT_BREQ);
+            return;
+        case 0x49:
+            if (s->auth_stage == 1 && psp2_msif_auth_response(s)) {
+                s->auth_response_len = 64;
+                psp2_msif_card_int(s, MS_INT_BREQ);
+                return;
+            }
+            break;
+        case 0x4a:
+            if (s->auth_stage == 1) {
+                psp2_msif_card_int(s, MS_INT_BREQ);
+                return;
+            }
+            break;
+        case 0x4b:
+            if (s->auth_stage == 2) {
+                memcpy(s->auth_response, psp2_msif_card_cert,
+                       PSP2_MSIF_CARD_CERT_SIZE);
+                s->auth_response_len = PSP2_MSIF_CARD_CERT_SIZE;
+                psp2_msif_card_int(s, MS_INT_BREQ);
+                return;
+            }
+            break;
+        }
     }
     qemu_log_mask(LOG_UNIMP, "psp2.msif: card command %02x is not implemented\n", command);
     psp2_msif_card_int(s, MS_INT_CED | MS_INT_CMDNK);
@@ -405,6 +561,16 @@ static void psp2_msif_tpc_start(Psp2MsifState *s, uint16_t value)
         return;
     }
     switch (s->tpc_code) {
+    case MS_TPC_READ_LONG_DATA:
+    case MS_TPC_READ_SHORT_DATA:
+        if (s->tpc_code == MS_TPC_READ_LONG_DATA && s->pio_command) {
+            /* Filled here, the INT that follows it set once the FIFO is drained. */
+            s->pio_ok = psp2_msif_pio_sector(s, false);
+        } else if (s->auth_command == 0x49 || s->auth_command == 0x4b) {
+            memcpy(s->tpc_data, s->auth_response,
+                   MIN(s->tpc_len, s->auth_response_len));
+        }
+        break;
     case MS_TPC_READ_REG:
         for (unsigned i = 0; i < s->tpc_len && i < s->read_len; i++) {
             s->tpc_data[i] = s->card_regs[(uint8_t)(s->read_addr + i)];
@@ -448,10 +614,142 @@ static void psp2_msif_tpc_written(Psp2MsifState *s)
         }
         psp2_msif_card_command(s, d[0]);
         break;
+    case MS_TPC_WRITE_LONG_DATA:
+        if (s->pio_command) {
+            psp2_msif_pio_next(s, psp2_msif_pio_sector(s, true));
+            break;
+        }
+        /* fall through */
+    case MS_TPC_WRITE_SHORT_DATA:
+        psp2_msif_card_int(s, psp2_msif_auth_write(s) ?
+                          MS_INT_CED : MS_INT_CED | MS_INT_ERR);
+        break;
     default:
         break;
     }
     psp2_msif_tpc_done(s);
+}
+
+static uint16_t psp2_msif_seq_register(Psp2MsifState *s, uint8_t reg,
+                                        uint16_t last_test)
+{
+    switch (reg) {
+    case 0x00:
+        return last_test;
+    case 0xb4:
+        return (uint16_t)s->card_regs[MS_REG_INT] << 8;
+    case 0xb8:
+        return lduw_le_p(s->regs + PSP2_MSIF_STATUS);
+    default:
+        return 0;
+    }
+}
+
+static bool psp2_msif_seq_tpc(Psp2MsifState *s, uint16_t tpc,
+                               const uint16_t *inline_data,
+                               unsigned inline_words)
+{
+    uint8_t code = tpc >> 12;
+
+    if (code == MS_TPC_EX_SET_CMD || code == MS_TPC_SET_CMD) {
+        uint8_t command = inline_words ? inline_data[0] & 0xff :
+                          s->command_fifo[0];
+        psp2_msif_card_command(s, command);
+        return true;
+    }
+    if (code == MS_TPC_GET_INT) {
+        return true;
+    }
+    if (code == MS_TPC_READ_LONG_DATA || code == MS_TPC_WRITE_LONG_DATA) {
+        bool ok = psp2_msif_memory_command(s);
+
+        psp2_msif_card_int(s, ok ? MS_INT_CED : MS_INT_CED | MS_INT_ERR);
+        return ok;
+    }
+    return false;
+}
+
+static bool psp2_msif_run_program(Psp2MsifState *s, uint8_t *result)
+{
+    uint16_t reg[8] = { 0 };
+    uint16_t last_test = 0;
+    bool condition = false;
+    unsigned pc = lduw_le_p(s->regs + 0x02) & 0xff;
+
+    for (unsigned steps = 0; steps < 0x1000; steps++) {
+        unsigned instruction_pc = pc;
+        uint16_t instruction = s->program[pc++ & 0xff];
+        uint8_t high = instruction >> 8;
+
+        if (instruction == 0x0301) {
+            *result = reg[7] & 0xf;
+            return true;
+        }
+        if ((instruction & 0xf0ff) == 0x4000) {
+            unsigned index = high & 7;
+            reg[index] = s->program[pc++ & 0xff];
+            continue;
+        }
+        if (high == 0x89 || high == 0x8a) {
+            uint8_t index = instruction;
+            uint16_t value = psp2_msif_seq_register(s, index, last_test);
+            uint16_t expected = s->program[pc++ & 0xff];
+            uint16_t mask = s->program[pc++ & 0xff];
+
+            last_test = value;
+            condition = ((value ^ expected) & ~mask) == 0;
+            continue;
+        }
+        if ((high & 0xfc) == 0xa0) {
+            bool take = high == 0xa2 || (high == 0xa0 && condition) ||
+                        (high == 0xa1 && !condition);
+            if (take) {
+                pc = (instruction_pc + (int8_t)instruction) & 0xff;
+            }
+            continue;
+        }
+        if ((high & 0xf0) == 0x20) {
+            uint16_t tpc = s->program[pc++ & 0xff];
+            if (!psp2_msif_seq_tpc(s, tpc, NULL, 0)) {
+                return false;
+            }
+            continue;
+        }
+        if ((high & 0xf0) == 0x30) {
+            uint16_t tpc = s->program[pc++ & 0xff];
+            unsigned words = (tpc & 0x7ff) / 2;
+            const uint16_t *data = &s->program[pc & 0xff];
+
+            if (!psp2_msif_seq_tpc(s, tpc, data, words)) {
+                return false;
+            }
+            pc = (pc + words) & 0xff;
+            continue;
+        }
+        if (instruction == 0x62a9) {
+            pc = (pc + 1) & 0xff;
+            stw_le_p(s->regs + 0x28, bswap16(reg[6]));
+            continue;
+        }
+        switch (instruction) {
+        case 0x0000:
+        case 0x0005:
+        case 0x0204:
+        case 0x0308:
+        case 0x030b:
+        case 0x0803:
+        case 0x0b03:
+        case 0xe000:
+            continue;
+        case 0x6084:
+        case 0x8460:
+            pc = (pc + 1) & 0xff;
+            continue;
+        default:
+            return false;
+        }
+    }
+    return false;
 }
 
 static void psp2_msif_reset_state(Psp2MsifState *s)
@@ -505,6 +803,11 @@ static uint64_t psp2_msif_read_locked(Psp2MsifState *s, hwaddr addr,
 
         s->tpc_pos += size;
         if (s->tpc_pos >= s->tpc_len) {
+            if (s->tpc_code == MS_TPC_READ_LONG_DATA && s->pio_command) {
+                psp2_msif_pio_next(s, s->pio_ok);
+            } else if (s->auth_command == 0x49 || s->auth_command == 0x4b) {
+                psp2_msif_card_int(s, MS_INT_CED);
+            }
             psp2_msif_tpc_done(s);
         }
         return value;
@@ -583,6 +886,15 @@ static void psp2_msif_write_locked(Psp2MsifState *s, hwaddr addr,
     }
     psp2_msif_store(s->regs + addr, value, size);
 
+    if (addr == 0x02 && size >= 2) {
+        s->program_write_pc = lduw_le_p(s->regs + 0x02) & 0xff;
+    }
+    if (addr == 0x20 && size >= 2) {
+        for (unsigned byte = 0; byte + 1 < size; byte += 2) {
+            s->program[s->program_write_pc++ & 0xff] = value >> (byte * 8);
+        }
+    }
+
     if (addr == 0x04 && (lduw_le_p(s->regs + 0x04) & 1)) {
         /* 0x81000a74 sets bit 0 and polls for it to clear before any card access, saving
          * +0xa0 across it: a controller reset that ends by itself. It is immediate here. */
@@ -613,7 +925,12 @@ static void psp2_msif_write_locked(Psp2MsifState *s, hwaddr addr,
         }
         if (command & PSP2_MSIF_COMMAND_START) {
             if (s->enabled) {
-                psp2_msif_complete(s, psp2_msif_memory_command(s));
+                uint8_t result;
+
+                if (!psp2_msif_run_program(s, &result)) {
+                    result = psp2_msif_memory_command(s) ? 0 : 4;
+                }
+                psp2_msif_complete(s, result);
             }
             /* +0x02 is where the microcode starts, which 0x810008cc writes after the
              * command bytes: the bytes belong to the command that consumed them. */
@@ -637,6 +954,11 @@ static void psp2_msif_reset(DeviceState *dev)
     QEMU_LOCK_GUARD(&s->lock);
     s->enabled = false;
     s->devnull_enabled = false;
+    s->auth_command = 0;
+    s->auth_stage = 0;
+    s->auth_response_len = 0;
+    memset(s->program, 0, sizeof(s->program));
+    s->program_write_pc = 0;
     memory_region_set_enabled(&s->devnull, false);
     psp2_msif_reset_state(s);
 }
@@ -671,7 +993,7 @@ static void psp2_msif_realize(DeviceState *dev, Error **errp)
 
 static const VMStateDescription vmstate_psp2_msif = {
     .name = TYPE_PSP2_MSIF,
-    .version_id = 2,
+    .version_id = 5,
     .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_ARRAY(regs, Psp2MsifState, PSP2_MSIF_SIZE),
@@ -679,6 +1001,8 @@ static const VMStateDescription vmstate_psp2_msif = {
         VMSTATE_BOOL(enabled, Psp2MsifState),
         VMSTATE_BOOL(devnull_enabled, Psp2MsifState),
         VMSTATE_UINT32(command_fifo_len, Psp2MsifState),
+        VMSTATE_UINT16_ARRAY_V(program, Psp2MsifState, 0x100, 4),
+        VMSTATE_UINT16_V(program_write_pc, Psp2MsifState, 4),
         VMSTATE_UINT8_ARRAY(card_regs, Psp2MsifState, 256),
         VMSTATE_UINT8(read_addr, Psp2MsifState),
         VMSTATE_UINT8(read_len, Psp2MsifState),
@@ -689,6 +1013,13 @@ static const VMStateDescription vmstate_psp2_msif = {
         VMSTATE_UINT32(tpc_pos, Psp2MsifState),
         VMSTATE_UINT8(tpc_code, Psp2MsifState),
         VMSTATE_BOOL(tpc_active, Psp2MsifState),
+        VMSTATE_UINT8_V(auth_command, Psp2MsifState, 3),
+        VMSTATE_UINT8_V(auth_stage, Psp2MsifState, 3),
+        VMSTATE_UINT8_ARRAY_V(auth_session, Psp2MsifState, 8, 3),
+        VMSTATE_UINT8_ARRAY_V(auth_challenge, Psp2MsifState, 8, 3),
+        VMSTATE_UINT8_ARRAY_V(auth_expected, Psp2MsifState, 8, 3),
+        VMSTATE_UINT8_ARRAY_V(auth_response, Psp2MsifState, 64, 3),
+        VMSTATE_UINT32_V(auth_response_len, Psp2MsifState, 3),
         VMSTATE_UINT8_V(pio_command, Psp2MsifState, 5),
         VMSTATE_UINT32_V(pio_sector, Psp2MsifState, 5),
         VMSTATE_UINT32_V(pio_count, Psp2MsifState, 5),

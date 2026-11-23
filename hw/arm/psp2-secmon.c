@@ -529,74 +529,6 @@ bool psp2_hle_update_service(hwaddr ctx)
 }
 
 /*
- * authmgr_sm command 0x70001 (ksceSblAuthMgrDecBindData) derives the PFS klicensee
- * from rif+0xa0 using a per-console NPDRM key that is not part of a firmware dump
- * Full-secure CMEP overwrites
- * the crafted request before this reply hook runs, so a plaintext npdrm-klicensee is
- * preferred. The older npdrm-root path remains for flows where rif+0xa0 survives.
- *
- * Wire format:
- * the request buffer has size at +0x00, command at +0x04 (service nr << 16 | 1),
- * status at +0x08, and the payload at +0x40: the output-buffer PA pair produced by
- * ksceKernelVARangeToPARange (buffer, length), then the aux pair.  The genuine
- * MeP service DMAs the derived key into that output buffer; by the time its reply
- * COPY reaches psp2_maika_bm the buffer holds a wrong-key result, so rewrite it
- * and report success.
- */
-bool psp2_hle_npdrm(hwaddr ctx)
-{
-    uint32_t size = secmon_ld32(ctx);
-    uint32_t command = secmon_ld32(ctx + 4);
-    uint32_t data_pa, data_len;
-    uint8_t in[16], out[16];
-    AES_KEY aes;
-
-    if (command != 0x70001) {
-        return false;
-    }
-    if (!psp2_npdrm_klicensee_set && !psp2_npdrm_root_set) {
-        qemu_log_mask(LOG_UNIMP,
-                      "psp2.secmon: DecBindData reply without npdrm-klicensee or npdrm-root; "
-                      "genuine (wrong-key) result stands\n");
-        return true;
-    }
-
-    data_pa = secmon_ld32(ctx + 0x40);
-    data_len = secmon_ld32(ctx + 0x44);
-    if (data_len < sizeof(in) || !data_pa) {
-        qemu_log_mask(LOG_UNIMP,
-                      "psp2.secmon: DecBindData reply size=%08x out=%08x+%08x; not patched\n",
-                      size, data_pa, data_len);
-        return true;
-    }
-
-    address_space_read(&address_space_memory, data_pa,
-                       MEMTXATTRS_UNSPECIFIED, in, sizeof(in));
-    if (psp2_npdrm_klicensee_set) {
-        memcpy(out, psp2_npdrm_klicensee, sizeof(out));
-    } else {
-        AES_set_decrypt_key(psp2_npdrm_root, 128, &aes);
-        AES_decrypt(in, out, &aes);
-    }
-    address_space_write(&address_space_memory, data_pa,
-                        MEMTXATTRS_UNSPECIFIED, out, sizeof(out));
-    secmon_st32(ctx + 8, 0);
-
-    if (getenv("PSP2_NPDRM_TRACE")) {
-        fprintf(stderr, "psp2.secmon: DecBindData out=%08x in=%02x%02x%02x%02x"
-                "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x ->"
-                " %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
-                data_pa,
-                in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7],
-                in[8], in[9], in[10], in[11], in[12], in[13], in[14], in[15],
-                out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7],
-                out[8], out[9], out[10], out[11], out[12], out[13], out[14], out[15]);
-    }
-    qemu_log_mask(LOG_UNIMP, "psp2.secmon: DecBindData -> emulator klicensee\n");
-    return true;
-}
-
-/*
  * Appmgr launch probes for PSP2_APP_TRACE=1, mirroring the npdrm banner trick:
  * "[SceAppMgr ... ]:text=0x........" means the module text is resident.  Offsets
  * are firmware addresses minus 0x81000000; probe id 1 is the
@@ -765,9 +697,36 @@ void psp2_npdrm_patch_moduli(uint32_t text_va)
                   "(text=%08" PRIx32 ")\n", text_va);
 }
 
+void psp2_msif_patch_ecdsa_root(uint32_t text_va)
+{
+    static bool done;
+    CPUState *cpu = current_cpu;
+    uint32_t addr = text_va + 0x83b8;
+
+    if (done || !psp2_msif_ecdsa_root_set) {
+        return;
+    }
+    if (!cpu) {
+        qemu_log_mask(LOG_UNIMP,
+                      "psp2.secmon: msif root patch: no current CPU\n");
+        return;
+    }
+    done = true;
+    if (cpu_memory_rw_debug(cpu, addr, psp2_msif_ecdsa_root,
+                            PSP2_MSIF_ECDSA_TABLE_SIZE, true) != 0) {
+        qemu_log_mask(LOG_UNIMP,
+                      "psp2.secmon: msif ECDSA root table patch failed "
+                      "@%08x\n", addr);
+        return;
+    }
+    qemu_log_mask(LOG_UNIMP,
+                  "psp2.secmon: SceMsif ECDSA table replaced with own root "
+                  "(text=%08" PRIx32 ")\n", text_va);
+}
+
 static void psp2_secure_module_call(hwaddr ctx)
 {
-    if (!psp2_hle_update_service(ctx) && !psp2_hle_npdrm(ctx)) {
+    if (!psp2_hle_update_service(ctx)) {
         psp2_kprx_auth(ctx);
     }
 }
