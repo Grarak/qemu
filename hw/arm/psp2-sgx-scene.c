@@ -618,6 +618,7 @@ static void sgx_vertex_discard_jobs(Psp2Sgx *s, GArray *jobs)
 
 void sgx_vertex_discard(Psp2Sgx *s)
 {
+    sgx_vertex_partial_clear(s);
     sgx_vertex_discard_jobs(s, s->vertex_jobs);
     sgx_vertex_clear(s);
 }
@@ -817,6 +818,7 @@ bool sgx_vertex_flush(Psp2Sgx *s)
 /* A reset: wait for the batch in flight, then forget both it and the queue. */
 void sgx_vertex_drop(Psp2Sgx *s)
 {
+    sgx_vertex_partial_clear(s);
     if (s->vertex_inflight && s->vertex_inflight->len) {
         psp2_sgx_vulkan_vertex_finish(s->renderer, NULL);
         g_array_set_size(s->vertex_inflight, 0);
@@ -874,9 +876,23 @@ static bool sgx_scene_reserve_draw(Psp2Sgx *s, unsigned *draw_out)
  */
 #define SGX_VERTEX_STEPS (1u << 20)
 
+unsigned sgx_vertex_slice(void)
+{
+    return 64;
+}
+
+void sgx_vertex_partial_clear(Psp2Sgx *s)
+{
+    g_clear_pointer(&s->ta_vertex_results, g_free);
+    s->ta_vertex_pending = false;
+    s->ta_vertex_cursor = s->ta_vertex_pds_cursor = s->ta_vertex_pds_count = 0;
+}
+
 static bool sgx_usse_vertices(Psp2Sgx *s, uint32_t task, SgxVertexOutput *out, Error **errp)
 {
-    for (unsigned n = 0; n < s->ta_vertex_count; n++) {
+    const unsigned end = MIN(s->ta_vertex_count, s->ta_vertex_cursor + sgx_vertex_slice());
+
+    for (unsigned n = s->ta_vertex_cursor; n < end; n++) {
         SgxThread t = { .active = 1, .next_phase = -1, .cbase = task & 15,
                         .pc = (task >> 4) & 0xfffff, .id = ++s->exec.next_id };
         const uint64_t stops = s->exec.usse_stops;
@@ -902,6 +918,7 @@ static bool sgx_usse_vertices(Psp2Sgx *s, uint32_t task, SgxVertexOutput *out, E
         }
         memcpy(out[n].position, s->ta_vertex_out, sizeof(out[n].position));
         memcpy(out[n].varying, s->ta_vertex_out + 4, sizeof(out[n].varying));
+        s->ta_vertex_cursor = n + 1;
     }
     return true;
 }
@@ -1003,7 +1020,7 @@ static bool sgx_host_vertices(Psp2Sgx *s)
         qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: host vertices: no vertex tasks\n");
         return false;
     }
-    for (unsigned n = 1; n < s->ta_vertex_count; n++) {
+    for (unsigned n = 1; !s->ta_vertex_results && n < s->ta_vertex_count; n++) {
         if (memcmp(s->ta_vertex_task, s->ta_vertex_task + n * 3, 12)) {
             qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: host vertices: vertex %u task "
                           "%08x/%08x/%08x differs from %08x/%08x/%08x\n", n,
@@ -1016,8 +1033,11 @@ static bool sgx_host_vertices(Psp2Sgx *s)
     if (sgx_isp_soft()) {
         unsigned draw;
 
-        positions = g_new(SgxVertexOutput, s->ta_vertex_count);
-        if (!sgx_usse_vertices(s, task, positions, &err)) {
+        if (!s->ta_vertex_results) {
+            s->ta_vertex_results = g_new(SgxVertexOutput, s->ta_vertex_count);
+            s->ta_vertex_cursor = 0;
+        }
+        if (!sgx_usse_vertices(s, task, s->ta_vertex_results, &err)) {
             static unsigned reported;
 
             /* The TA stops at this draw, so the GPU locks up: say why, the first times. */
@@ -1025,8 +1045,13 @@ static bool sgx_host_vertices(Psp2Sgx *s)
                 error_report("psp2.sgx: %s", error_get_pretty(err));
             }
             error_free(err);
+            sgx_vertex_partial_clear(s);
             return false;
         }
+        if (s->ta_vertex_cursor < s->ta_vertex_count) {
+            return true;
+        }
+        positions = g_steal_pointer(&s->ta_vertex_results);
         if (!sgx_scene_reserve_draw(s, &draw)) {
             return false;
         }
@@ -1659,6 +1684,7 @@ void sgx_ta_tick(Psp2Sgx *s)
 {
     const char *failure = NULL;
     uint32_t head = 0, info = 0;
+    unsigned vertices = 0;
 
     if (s->ta_status != 1 || !sgx_ta_claim_scene(s)) {
         return;
@@ -1685,13 +1711,29 @@ void sgx_ta_tick(Psp2Sgx *s)
                 failure = "index list";
                 break;
             }
-            s->ta_draw_state_count = s->ta_state_count;
-            memcpy(s->ta_draw_state, s->ta_state, sizeof(s->ta_state));
+            if (!s->ta_vertex_cursor) {
+                s->ta_draw_state_count = s->ta_state_count;
+                memcpy(s->ta_draw_state, s->ta_state, sizeof(s->ta_state));
+            }
+            if (s->ta_vertex_pds_cursor < s->ta_vertex_pds_count) {
+                sgx_schedule(s);
+                goto done;
+            }
             if ((!s->renderer && !sgx_isp_soft()) || !sgx_host_vertices(s)) {
                 s->ta_status = 2;
                 goto done;
             }
+            if (s->ta_vertex_results) {
+                sgx_schedule(s);
+                goto done;
+            }
+            vertices += s->ta_vertex_count;
+            sgx_vertex_partial_clear(s);
             s->ta_pc = s->ta_next_pc;
+            if (vertices >= sgx_vertex_slice()) {
+                sgx_schedule(s);
+                goto done;
+            }
             continue;
         }
         if ((head >> 30) == 3) {
@@ -1823,12 +1865,14 @@ static bool sgx_tile_pass_tile(SgxTilePass *p)
     unsigned core = (tx & 1) | ((ty & 1) << 1);
     unsigned index = sgx_region_index(p->l, tx, ty);
     uint32_t region = p->regions[core] + index * 12;
-    uint32_t header, pointer;
+    uint32_t header = 0, pointer = 0;
+    const uint32_t expected = p->retained->pages[0] * 4096 +
+                              sgx_scene_control(p->retained);
+    bool header_read = sgx_vread(s, region, 4, &header, "ISP region");
+    bool pointer_read = header_read &&
+                        sgx_vread(s, region + 4, 4, &pointer, "ISP control");
 
-    if (!sgx_vread(s, region, 4, &header, "ISP region") ||
-        !sgx_vread(s, region + 4, 4, &pointer, "ISP control") ||
-        (header & 0x600) ||
-        pointer != p->retained->pages[0] * 4096 + sgx_scene_control(p->retained)) {
+    if (!header_read || !pointer_read || (header & 0x600) || pointer != expected) {
         p->failure = "region/control record";
         return false;
     }

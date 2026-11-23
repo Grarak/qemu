@@ -3690,6 +3690,16 @@ static bool vec_write(const SgxVecOperand *op, unsigned lane, float value,
     return true;
 }
 
+static __attribute__((noinline)) float vec_min(float first, float second)
+{
+    return fminf(first, second);
+}
+
+static __attribute__((noinline)) float vec_max(float first, float second)
+{
+    return fmaxf(first, second);
+}
+
 /* The written lanes of one decoded operation. */
 static bool vec_compute(const SgxVecInsn *vec, const SgxVecRegisters *regs, float *result,
                         Error **errp)
@@ -3745,8 +3755,8 @@ static bool vec_compute(const SgxVecInsn *vec, const SgxVecRegisters *regs, floa
             result[lane] = vec->op == SGX_VEC_MAD ? a * b + c :
                            vec->op == SGX_VEC_MUL ? a * b :
                            vec->op == SGX_VEC_ADD ? a + b :
-                           vec->op == SGX_VEC_MIN ? fminf(a, b) :
-                           vec->op == SGX_VEC_MAX ? fmaxf(a, b) : a - floorf(b);
+                           vec->op == SGX_VEC_MIN ? vec_min(a, b) :
+                           vec->op == SGX_VEC_MAX ? vec_max(a, b) : a - floorf(b);
             break;
         }
     }
@@ -4027,10 +4037,10 @@ void sgx_vec_run(const SgxVecPlan *plan, uint32_t *const regs[5])
                     result[n][lane] = a + b;
                     break;
                 case SGX_VEC_MIN:
-                    result[n][lane] = fminf(a, b);
+                    result[n][lane] = vec_min(a, b);
                     break;
                 case SGX_VEC_MAX:
-                    result[n][lane] = fmaxf(a, b);
+                    result[n][lane] = vec_max(a, b);
                     break;
                 default:
                     result[n][lane] = a - floorf(b);
@@ -4104,6 +4114,7 @@ typedef uint16_t VecU16x4 __attribute__((vector_size(8)));
  */
 static inline VecF4 vec_from_half4(VecU4 half)
 {
+#if defined(__aarch64__) || defined(__F16C__)
     const VecU16x4 narrow = __builtin_convertvector(half & 0xffff, VecU16x4);
     const VecU4 nan = (VecU4)((half & 0x7c00) == 0x7c00) & (VecU4)((half & 0x3ff) != 0);
     VecH4 h;
@@ -4116,6 +4127,25 @@ static inline VecF4 vec_from_half4(VecU4 half)
     bits = (bits & ~nan) | ((((half & 0x8000) << 16) | 0x7fc00000) & nan);
     memcpy(&value, &bits, sizeof(value));
     return value;
+#else
+    const VecU4 sign = (half & 0x8000) << 16;
+    const VecU4 exponent = half & 0x7c00;
+    const VecU4 mantissa = half & 0x3ff;
+    const VecU4 small = (VecU4)(exponent == 0);
+    const VecU4 special = (VecU4)(exponent == 0x7c00);
+    const VecU4 nan = (VecU4)(mantissa != 0);
+    const VecF4 subnormal = __builtin_convertvector((VecI4)mantissa, VecF4) * 0x1p-24f;
+    VecU4 bits, subnormal_bits;
+    VecF4 value;
+
+    memcpy(&subnormal_bits, &subnormal, sizeof(subnormal_bits));
+    bits = (((half & 0x7fff) << 13) + 0x38000000) & ~(small | special);
+    bits |= subnormal_bits & small;
+    bits |= (0x7f800000 | (nan & 0x00400000)) & special;
+    bits |= sign;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+#endif
 }
 
 /*
@@ -4124,6 +4154,7 @@ static inline VecF4 vec_from_half4(VecU4 half)
  */
 static inline VecU4 vec_to_half4(VecF4 value)
 {
+#if defined(__aarch64__) || defined(__F16C__)
     const VecH4 h = __builtin_convertvector(value, VecH4);
     VecU16x4 narrow;
     VecU4 bits, half, nan;
@@ -4133,6 +4164,28 @@ static inline VecU4 vec_to_half4(VecF4 value)
     memcpy(&bits, &value, sizeof(bits));
     nan = (VecU4)((bits & 0x7fffffff) > 0x7f800000);
     return (half & ~nan) | ((((bits >> 16) & 0x8000) | 0x7e00) & nan);
+#else
+    VecU4 bits, small_bits;
+    VecF4 small_value;
+
+    memcpy(&bits, &value, sizeof(bits));
+    const VecU4 magnitude = bits & 0x7fffffff;
+    const VecU4 sign = (bits >> 16) & 0x8000;
+    const VecU4 small = (VecU4)(magnitude < 0x38800000);
+    const VecU4 overflow = (VecU4)(magnitude >= 0x477ff000);
+    const VecU4 nan = (VecU4)(magnitude > 0x7f800000);
+    const VecU4 rounded = (magnitude + 0xc8000fff + ((magnitude >> 13) & 1)) >> 13;
+    const VecU4 small_magnitude = magnitude & small;
+
+    memcpy(&small_value, &small_magnitude, sizeof(small_value));
+    small_value += 0.5f;
+    memcpy(&small_bits, &small_value, sizeof(small_bits));
+    small_bits -= 0x3f000000;
+    const VecU4 finite = (rounded & ~small) | (small_bits & small);
+    const VecU4 half = (finite & ~overflow) | (overflow & 0x7c00);
+
+    return sign | (half & ~nan) | (nan & 0x7e00);
+#endif
 }
 
 void sgx_half_to_float4(const uint16_t half[4], float value[4])
@@ -4269,12 +4322,12 @@ void sgx_vec_run4(const SgxVecPlan *plan, uint32_t *const regs[5], const uint32_
                     break;
                 case SGX_VEC_MIN:
                     for (unsigned k = 0; k < 4; k++) {
-                        r[k] = fminf(a[k], b[k]);
+                        r[k] = vec_min(a[k], b[k]);
                     }
                     break;
                 case SGX_VEC_MAX:
                     for (unsigned k = 0; k < 4; k++) {
-                        r[k] = fmaxf(a[k], b[k]);
+                        r[k] = vec_max(a[k], b[k]);
                     }
                     break;
                 default:

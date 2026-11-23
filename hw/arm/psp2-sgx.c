@@ -15,19 +15,7 @@
  *
  * Register space, 0x20000 at 0xE8400000: bank 0 (0x0000), the MP master (0x4000) and the cores
  * (0x8000 + core * 0x4000). A register that has no side effect below stores what is written.
- *
- * PSP2_SGX_TRACE=1 prints task, memory, register and periodic runnable-thread state.
- * Level 2 additionally prints each PDS and USSE instruction.
- * PSP2_SGX_STATE_TRACE=1 prints only one compact state sample per guest second.
- * PSP2_SGX_REGTRACE=1 prints every register write alone ("SGXREG ns=.. host|usse off = val").
- * PSP2_SGX_EVENTLOG=1 prints one line per microkernel event (host kick, queued and run PDS
- * events, TA start, tick and finish, ISP kick, render finished) stamped with guest time.
- * PSP2_SGX_SLICE=N overrides the USSE instructions a tick may run, for experiments.
- * PSP2_SGX_ISP_THREADS=N (1 to 16, 8 by default) sets the host threads the software ISP renders
- * a render's tiles on (psp2-sgx-isp.c); the pixels are the same for any N.
- * PSP2_SGX_TA_IN_RENDER=1 lets the TA advance while a render is in flight. It is off by
- * default: with it on the firmware's own core dump reports the GPU halted, so the two
- * pipelines are not independent in the way that change assumed.
+
  */
 
 #include "qemu/osdep.h"
@@ -1171,6 +1159,7 @@ bool sgx_ta_claim_scene(Psp2Sgx *s)
 
 void sgx_ta_start(Psp2Sgx *s, uint32_t directory, uint32_t pc)
 {
+    sgx_vertex_partial_clear(s);
     sgx_texture_memo_clear(s);
     /* Vertex tasks sample memory as it is when the TA starts. */
     sgx_tex_invalidate(s);
@@ -1643,17 +1632,18 @@ static void sgx_run_usse(Psp2Sgx *s)
  * The ISP renders alongside the USSE. The microkernel's timer task samples an in-flight
  * render's progress (program A 0x05b5, armed by the render kick at 0x1ac7), and the host
  * driver's lockup timer expects the event service counts to keep moving meanwhile
- * (SGXOSTimer). So between steps of a render the event timers and the USSE run; the TA
- * and the next render wait for the tick after it.
+ * (SGXOSTimer). So between steps of a render the event timers and the USSE run; the
+ * next render waits for the tick after it; the TA can advance during the render.
  */
 void sgx_isp_service(Psp2Sgx *s, SgxTaContext *ta)
 {
-    bool event, tick;
+    bool event, tick, vertex;
 
     sgx_yield(s);
     event = s->running && qatomic_xchg(&s->event_due, false);
     tick = s->running && qatomic_xchg(&s->tick_due, false);
-    if (!event && !tick) {
+    vertex = sgx_vertex_runnable(s);
+    if (!event && !tick && !vertex) {
         return;
     }
     sgx_ta_context_swap(s, ta);
@@ -1670,6 +1660,8 @@ void sgx_isp_service(Psp2Sgx *s, SgxTaContext *ta)
          */
         sgx_ta_tick(s);
         sgx_schedule(s);
+    } else if (vertex) {
+        sgx_ta_tick(s);
     }
     sgx_ta_context_swap(s, ta);
 }
@@ -1678,12 +1670,16 @@ void sgx_isp_wait(Psp2Sgx *s, SgxTaContext *ta, const unsigned *done, unsigned c
 {
     for (;;) {
         qemu_event_reset(&s->wake);
+        if (qatomic_load_acquire(done) == count) {
+            return;
+        }
         sgx_isp_service(s, ta);
         /* Acquire: what the workers wrote before counting themselves done is seen. */
         if (qatomic_load_acquire(done) == count) {
             return;
         }
-        if (!s->running || (!qatomic_read(&s->tick_due) && !qatomic_read(&s->event_due))) {
+        if (!s->running || (!qatomic_read(&s->tick_due) && !qatomic_read(&s->event_due) &&
+                            !sgx_vertex_runnable(s))) {
             sgx_unlock(s);
             qemu_event_wait(&s->wake);
             qemu_mutex_lock(&s->lock);
@@ -1821,7 +1817,8 @@ bool sgx_isp_render(Psp2Sgx *s, uint8_t *pixels, SgxTaContext *ta,
             continue;
         }
         if (!worked &&
-            (!s->running || (!qatomic_read(&s->tick_due) && !qatomic_read(&s->event_due)))) {
+            (!s->running || (!qatomic_read(&s->tick_due) && !qatomic_read(&s->event_due) &&
+                             !sgx_vertex_runnable(s)))) {
             sgx_unlock(s);
             qemu_event_wait(&s->wake);
             qemu_mutex_lock(&s->lock);
@@ -1879,7 +1876,7 @@ static void *sgx_worker(void *opaque)
 
     rcu_register_thread();
     for (;;) {
-        bool event = false, tick = false;
+        bool event = false, tick = false, vertex;
 
         qemu_event_reset(&s->wake);
         qemu_mutex_lock(&s->lock);
@@ -1887,19 +1884,19 @@ static void *sgx_worker(void *opaque)
             event = qatomic_xchg(&s->event_due, false);
             tick = qatomic_xchg(&s->tick_due, false);
         }
-        s->busy = event || tick;
+        vertex = sgx_vertex_runnable(s);
+        s->busy = event || tick || vertex;
         if (event) {
             sgx_event_expire(s);
         }
         if (tick) {
             sgx_run(s);
+        } else if (vertex) {
+            sgx_ta_tick(s);
         }
         s->busy = false;
         sgx_unlock(s);
-        if (timing) {
-            sgx_worker_occupancy(event || tick ? g_get_monotonic_time() - began : 0);
-        }
-        if (!event && !tick) {
+        if (!event && !tick && !vertex) {
             qemu_event_wait(&s->wake);
         }
     }

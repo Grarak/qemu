@@ -9,6 +9,112 @@
 #ifndef HW_ARM_PSP2_SGX_ISP_H
 #define HW_ARM_PSP2_SGX_ISP_H
 
+#include <fenv.h>
+#include <math.h>
+
+typedef struct SgxIspPlane {
+    double tx, ty, dx, dy, corner;
+} SgxIspPlane;
+
+static inline double sgx_isp_significand_reference(double value, int bits,
+                                                 bool nearest)
+{
+    int exponent;
+    double unit;
+
+    if (!isfinite(value) || !value) {
+        return value;
+    }
+    frexp(value, &exponent);
+    unit = ldexp(1.0, exponent - bits);
+    return (nearest ? nearbyint(value / unit) : trunc(value / unit)) * unit;
+}
+
+static inline double sgx_isp_significand(double value, int bits, bool nearest)
+{
+    const uint64_t exponent_mask = UINT64_C(0x7ff0000000000000);
+    uint64_t encoding, exponent, step, mask, remainder, rounded;
+
+    memcpy(&encoding, &value, sizeof(encoding));
+    exponent = encoding & exponent_mask;
+    if (!exponent || exponent == exponent_mask || bits < 1 || bits > 53) {
+        return sgx_isp_significand_reference(value, bits, nearest);
+    }
+    if (bits == 53) {
+        return value;
+    }
+    if (nearest && fegetround() != FE_TONEAREST) {
+        return sgx_isp_significand_reference(value, bits, nearest);
+    }
+    step = UINT64_C(1) << (53 - bits);
+    mask = step - 1;
+    remainder = encoding & mask;
+    rounded = encoding & ~mask;
+    if (nearest &&
+        (remainder > (step >> 1) ||
+         (remainder == (step >> 1) && (bits == 1 || (rounded & step))))) {
+        rounded += step;
+        if ((rounded & exponent_mask) == exponent_mask) {
+            return sgx_isp_significand_reference(value, bits, nearest);
+        }
+    }
+    memcpy(&value, &rounded, sizeof(value));
+    return value;
+}
+
+static inline void sgx_isp_plane_setup(SgxIspPlane *plane, const int64_t xy[3][2],
+                                       const double attribute[3], double tx, double ty)
+{
+    double xpos[3], ypos[3], determinant, reciprocal;
+
+    plane->tx = tx;
+    plane->ty = ty;
+    for (unsigned vertex = 0; vertex < 3; vertex++) {
+        xpos[vertex] = xy[vertex][0] / 16.0 - tx;
+        ypos[vertex] = xy[vertex][1] / 16.0 - ty;
+    }
+    determinant = (xpos[1] - xpos[0]) * (ypos[2] - ypos[0]) -
+                  (xpos[2] - xpos[0]) * (ypos[1] - ypos[0]);
+    if (!determinant) {
+        plane->dx = plane->dy = plane->corner = NAN;
+        return;
+    }
+    reciprocal = sgx_isp_significand(1.0 / determinant, 24, false);
+    plane->dx = sgx_isp_significand(((attribute[1] - attribute[0]) * (ypos[2] - ypos[0]) -
+                                   (attribute[2] - attribute[0]) * (ypos[1] - ypos[0])) *
+                                  reciprocal, 16, true);
+    plane->dy = sgx_isp_significand(((xpos[1] - xpos[0]) * (attribute[2] - attribute[0]) -
+                                   (xpos[2] - xpos[0]) * (attribute[1] - attribute[0])) *
+                                  reciprocal, 16, true);
+    plane->corner = sgx_isp_significand((attribute[0] * (xpos[1] * ypos[2] - xpos[2] * ypos[1]) +
+                                       attribute[1] * (xpos[2] * ypos[0] - xpos[0] * ypos[2]) +
+                                       attribute[2] * (xpos[0] * ypos[1] - xpos[1] * ypos[0])) *
+                                      reciprocal, 25, true);
+}
+
+static inline void sgx_isp_plane_quad(const SgxIspPlane *plane, const double xpos[4],
+                                      const double ypos[4], double value[4])
+{
+    typedef double Double2 __attribute__((vector_size(16)));
+    const Double2 origin_x = { plane->tx, plane->tx };
+    const Double2 origin_y = { plane->ty, plane->ty };
+    const Double2 slope_x = { plane->dx, plane->dx };
+    const Double2 slope_y = { plane->dy, plane->dy };
+    const Double2 corner = { plane->corner, plane->corner };
+
+    for (unsigned pair = 0; pair < 4; pair += 2) {
+        Double2 pixels_x, pixels_y, result;
+
+        memcpy(&pixels_x, xpos + pair, sizeof(pixels_x));
+        memcpy(&pixels_y, ypos + pair, sizeof(pixels_y));
+        result = corner + slope_x * (pixels_x - origin_x) + slope_y * (pixels_y - origin_y);
+        memcpy(value + pair, &result, sizeof(result));
+    }
+    for (unsigned pixel = 0; pixel < 4; pixel++) {
+        value[pixel] = sgx_isp_significand(value[pixel], 16, false);
+    }
+}
+
 /*
  * Sony's GXM colour formats are the PBE source 0 format bits. A packed pixel
  * lists its components high to low in swizzle order (gxm/constants.h:
@@ -80,6 +186,86 @@ static inline bool sgx_isp_inside(const SgxIspEdge *e, int64_t x, int64_t y)
     const int64_t f = e->dx * (y - e->ay) - e->dy * (x - e->ax);
 
     return f > 0 || (f == 0 && e->top_left);
+}
+
+static inline void sgx_isp_edge_values(const SgxIspEdge *edge, unsigned count,
+                                       int64_t x, int64_t y, int64_t value[4])
+{
+    for (unsigned index = 0; index < count; index++) {
+        value[index] = edge[index].dx * (y - edge[index].ay) -
+                       edge[index].dy * (x - edge[index].ax);
+    }
+}
+
+static inline void sgx_isp_edge_steps(const SgxIspEdge *edge, unsigned count,
+                                      const int64_t dx[2], const int64_t dy[2],
+                                      int64_t step[2][4])
+{
+    for (unsigned phase = 0; phase < 2; phase++) {
+        for (unsigned index = 0; index < count; index++) {
+            step[phase][index] = edge[index].dx * dy[phase] -
+                                 edge[index].dy * dx[phase];
+        }
+    }
+}
+
+static inline void sgx_isp_edge_advance(int64_t value[4],
+                                        const int64_t step[4], unsigned count)
+{
+    for (unsigned index = 0; index < count; index++) {
+        value[index] += step[index];
+    }
+}
+
+static inline bool sgx_isp_edges_inside(const SgxIspEdge *edge, unsigned count,
+                                        const int64_t value[4])
+{
+    for (unsigned index = 0; index < count; index++) {
+        if (value[index] < 0 || (!value[index] && !edge[index].top_left)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+typedef enum SgxIspCoverage {
+    SGX_ISP_OUTSIDE,
+    SGX_ISP_PARTIAL,
+    SGX_ISP_INSIDE,
+} SgxIspCoverage;
+
+static inline SgxIspCoverage sgx_isp_box_coverage(
+    const SgxIspEdge *edges, unsigned count, int64_t x0, int64_t y0,
+    int64_t x1, int64_t y1)
+{
+    bool inside = true;
+
+    for (unsigned index = 0; index < count; index++) {
+        const SgxIspEdge *edge = &edges[index];
+        const int64_t minimum =
+            edge->dx * ((edge->dx < 0 ? y1 : y0) - edge->ay) -
+            edge->dy * ((edge->dy > 0 ? x1 : x0) - edge->ax);
+        const int64_t maximum =
+            edge->dx * ((edge->dx < 0 ? y0 : y1) - edge->ay) -
+            edge->dy * ((edge->dy > 0 ? x0 : x1) - edge->ax);
+
+        if (maximum < 0 || (!maximum && !edge->top_left)) {
+            return SGX_ISP_OUTSIDE;
+        }
+        inside &= minimum > 0 || (!minimum && edge->top_left);
+    }
+    return inside ? SGX_ISP_INSIDE : SGX_ISP_PARTIAL;
+}
+
+static inline double sgx_isp_depth_x(double corner, double slope, int64_t x)
+{
+    return corner + slope * x;
+}
+
+static inline float sgx_isp_depth_finish(double partial, double slope,
+                                        int64_t y)
+{
+    return partial + slope * y;
 }
 
 /*

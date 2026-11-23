@@ -97,6 +97,7 @@ typedef struct IspQuad {
     double b[4][3];                     /* each pixel's barycentrics at its iteration point */
     double x[4], y[4];                  /* the iteration point, in pixels */
     bool valid[4];                      /* the object covers some sample of the pixel */
+    bool bary_ready;
     SgxThread *t[4];
     bool emitted;
 } IspQuad;
@@ -143,6 +144,25 @@ typedef struct IspPdsRun {
     SgxPixelInputs pixel;
 } IspPdsRun;
 #define ISP_PDS_RUNS        16
+
+typedef struct IspShadePlan {
+    uint32_t prim;
+    const IspPrim *primitive;
+    const IspDraw *draw;
+    const IspPdsRun *run;
+    const SgxQuadProgram *program;
+    unsigned reach[3];
+    bool valid;
+} IspShadePlan;
+
+#define ISP_PLANES          128
+
+typedef struct IspPlaneEntry {
+    uint32_t prim;
+    unsigned word, tx, ty;
+    bool valid;
+    SgxIspPlane plane;
+} IspPlaneEntry;
 
 /*
  * A render: what every tile reads, set up once, then each tile's own state. Each tile worker
@@ -191,6 +211,7 @@ typedef struct Isp {
     bool failed, packet_set;
     uint32_t packet[6], packet_sideband;
     IspPdsRun pds_runs[ISP_PDS_RUNS];   /* a worker's this render */
+    IspPlaneEntry planes[ISP_PLANES];
     /* a worker's memory writes through the SLC, held until the render ends (isp_write) */
     GArray *writes;
     IspQuadCache *quad_cache;           /* a worker's */
@@ -849,6 +870,19 @@ static void isp_barycentric(const Isp *isp, const IspPrim *p, double x, double y
     }
 }
 
+static void isp_quad_barycentric(const Isp *isp, IspQuad *quad)
+{
+    if (!quad->bary_ready) {
+        const IspPrim *primitive = isp_prim(isp, quad->prim);
+
+        for (unsigned pixel = 0; pixel < 4; pixel++) {
+            isp_barycentric(isp, primitive, quad->x[pixel] * 16,
+                            quad->y[pixel] * 16, quad->b[pixel]);
+        }
+        quad->bary_ready = true;
+    }
+}
+
 /*
  * The TITR iterates texture coordinates at 32 bits and quantises them to 24 bits before the
  * perspective division (GPU User's Guide, "TITR"). The 24-bit format is not documented; a
@@ -881,15 +915,7 @@ static double isp_fp24(double value)
 /* v rounded to nearest (ties to even) or truncated to a significand of bits bits. */
 static double isp_significand(double v, int bits, bool nearest)
 {
-    int exponent;
-    double unit;
-
-    if (!isfinite(v) || !v) {
-        return v;
-    }
-    frexp(v, &exponent);
-    unit = ldexp(1.0, exponent - bits);
-    return (nearest ? nearbyint(v / unit) : trunc(v / unit)) * unit;
+    return sgx_isp_significand_reference(v, bits, nearest);
 }
 
 /*
@@ -971,9 +997,9 @@ static int isp_set_word(const IspDraw *d, unsigned use, unsigned *lanes)
  * set, which is 1: a CUBE texture read with texture2D on the DevKit took (u, v, 1), face +Z
  * at x = 16 + 16u in a 32x32 target. The other padding lanes were not measured.
  */
-static void isp_attribute(const Isp *isp, const IspQuad *q, unsigned k, const IspDraw *d,
-                          unsigned use, unsigned lanes, bool perspective, bool quantise,
-                          double value[4])
+static void isp_attribute(const Isp *isp, IspQuad *q, unsigned k,
+                          const IspDraw *d, unsigned use, unsigned lanes,
+                          bool perspective, bool quantise, double value[4])
 {
     const IspPrim *p = isp_prim(isp, q->prim);
     const IspVertex *v[3] = { isp_vertex(isp, p->v[0]), isp_vertex(isp, p->v[1]),
@@ -983,6 +1009,7 @@ static void isp_attribute(const Isp *isp, const IspQuad *q, unsigned k, const Is
     const int word = isp_set_word(d, use, &set_lanes);
     double rhw = 0;
 
+    isp_quad_barycentric(isp, q);
     for (unsigned c = 0; c < 4; c++) {
         value[c] = 0;
     }
@@ -1051,6 +1078,104 @@ static void isp_pack_lanes(const double value[4], unsigned lanes, bool f16, uint
     }
 }
 
+static const SgxIspPlane *isp_plane(Isp *isp, uint32_t prim, unsigned word)
+{
+    IspPlaneEntry *entry = &isp->planes[(prim * 17 + word) & (ISP_PLANES - 1)];
+
+    if (!entry->valid || entry->prim != prim || entry->word != word ||
+        entry->tx != isp->tx || entry->ty != isp->ty) {
+        const IspPrim *primitive = isp_prim(isp, prim);
+        int64_t xy[3][2];
+        double attribute[3];
+
+        for (unsigned vertex = 0; vertex < 3; vertex++) {
+            const IspVertex *position = isp_vertex(isp, primitive->v[vertex]);
+
+            xy[vertex][0] = position->x;
+            xy[vertex][1] = position->y;
+            attribute[vertex] = position->out[word];
+        }
+        sgx_isp_plane_setup(&entry->plane, xy, attribute,
+                             (double)isp->tx * (ISP_TILE / isp->sx),
+                             (double)isp->ty * (ISP_TILE / isp->sy));
+        entry->prim = prim;
+        entry->word = word;
+        entry->tx = isp->tx;
+        entry->ty = isp->ty;
+        entry->valid = true;
+    }
+    return &entry->plane;
+}
+
+static void isp_attribute_quad(Isp *isp, IspQuad *quad, const IspDraw *draw,
+                               unsigned use, unsigned lanes, bool perspective,
+                               double value[4][4])
+{
+    unsigned set_lanes = 0;
+    const int word = isp_set_word(draw, use, &set_lanes);
+
+    if (perspective || use == 13) {
+        for (unsigned pixel = 0; pixel < 4; pixel++) {
+            isp_attribute(isp, quad, pixel, draw, use, lanes, perspective, false, value[pixel]);
+        }
+        return;
+    }
+    memset(value, 0, sizeof(double) * 16);
+    if (word < 0) {
+        return;
+    }
+    for (unsigned lane = 0; lane < MIN(lanes, set_lanes) && word + lane < SGX_VERTEX_VARYINGS;
+         lane++) {
+        double linear[4];
+
+        sgx_isp_plane_quad(isp_plane(isp, quad->prim, word + lane), quad->x, quad->y, linear);
+        for (unsigned pixel = 0; pixel < 4; pixel++) {
+            if (isnan(linear[pixel])) {
+                const IspPrim *primitive = isp_prim(isp, quad->prim);
+                double sum = 0;
+
+                isp_quad_barycentric(isp, quad);
+                for (unsigned vertex = 0; vertex < 3; vertex++) {
+                    sum += quad->b[pixel][vertex] *
+                           isp_vertex(isp, primitive->v[vertex])->out[word + lane];
+                }
+                linear[pixel] = sum;
+            }
+            value[pixel][lane] = linear[pixel];
+        }
+    }
+}
+
+static void isp_pack_quad(const double value[4][4], unsigned lanes, bool f16,
+                           uint32_t *words[4], unsigned at, unsigned stride, unsigned count)
+{
+    if (!f16) {
+        for (unsigned pixel = 0; pixel < 4; pixel++) {
+            isp_pack_lanes(value[pixel], lanes, false, words[pixel] + at * stride, stride, count);
+        }
+        return;
+    }
+    for (unsigned word = 0; word < count; word++) {
+        uint32_t packed[4] = { 0 };
+
+        for (unsigned half = 0; half < 2 && word * 2 + half < lanes; half++) {
+            float lane[4];
+            uint16_t narrowed[4];
+
+            for (unsigned pixel = 0; pixel < 4; pixel++) {
+                lane[pixel] = value[pixel][word * 2 + half];
+            }
+            sgx_float_to_half4(lane, narrowed);
+            for (unsigned pixel = 0; pixel < 4; pixel++) {
+                packed[pixel] |= (uint32_t)narrowed[pixel] << (16 * half);
+            }
+        }
+        for (unsigned pixel = 0; pixel < 4; pixel++) {
+            words[pixel][(at + word) * stride] = packed[pixel];
+        }
+    }
+}
+
 /*
  * The PDS program's DOUTU: each of the quad's four pixels becomes a data instance of the
  * task, a USSE thread whose PA holds the issues in PDS order (a DOUTI's USE iterator words,
@@ -1097,14 +1222,11 @@ static bool isp_attributes(Isp *isp, IspQuad *q, const SgxPixelInputs *pixel,
             const unsigned lanes = ((douti >> 22) & 3) + 1;
             const bool f16 = ((douti >> 28) & 3) == 2;
             const unsigned count = pixel->itr_size[i];
+            double value[4][4];
 
-            for (unsigned k = 0; k < 4; k++) {
-                double value[4];
-
-                isp_attribute(isp, q, k, d, use, lanes, douti & (1u << 24), false, value);
-                if (at + count <= SGX_NREG) {
-                    isp_pack_lanes(value, lanes, f16, words[k] + at * stride, stride, count);
-                }
+            isp_attribute_quad(isp, q, d, use, lanes, douti & (1u << 24), value);
+            if (at + count <= SGX_NREG) {
+                isp_pack_quad(value, lanes, f16, words, at, stride, count);
             }
             at += count;
         }
@@ -1411,14 +1533,12 @@ static const SgxQuadProgram *isp_quad_program(Isp *isp, const uint32_t *doutu)
  */
 static bool isp_shade_quad(Isp *isp, IspQuad *q, const SgxQuadProgram *program,
                            const SgxPixelInputs *pixel, const uint8_t covered[4],
-                           bool killed[4], unsigned pipe, uint32_t out[4][ISP_OWORDS])
+                           bool killed[4], unsigned pipe, const unsigned reach[3])
 {
     SgxQuadRegs *regs = &isp->quad_cache->regs;
     uint32_t *words[4];
-    unsigned reach[3];
     bool invalid[4];
 
-    sgx_quad_words(program, reach);
     memset(regs->r, 0, reach[0] * 4 * sizeof(uint32_t));
     if (reach[1] > ISP_OWORDS) {
         memset(regs->o + ISP_OWORDS * 4, 0, (reach[1] - ISP_OWORDS) * 4 * sizeof(uint32_t));
@@ -1452,13 +1572,14 @@ static bool isp_shade_quad(Isp *isp, IspQuad *q, const SgxQuadProgram *program,
     return true;
 }
 
-static bool isp_shade(Isp *isp, uint32_t prim, unsigned px, unsigned py, const uint8_t covered[4],
-                      bool killed[4])
+static bool isp_shade(Isp *isp, IspShadePlan *plan, uint32_t prim, unsigned px,
+                      unsigned py, const uint8_t covered[4], bool killed[4])
 {
     Psp2Sgx *s = isp->s;
     SgxExec *e = isp->e;
-    const IspPrim *p = isp_prim(isp, prim);
-    const IspDraw *d = isp_draw(isp, p->draw);
+    const bool reuse = plan->valid && plan->prim == prim;
+    const IspPrim *p = reuse ? plan->primitive : isp_prim(isp, prim);
+    const IspDraw *d = reuse ? plan->draw : isp_draw(isp, p->draw);
     /* The pipe whose partitions hold the quad (isp_pipe). */
     const unsigned pipe = isp_pipe(px * isp->sx, py * isp->sy);
     const uint32_t word = d->state[9], dms = d->state[8];
@@ -1477,6 +1598,7 @@ static bool isp_shade(Isp *isp, uint32_t prim, unsigned px, unsigned py, const u
     SgxPixelInputs pixel;
     const IspPdsRun *run;
     const SgxQuadProgram *program = NULL;
+    unsigned reach[3];
     uint64_t stops;
     bool failed[4] = { false };
 
@@ -1484,7 +1606,7 @@ static bool isp_shade(Isp *isp, uint32_t prim, unsigned px, unsigned py, const u
         killed[k] = true;
         q.valid[k] = covered[k] != 0;
     }
-    if (!isp_secondary(isp, d, pipe)) {
+    if (!reuse && !isp_secondary(isp, d, pipe)) {
         return false;
     }
     for (unsigned k = 0; k < 4; k++) {
@@ -1495,23 +1617,33 @@ static bool isp_shade(Isp *isp, uint32_t prim, unsigned px, unsigned py, const u
 
         q.x[k] = x / 16.0;
         q.y[k] = y / 16.0;
-        isp_barycentric(isp, p, x, y, q.b[k]);
     }
-    run = isp_pixel_pds(isp, va, word >> 27, ir0, q.core, q.sideband);
-    if (run->ok && run->emitted && isp_quad_mode() != ISP_QUAD_OFF &&
-        likely(isp_trace_x < 0)) {
-        program = isp_quad_program(isp, run->pixel.doutu);
-        if (program && isp_quad_mode() == ISP_QUAD_ON) {
-            if (isp_shade_quad(isp, &q, program, &run->pixel, covered, killed, pipe, NULL)) {
-                return true;
+    if (reuse) {
+        run = plan->run;
+        program = plan->program;
+        memcpy(reach, plan->reach, sizeof(reach));
+    } else {
+        run = isp_pixel_pds(isp, va, word >> 27, ir0, q.core, q.sideband);
+        if (run->ok && run->emitted) {
+            program = isp_quad_program(isp, run->pixel.doutu);
+            if (program) {
+                sgx_quad_words(program, reach);
             }
-            isp_warn(isp, "pixel PDS program at %08x (draw %d) emitted no task", va,
-                     p->draw == ISP_DRAW_BG ? -1 : (int)p->draw);
-            isp->failed_quads++;
-            return false;
         }
-        check = program && isp_shade_quad(isp, &q, program, &run->pixel, covered, killed, pipe,
-                                          check_o);
+        *plan = (IspShadePlan){ .prim = prim, .primitive = p, .draw = d,
+                                .run = run, .program = program,
+                                .valid = true };
+        if (program) {
+            memcpy(plan->reach, reach, sizeof(reach));
+        }
+    }
+    if (run->ok && run->emitted && program) {
+        if (isp_shade_quad(isp, &q, program, &run->pixel, covered, killed, pipe, reach)) {
+            return true;
+        }
+        isp_warn(isp, "pixel PDS program at %08x (draw %d) emitted no task", va,
+                 p->draw == ISP_DRAW_BG ? -1 : (int)p->draw);
+        return false;
     }
     isp->quad = &q;
     stops = e->usse_stops;
@@ -1630,6 +1762,7 @@ static uint64_t isp_tag_order(const Isp *isp, uint32_t tag)
 static void isp_flush(Isp *isp)
 {
     const unsigned samples = isp->sx * isp->sy;
+    IspShadePlan plan = { 0 };
 
     if (!isp->pending) {
         return;
@@ -1673,7 +1806,8 @@ static void isp_flush(Isp *isp)
                         covered[pm] |= 1u << im;
                     }
                 }
-                isp_shade(isp, tag - ISP_TAG_PRIM, px, py, covered, killed);
+                isp_shade(isp, &plan, tag - ISP_TAG_PRIM, px, py,
+                           covered, killed);
             }
         }
     }
@@ -1764,6 +1898,10 @@ static void isp_prim_tile(Isp *isp, uint32_t index)
     uint32_t *mark = isp->tag;
     unsigned hits = 0;
     IspRange range;
+    IspShadePlan plan = { 0 };
+    int64_t edge_step[2][2][4], edge_value[4];
+    double depth_x[2][ISP_TILE];
+    bool walk, cache_depth, inside_box = false;
 
     if (p->x1 < tile_x0 || p->x0 >= tile_x1 || p->y1 < tile_y0 || p->y0 >= tile_y1) {
         return;
@@ -1781,28 +1919,78 @@ static void isp_prim_tile(Isp *isp, uint32_t index)
     }
     /* The samples and quads outside the bounding box are passed over, as below. */
     range = isp_prim_range(isp, p, tile_x0, tile_y0);
+    if (range.c0 == range.c1 || range.r0 == range.r1) {
+        return;
+    }
+    cache_depth = (range.c1 - range.c0) * (range.r1 - range.r0) >= 64;
+    if (cache_depth) {
+        const SgxIspCoverage coverage = sgx_isp_box_coverage(
+            p->edge, p->edges, tile_x0 + (range.c0 / isp->sx) * 16,
+            tile_y0 + (range.r0 / isp->sy) * 16,
+            tile_x0 + ((range.c1 - 1) / isp->sx) * 16 + 15,
+            tile_y0 + ((range.r1 - 1) / isp->sy) * 16 + 15);
+
+        if (coverage == SGX_ISP_OUTSIDE) {
+            return;
+        }
+        inside_box = coverage == SGX_ISP_INSIDE;
+    }
+    walk = cache_depth && !inside_box && range.c1 - range.c0 >= 8;
+    for (unsigned phase = 0; phase < isp->sy; phase++) {
+        if (walk) {
+            int64_t dx[2], dy[2];
+
+            for (unsigned column = 0; column < 2; column++) {
+                const unsigned current = phase * isp->sx +
+                                         (column & (isp->sx - 1));
+                const unsigned next = phase * isp->sx +
+                                      ((column + 1) & (isp->sx - 1));
+
+                dx[column] = isp->sample_pos[next][0] -
+                             isp->sample_pos[current][0] +
+                             (isp->sx == 1 || column ? 16 : 0);
+                dy[column] = isp->sample_pos[next][1] -
+                             isp->sample_pos[current][1];
+            }
+            sgx_isp_edge_steps(p->edge, p->edges, dx, dy, edge_step[phase]);
+        }
+        if (cache_depth) {
+            const unsigned row = (range.r0 & ~(isp->sy - 1)) + phase;
+
+            for (unsigned column = range.c0; column < range.c1; column++) {
+                depth_x[phase][column] = sgx_isp_depth_x(
+                    p->zc, p->zx, isp->sample_x[row * ISP_TILE + column]);
+            }
+        }
+    }
     ISP_FOR_RANGE(isp, &range, n) {
         int64_t x, y;
         bool in = true;
         float z;
 
         isp_sample_xy(isp, n, &x, &y);
-        if (n == traced) {
-            bool inside = true;
+        if (inside_box) {
+            in = true;
+        } else if (walk) {
+            const unsigned column = n % ISP_TILE;
+            const unsigned phase = (n / ISP_TILE) & (isp->sy - 1);
 
-            for (unsigned e = 0; e < p->edges && inside; e++) {
-                inside = sgx_isp_inside(&p->edge[e], x, y);
+            if (column == range.c0) {
+                sgx_isp_edge_values(p->edge, p->edges, x, y, edge_value);
+            } else {
+                sgx_isp_edge_advance(
+                    edge_value,
+                    edge_step[phase][(column - 1) & (isp->sx - 1)], p->edges);
             }
-            fprintf(stderr, "psp2.sgx isp trace: sample at %.4f, %.4f inside %d clip %d "
-                    "z %g depth %g\n", x / 16.0, y / 16.0, inside,
-                    isp_region_clip(d->state, x, y), p->zc + p->zx * x + p->zy * y,
-                    isp->depth[n]);
+            in = sgx_isp_edges_inside(p->edge, p->edges, edge_value);
         }
         if (x < p->x0 || x > p->x1 || y < p->y0 || y > p->y1) {
             continue;
         }
-        for (unsigned e = 0; e < p->edges && in; e++) {
-            in = sgx_isp_inside(&p->edge[e], x, y);
+        if (!walk && !inside_box) {
+            for (unsigned edge = 0; edge < p->edges && in; edge++) {
+                in = sgx_isp_inside(&p->edge[edge], x, y);
+            }
         }
         if (!in || !isp_region_clip(d->state, x, y)) {
             continue;
@@ -1811,7 +1999,13 @@ static void isp_prim_tile(Isp *isp, uint32_t index)
          * Open: the ISP's depth format and whether it clamps the interpolated
          * depth to [0, 1]; a float compare of the unclamped plane is taken.
          */
-        z = p->zc + p->zx * x + p->zy * y;
+        if (cache_depth) {
+            z = sgx_isp_depth_finish(
+                depth_x[(n / ISP_TILE) & (isp->sy - 1)][n % ISP_TILE],
+                p->zy, y);
+        } else {
+            z = p->zc + p->zx * x + p->zy * y;
+        }
         if (!isp->mask[n] ||
             !sgx_isp_test(ispa, ispc, z, isp->depth[n], &isp->stencil[n], !punch)) {
             continue;
@@ -1852,7 +2046,7 @@ static void isp_prim_tile(Isp *isp, uint32_t index)
             }
             /* TAGWRITEDIS: the object is not shaded, only tested. */
             if (tag_write) {
-                isp_shade(isp, index, px, py, covered, killed);
+                isp_shade(isp, &plan, index, px, py, covered, killed);
             }
             if (!punch) {
                 continue;
@@ -2544,18 +2738,6 @@ static bool isp_render_tiles(Isp *isp)
     for (unsigned n = 0; n < render.workers; n++) {
         const Isp *w = isp_pool.worker[n].isp;
 
-        isp->t_wake = MAX(isp->t_wake, w->busy_start - posted);
-        isp->t_busy_min = n ? MIN(isp->t_busy_min, busy) : busy;
-        isp->t_busy_max = MAX(isp->t_busy_max, busy);
-        isp->t_busy_sum += busy;
-        end = MAX(end, w->busy_end);
-        isp->quads += w->quads;
-        isp->instances += w->instances;
-        isp->failed_quads += w->failed_quads;
-        isp->steps += w->steps;
-        isp->invalid_writes += w->invalid_writes;
-        isp->quad_checked += w->quad_checked;
-        isp->quad_differed += w->quad_differed;
         if (w->failed) {
             ok = false;
             isp->tx = w->tx;

@@ -430,6 +430,11 @@ typedef struct Psp2Sgx {
     bool dpm_loads_blocked;
     uint32_t ta_export_words;
     uint32_t ta_vertex_count, ta_primitive;
+    bool ta_vertex_pending;
+    unsigned ta_vertex_pds_cursor, ta_vertex_pds_count, ta_vertex_cursor;
+    uint32_t ta_vertex_exec, ta_vertex_info, ta_vertex_descriptor[8];
+    uint32_t ta_vertex_index[SGX_MAX_VERTICES], ta_vertex_instance[SGX_MAX_VERTICES];
+    SgxVertexOutput *ta_vertex_results;
     uint32_t ta_next_pc, ta_clip_count, ta_draw_state_count;
     uint32_t ta_clip[SGX_MAX_VERTICES * 4], ta_draw_state[SGX_NREG];
     uint32_t ta_vertex_pa[SGX_MAX_VERTICES * SGX_NREG];
@@ -444,7 +449,7 @@ typedef struct Psp2Sgx {
     /*
      * The current index list: its length, and for each index the distinct
      * vertex (of ta_vertex_count) it names. Set by sgx_ta_vertices and read by
-     * the vertex stage it hands the list to, in the same tick; not guest state.
+     * the vertex stage it hands the list to across host slices; not guest state.
      */
     uint32_t ta_index_count;
     uint32_t ta_vertex_remap[SGX_MAX_VERTICES];
@@ -604,6 +609,11 @@ typedef struct SgxTaContext {
     uint32_t sa[SGX_NREG];
 } SgxTaContext;
 
+static inline bool sgx_vertex_runnable(const Psp2Sgx *s)
+{
+    return s->running && s->ta_status == 1 && s->ta_vertex_pending;
+}
+
 /* Exchanges the device's TA execution context with *c. */
 static inline void sgx_ta_context_swap(Psp2Sgx *s, SgxTaContext *c)
 {
@@ -762,6 +772,8 @@ bool sgx_vertex_submit(Psp2Sgx *s);
 bool sgx_vertex_finish(Psp2Sgx *s);
 bool sgx_vertex_ready(Psp2Sgx *s);
 void sgx_vertex_drop(Psp2Sgx *s);
+void sgx_vertex_partial_clear(Psp2Sgx *s);
+unsigned sgx_vertex_slice(void);
 bool sgx_vertex_finish_scene(Psp2Sgx *s, unsigned index);
 void sgx_vertex_discard(Psp2Sgx *s);
 void sgx_queue_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0,

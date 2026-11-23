@@ -7,6 +7,7 @@
  * tests, the PBE's packing and the texture unit's addressing and filtering.
  */
 #include "qemu/osdep.h"
+#include <float.h>
 #include <math.h>
 #include "qapi/error.h"
 #include "qemu/bswap.h"
@@ -54,6 +55,229 @@ static bool covers(const Triangle *t, int64_t x, int64_t y)
         }
     }
     return true;
+}
+
+static void test_edge_walk(void)
+{
+    GRand *random = g_rand_new_with_seed(0x365543);
+    uint64_t checked = 0;
+
+    for (unsigned test = 0; test < 10000; test++) {
+        SgxIspEdge edges[4];
+        uint8_t positions[4][2];
+        const unsigned count = 3 + (test & 1);
+        const int64_t origin_x = g_rand_int_range(random, -65536, 65536);
+        const int64_t origin_y = g_rand_int_range(random, -65536, 65536);
+
+        for (unsigned index = 0; index < count; index++) {
+            sgx_isp_edge(&edges[index],
+                         g_rand_int_range(random, -65536, 65536),
+                         g_rand_int_range(random, -65536, 65536),
+                         g_rand_int_range(random, -65536, 65536),
+                         g_rand_int_range(random, -65536, 65536));
+        }
+        for (unsigned sample = 0; sample < 4; sample++) {
+            positions[sample][0] = g_rand_int_range(random, 0, 16);
+            positions[sample][1] = g_rand_int_range(random, 0, 16);
+        }
+        if (!(test % 7)) {
+            memset(positions, 0, sizeof(positions));
+            sgx_isp_edge(&edges[0], origin_x, origin_y,
+                         origin_x + 64, origin_y);
+            sgx_isp_edge(&edges[1], origin_x, origin_y + 64,
+                         origin_x, origin_y);
+            sgx_isp_edge(&edges[2], origin_x + 64, origin_y + 64,
+                         origin_x, origin_y);
+            if (count == 4) {
+                sgx_isp_edge(&edges[3], origin_x, origin_y,
+                             origin_x, origin_y);
+            }
+        }
+        for (unsigned mode = 0; mode < 4; mode++) {
+            const unsigned sx = 1 + (mode & 1), sy = 1 + (mode >> 1);
+            const unsigned first = test % 16;
+
+            for (unsigned row = 0; row < 8; row++) {
+                int64_t dx[2], dy[2], step[2][4], value[4];
+                const unsigned phase = (row & (sy - 1)) * sx;
+                const unsigned initial = phase + (first & (sx - 1));
+
+                for (unsigned column = 0; column < 2; column++) {
+                    const unsigned current = phase + (column & (sx - 1));
+                    const unsigned next = phase + ((column + 1) & (sx - 1));
+
+                    dx[column] = positions[next][0] - positions[current][0] +
+                                 (sx == 1 || column ? 16 : 0);
+                    dy[column] = positions[next][1] - positions[current][1];
+                }
+                sgx_isp_edge_steps(edges, count, dx, dy, step);
+                sgx_isp_edge_values(
+                    edges, count, origin_x + (first / sx) * 16 +
+                    positions[initial][0], origin_y + (row / sy) * 16 +
+                    positions[initial][1], value);
+                for (unsigned column = first; column < 32; column++) {
+                    const unsigned sample = phase + (column & (sx - 1));
+                    const int64_t xpos = origin_x + (column / sx) * 16 +
+                                         positions[sample][0];
+                    const int64_t ypos = origin_y + (row / sy) * 16 +
+                                         positions[sample][1];
+                    int64_t expected[4];
+                    bool inside = true;
+
+                    sgx_isp_edge_values(edges, count, xpos, ypos, expected);
+                    for (unsigned index = 0; index < count; index++) {
+                        g_assert_cmpint(value[index], ==, expected[index]);
+                        inside &= sgx_isp_inside(&edges[index], xpos, ypos);
+                        checked++;
+                    }
+                    g_assert_cmpint(sgx_isp_edges_inside(edges, count, value),
+                                    ==, inside);
+                    sgx_isp_edge_advance(value, step[column & (sx - 1)], count);
+                }
+            }
+        }
+    }
+    g_test_message("%" PRIu64 " exact stepped-edge comparisons", checked);
+    g_rand_free(random);
+}
+
+static double depth_random(GRand *random)
+{
+    const uint64_t encoding = ((uint64_t)g_rand_int(random) << 32) |
+                              g_rand_int(random);
+    double value;
+
+    memcpy(&value, &encoding, sizeof(value));
+    return value;
+}
+
+static void test_box_coverage(void)
+{
+    GRand *random = g_rand_new_with_seed(0x365543);
+    uint64_t checked = 0;
+
+    for (unsigned test = 0; test < 20000; test++) {
+        SgxIspEdge edges[4];
+        const unsigned count = 3 + (test & 1);
+        const int64_t x0 = g_rand_int_range(random, -65536, 65536);
+        const int64_t y0 = g_rand_int_range(random, -65536, 65536);
+        const int64_t width = g_rand_int_range(random, 0, 64);
+        const int64_t height = g_rand_int_range(random, 0, 64);
+        bool all_inside = true, outside_edge = false;
+
+        for (unsigned index = 0; index < count; index++) {
+            bool edge_inside = true, edge_outside = true;
+
+            sgx_isp_edge(&edges[index],
+                         g_rand_int_range(random, -65536, 65536),
+                         g_rand_int_range(random, -65536, 65536),
+                         g_rand_int_range(random, -65536, 65536),
+                         g_rand_int_range(random, -65536, 65536));
+            if (!(test % 7)) {
+                sgx_isp_edge(&edges[index], x0, y0,
+                             x0 + ((index & 1) ? 0 : width),
+                             y0 + ((index & 1) ? height : 0));
+            }
+            for (unsigned corner = 0; corner < 4; corner++) {
+                const bool inside = sgx_isp_inside(
+                    &edges[index], x0 + (corner & 1) * width,
+                    y0 + (corner >> 1) * height);
+
+                edge_inside &= inside;
+                edge_outside &= !inside;
+            }
+            all_inside &= edge_inside;
+            outside_edge |= edge_outside;
+        }
+        const SgxIspCoverage actual = sgx_isp_box_coverage(
+            edges, count, x0, y0, x0 + width, y0 + height);
+        const SgxIspCoverage expected = outside_edge ? SGX_ISP_OUTSIDE :
+                                        all_inside ? SGX_ISP_INSIDE :
+                                        SGX_ISP_PARTIAL;
+
+        g_assert_cmpint(actual, ==, expected);
+        for (int64_t row = 0; row <= height; row++) {
+            for (int64_t column = 0; column <= width; column++) {
+                bool inside = true;
+
+                for (unsigned index = 0; index < count && inside; index++) {
+                    inside = sgx_isp_inside(&edges[index], x0 + column,
+                                            y0 + row);
+                }
+                if (actual != SGX_ISP_PARTIAL) {
+                    g_assert_cmpint(inside, ==, actual == SGX_ISP_INSIDE);
+                }
+                checked++;
+            }
+        }
+    }
+    g_test_message("%" PRIu64 " conservative-box sample checks", checked);
+    g_rand_free(random);
+}
+
+static G_GNUC_NO_INLINE float depth_reference(double corner, double dx,
+                                              double dy, int64_t x, int64_t y)
+{
+    return corner + dx * x + dy * y;
+}
+
+static G_GNUC_NO_INLINE double depth_cached_x(double corner, double dx,
+                                              int64_t x)
+{
+    return sgx_isp_depth_x(corner, dx, x);
+}
+
+static void depth_compare(double corner, double dx, double dy,
+                           int64_t x, int64_t y)
+{
+    const float expected = depth_reference(corner, dx, dy, x, y);
+    const double partial = depth_cached_x(corner, dx, x);
+    const float actual = sgx_isp_depth_finish(partial, dy, y);
+    uint32_t expected_bits, actual_bits;
+
+    if (isnan(expected)) {
+        g_assert_true(isnan(actual));
+        return;
+    }
+    memcpy(&expected_bits, &expected, sizeof(expected_bits));
+    memcpy(&actual_bits, &actual, sizeof(actual_bits));
+    if (actual_bits != expected_bits) {
+        g_error("depth %a + %a * %" PRId64 " + %a * %" PRId64
+                ": %08x != %08x", corner, dx, x, dy, y,
+                actual_bits, expected_bits);
+    }
+}
+
+static void test_depth_partial(void)
+{
+    static const double special[] = {
+        0, -0.0, 1, -1, DBL_MIN, DBL_TRUE_MIN, DBL_MAX,
+        INFINITY, -INFINITY, NAN,
+    };
+    GRand *random = g_rand_new_with_seed(0x365534);
+
+    for (unsigned test = 0; test < 500000; test++) {
+        const int64_t xpos = g_rand_int_range(random, -65536, 65536);
+        const int64_t ypos = g_rand_int_range(random, -65536, 65536);
+        const double dx = depth_random(random), dy = depth_random(random);
+        const double corner = depth_random(random);
+
+        depth_compare(corner, dx, dy, xpos, ypos);
+        depth_compare(-dx * xpos, dx, dy, xpos, ypos);
+        depth_compare(-dy * ypos, dx, dy, xpos, ypos);
+        depth_compare(corner, dx, -dx, xpos, xpos);
+    }
+    for (unsigned corner = 0; corner < G_N_ELEMENTS(special); corner++) {
+        for (unsigned dx = 0; dx < G_N_ELEMENTS(special); dx++) {
+            for (unsigned dy = 0; dy < G_N_ELEMENTS(special); dy++) {
+                depth_compare(special[corner], special[dx], special[dy], 0, 0);
+                depth_compare(special[corner], special[dx], special[dy],
+                               -65536, 65536);
+            }
+        }
+    }
+    g_test_message("2002000 partial-depth reference comparisons");
+    g_rand_free(random);
 }
 
 static void test_fill_rule_square(void)
@@ -950,9 +1174,267 @@ static void test_texture_raw_fast(void)
     g_assert_cmpuint(checked, >, 0);
 }
 
+static double iterator_reference_round(double value, int bits, bool nearest)
+{
+    int exponent;
+    double unit;
+
+    if (!isfinite(value) || !value) {
+        return value;
+    }
+    frexp(value, &exponent);
+    unit = ldexp(1.0, exponent - bits);
+    return (nearest ? nearbyint(value / unit) : trunc(value / unit)) * unit;
+}
+
+static void significand_compare(uint64_t encoding, int bits, bool nearest)
+{
+    double value, expected, actual;
+    uint64_t expected_bits, actual_bits;
+
+    memcpy(&value, &encoding, sizeof(value));
+    expected = iterator_reference_round(value, bits, nearest);
+    actual = sgx_isp_significand(value, bits, nearest);
+    if (isnan(expected) && isfinite(value)) {
+        g_assert_true(isnan(actual));
+        return;
+    }
+    memcpy(&expected_bits, &expected, sizeof(expected_bits));
+    memcpy(&actual_bits, &actual, sizeof(actual_bits));
+    if (actual_bits != expected_bits) {
+        g_error("significand %016" PRIx64 " bits %d nearest %d mode %d: "
+                "%016" PRIx64 " != %016" PRIx64,
+                encoding, bits, nearest, fegetround(), actual_bits,
+                expected_bits);
+    }
+}
+
+static void test_significand_random(void)
+{
+    static const int precisions[] = { 0, 1, 2, 16, 24, 25, 52, 53, 54 };
+    GRand *random = g_rand_new_with_seed(0x365516);
+    unsigned checked = 0;
+
+    for (unsigned test = 0; test < 200000; test++) {
+        const uint64_t encoding = ((uint64_t)g_rand_int(random) << 32) |
+                                  g_rand_int(random);
+
+        for (unsigned precision = 0;
+             precision < G_N_ELEMENTS(precisions); precision++) {
+            for (unsigned nearest = 0; nearest < 2; nearest++) {
+                significand_compare(encoding, precisions[precision], nearest);
+                checked++;
+            }
+        }
+    }
+    g_test_message("%u significand reference comparisons", checked);
+    g_rand_free(random);
+}
+
+static void test_significand_boundaries(void)
+{
+    static const int precisions[] = { 1, 2, 16, 24, 25, 52, 53 };
+    static const uint64_t special[] = {
+        0, UINT64_C(0x8000000000000000), 1, UINT64_C(0x000fffffffffffff),
+        UINT64_C(0x7fefffffffffffff), UINT64_C(0x7ff0000000000000),
+        UINT64_C(0x7ff8000000000123), UINT64_C(0x7ff0000000000123),
+    };
+    unsigned checked = 0;
+
+    for (unsigned precision = 0;
+         precision < G_N_ELEMENTS(precisions); precision++) {
+        const int bits = precisions[precision];
+        const uint64_t step = UINT64_C(1) << (53 - bits);
+        const uint64_t half = step >> 1;
+        const uint64_t mantissas[] = {
+            0, step - 1, step, step + half - 1, step + half, step + half + 1,
+            UINT64_C(0x000fffffffffffff), UINT64_C(0x000fffffffffffff) - half,
+        };
+
+        for (unsigned exponent = 1; exponent < 2047; exponent++) {
+            for (unsigned mantissa = 0;
+                 mantissa < G_N_ELEMENTS(mantissas); mantissa++) {
+                for (unsigned sign = 0; sign < 2; sign++) {
+                    const uint64_t encoding = ((uint64_t)sign << 63) |
+                                              ((uint64_t)exponent << 52) |
+                                              (mantissas[mantissa] &
+                                               UINT64_C(0x000fffffffffffff));
+
+                    for (unsigned nearest = 0; nearest < 2; nearest++) {
+                        significand_compare(encoding, bits, nearest);
+                        checked++;
+                    }
+                }
+            }
+        }
+        for (unsigned value = 0; value < G_N_ELEMENTS(special); value++) {
+            for (unsigned sign = 0; sign < 2; sign++) {
+                for (unsigned nearest = 0; nearest < 2; nearest++) {
+                    significand_compare(special[value] | ((uint64_t)sign << 63),
+                                         bits, nearest);
+                    checked++;
+                }
+            }
+        }
+    }
+    g_test_message("%u significand boundary comparisons", checked);
+}
+
+static void test_significand_rounding_modes(void)
+{
+    static const int modes[] = {
+        FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO,
+    };
+    static const int precisions[] = { 1, 16, 24, 25, 52, 53 };
+    const int original_mode = fegetround();
+    GRand *random = g_rand_new_with_seed(0x365525);
+    unsigned checked = 0;
+
+    for (unsigned mode = 0; mode < G_N_ELEMENTS(modes); mode++) {
+        g_assert_cmpint(fesetround(modes[mode]), ==, 0);
+        for (unsigned test = 0; test < 20000; test++) {
+            const uint64_t encoding = ((uint64_t)g_rand_int(random) << 32) |
+                                      g_rand_int(random);
+
+            for (unsigned precision = 0;
+                 precision < G_N_ELEMENTS(precisions); precision++) {
+                for (unsigned nearest = 0; nearest < 2; nearest++) {
+                    significand_compare(encoding, precisions[precision],
+                                         nearest);
+                    checked++;
+                }
+            }
+        }
+    }
+    g_assert_cmpint(fesetround(original_mode), ==, 0);
+    g_test_message("%u significand rounding-mode comparisons", checked);
+    g_rand_free(random);
+}
+
+static double iterator_reference(const int64_t xy[3][2], const double attribute[3],
+                                  double tx, double ty, double pixel_x, double pixel_y)
+{
+    double xpos[3], ypos[3], determinant, reciprocal, dx, dy, corner;
+
+    for (unsigned vertex = 0; vertex < 3; vertex++) {
+        xpos[vertex] = xy[vertex][0] / 16.0 - tx;
+        ypos[vertex] = xy[vertex][1] / 16.0 - ty;
+    }
+    determinant = (xpos[1] - xpos[0]) * (ypos[2] - ypos[0]) -
+                  (xpos[2] - xpos[0]) * (ypos[1] - ypos[0]);
+    if (!determinant) {
+        return NAN;
+    }
+    reciprocal = iterator_reference_round(1.0 / determinant, 24, false);
+    dx = iterator_reference_round(((attribute[1] - attribute[0]) * (ypos[2] - ypos[0]) -
+                                   (attribute[2] - attribute[0]) * (ypos[1] - ypos[0])) *
+                                  reciprocal, 16, true);
+    dy = iterator_reference_round(((xpos[1] - xpos[0]) * (attribute[2] - attribute[0]) -
+                                   (xpos[2] - xpos[0]) * (attribute[1] - attribute[0])) *
+                                  reciprocal, 16, true);
+    corner = iterator_reference_round((attribute[0] * (xpos[1] * ypos[2] - xpos[2] * ypos[1]) +
+                                       attribute[1] * (xpos[2] * ypos[0] - xpos[0] * ypos[2]) +
+                                       attribute[2] * (xpos[0] * ypos[1] - xpos[1] * ypos[0])) *
+                                      reciprocal, 25, true);
+    return iterator_reference_round(corner + dx * (pixel_x - tx) + dy * (pixel_y - ty), 16, false);
+}
+
+static void iterator_quad_compare(const int64_t xy[3][2], const double attribute[3],
+                                   double tx, double ty, const double xpos[4],
+                                   const double ypos[4])
+{
+    SgxIspPlane plane;
+    double quad[4];
+
+    sgx_isp_plane_setup(&plane, xy, attribute, tx, ty);
+    sgx_isp_plane_quad(&plane, xpos, ypos, quad);
+    for (unsigned pixel = 0; pixel < 4; pixel++) {
+        const double reference = iterator_reference(xy, attribute, tx, ty, xpos[pixel],
+                                                    ypos[pixel]);
+        uint64_t expected, actual;
+
+        if (isnan(reference)) {
+            g_assert_true(isnan(quad[pixel]));
+            continue;
+        }
+        memcpy(&expected, &reference, sizeof(expected));
+        memcpy(&actual, &quad[pixel], sizeof(actual));
+        if (expected != actual) {
+            g_error("iterator pixel %u at %a,%a tile %a,%a: %a != %a (%016" PRIx64
+                    " != %016" PRIx64 ")", pixel, xpos[pixel], ypos[pixel], tx, ty,
+                    quad[pixel], reference, actual, expected);
+        }
+    }
+}
+
+static void test_iterator_quad(void)
+{
+    GRand *random = g_rand_new_with_seed(0x365543);
+
+    for (unsigned test = 0; test < 50000; test++) {
+        int64_t xy[3][2];
+        double attribute[3], xpos[4], ypos[4];
+        const unsigned samples = 1 + (test & 1);
+        const double tx = g_rand_int_range(random, 0, 64) * (32 / samples);
+        const double ty = g_rand_int_range(random, 0, 64) * (32 / samples);
+
+        for (unsigned vertex = 0; vertex < 3; vertex++) {
+            xy[vertex][0] = g_rand_int_range(random, -16384, 32768);
+            xy[vertex][1] = g_rand_int_range(random, -16384, 32768);
+            attribute[vertex] = (float)ldexp(g_rand_double_range(random, -1, 1),
+                                             g_rand_int_range(random, -140, 120));
+        }
+        if (!(test % 7)) {
+            attribute[0] = 0;
+            attribute[1] = attribute[2] = 1;
+        }
+        for (unsigned pixel = 0; pixel < 4; pixel++) {
+            xpos[pixel] = tx + (test % 16) + (pixel & 1) + (test % 16) / 16.0;
+            ypos[pixel] = ty + ((test / 16) % 16) + (pixel >> 1) + (test % 16) / 16.0;
+        }
+        iterator_quad_compare(xy, attribute, tx, ty, xpos, ypos);
+    }
+    g_rand_free(random);
+}
+
+static void test_iterator_special(void)
+{
+    static const double special[] = { 0, -0.0, 1, -1, INFINITY, -INFINITY, NAN,
+                                      0x1p-149, -0x1p-149, 0x1.fffffep127 };
+    static const int64_t triangles[][3][2] = {
+        { { 0, 0 }, { 15360, 0 }, { 0, 8704 } },
+        { { 0, 0 }, { 0, 8704 }, { 15360, 0 } },
+        { { 0, 0 }, { 16, 0 }, { 16, 0 } },
+        { { -1, -1 }, { 1, 0 }, { 0, 1 } },
+    };
+    const double xpos[4] = { 0, 1, 0, 1 }, ypos[4] = { 0, 0, 1, 1 };
+
+    for (unsigned triangle = 0; triangle < G_N_ELEMENTS(triangles); triangle++) {
+        for (unsigned first = 0; first < G_N_ELEMENTS(special); first++) {
+            for (unsigned second = 0; second < G_N_ELEMENTS(special); second++) {
+                const double attribute[3] = { special[first], special[second], -special[first] };
+
+                iterator_quad_compare(triangles[triangle], attribute, 0, 0, xpos, ypos);
+                iterator_quad_compare(triangles[triangle], attribute, 480, 256, xpos, ypos);
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    g_test_add_func("/psp2-sgx-isp/raster/box-coverage", test_box_coverage);
+    g_test_add_func("/psp2-sgx-isp/raster/edge-walk", test_edge_walk);
+    g_test_add_func("/psp2-sgx-isp/depth-partial", test_depth_partial);
+    g_test_add_func("/psp2-sgx-isp/iterator/significand-random",
+                    test_significand_random);
+    g_test_add_func("/psp2-sgx-isp/iterator/significand-boundaries",
+                    test_significand_boundaries);
+    g_test_add_func("/psp2-sgx-isp/iterator/significand-rounding-modes",
+                    test_significand_rounding_modes);
+    g_test_add_func("/psp2-sgx-isp/iterator/quad", test_iterator_quad);
+    g_test_add_func("/psp2-sgx-isp/iterator/special", test_iterator_special);
     g_test_add_func("/psp2-sgx-isp/raster/fill-rule-square", test_fill_rule_square);
     g_test_add_func("/psp2-sgx-isp/raster/fill-rule-fan", test_fill_rule_fan);
     g_test_add_func("/psp2-sgx-isp/raster/coverage-thin", test_coverage_thin);

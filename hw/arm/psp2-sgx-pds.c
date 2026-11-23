@@ -585,6 +585,28 @@ static void sgx_ta_vertex_failure(Psp2Sgx *s, const uint32_t *words, unsigned n,
                   words[2], words[3], words[4], words[5], words[6], words[7], program->str);
 }
 
+static bool sgx_ta_vertex_pds(Psp2Sgx *s)
+{
+    const unsigned end = MIN(s->ta_vertex_pds_count,
+                             s->ta_vertex_pds_cursor + sgx_vertex_slice());
+
+    for (unsigned vertex = s->ta_vertex_pds_cursor; vertex < end; vertex++) {
+        if (!sgx_ta_state(s, s->ta_vertex_exec, s->ta_vertex_info, true,
+                          s->ta_vertex_index[vertex], s->ta_vertex_instance[vertex])) {
+            sgx_ta_vertex_failure(s, s->ta_vertex_descriptor, vertex,
+                                   s->ta_vertex_index[vertex]);
+            return false;
+        }
+        s->ta_vertex_pds_cursor = vertex + 1;
+    }
+    if (s->ta_vertex_pds_cursor == s->ta_vertex_pds_count &&
+        s->ta_vertex_count != s->ta_vertex_pds_count) {
+        sgx_ta_vertex_failure(s, s->ta_vertex_descriptor, s->ta_index_count, 0);
+        return false;
+    }
+    return true;
+}
+
 bool sgx_ta_vertices(Psp2Sgx *s, uint32_t head)
 {
     uint32_t words[8] = { head }, va = s->ta_pc + 4;
@@ -593,6 +615,10 @@ bool sgx_ta_vertices(Psp2Sgx *s, uint32_t head)
                        head & (1u << 24), head & (1u << 24),
                        head & (1u << 25), head & (1u << 25) };
     unsigned primitive = (head >> 26) & 15;
+
+    if (s->ta_vertex_pending) {
+        return sgx_ta_vertex_pds(s);
+    }
     if (!count || count > SGX_MAX_VERTICES || !present[4] || present[6] ||
         (primitive > 4)) {
         qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: TA index list at %08x not modelled: "
@@ -634,7 +660,6 @@ bool sgx_ta_vertices(Psp2Sgx *s, uint32_t head)
                       "strip wrap=%u count=%u\n", s->ta_pc, wrap, count);
         return false;
     }
-    uint32_t highest = 0;
     /* The indices are one contiguous run; a wrapped list repeats its first WRAPCOUNT. */
     const unsigned span = wrap ? MIN(wrap, count) : count;
     g_autofree uint8_t *index_data = g_malloc((size_t)span * index_bytes);
@@ -668,19 +693,18 @@ bool sgx_ta_vertices(Psp2Sgx *s, uint32_t head)
             s->ta_vertex_remap[n] = seen_vertex[h];
             continue;
         }
-        if (!sgx_ta_state(s, exec, info, true, index, wrap ? n / wrap : 0)) {
-            sgx_ta_vertex_failure(s, words, n, index);
-            return false;
-        }
+        s->ta_vertex_index[distinct] = index;
+        s->ta_vertex_instance[distinct] = wrap ? n / wrap : 0;
         seen_key[h] = key;
         seen_vertex[h] = distinct;
         s->ta_vertex_remap[n] = distinct++;
-        highest = MAX(highest, index);
-    }
-    if (s->ta_vertex_count != distinct) {
-        sgx_ta_vertex_failure(s, words, count, highest);
-        return false;
     }
     s->ta_index_count = count;
-    return true;
+    s->ta_vertex_pds_count = distinct;
+    s->ta_vertex_pds_cursor = 0;
+    s->ta_vertex_exec = exec;
+    s->ta_vertex_info = info;
+    memcpy(s->ta_vertex_descriptor, words, sizeof(words));
+    s->ta_vertex_pending = true;
+    return sgx_ta_vertex_pds(s);
 }

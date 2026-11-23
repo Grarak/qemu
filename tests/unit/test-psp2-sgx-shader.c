@@ -3627,6 +3627,123 @@ static void test_vec_run4(void)
     g_rand_free(rand);
 }
 
+static void test_vec_minmax_special(void)
+{
+    static const uint32_t boundary[] = {
+        0x00000000, 0x80000000, 0x3f800000, 0xbf800000,
+        0x7f800000, 0xff800000, 0x7fc12345, 0xffc54321,
+        0x7f800001, 0xff800001,
+    };
+    static const unsigned words[4] = { 128, 128, 128, 128 };
+    static const unsigned operations[] = { SGX_VEC_MIN, SGX_VEC_MAX };
+
+    for (unsigned format = 0; format < 2; format++) {
+        for (unsigned operation = 0; operation < ARRAY_SIZE(operations); operation++) {
+            for (unsigned first = 0; first < ARRAY_SIZE(boundary); first++) {
+                for (unsigned second = 0; second < ARRAY_SIZE(boundary); second++) {
+                    uint32_t decoded[4][5][128] = { 0 }, planned[4][5][128] = { 0 };
+                    uint32_t quad[5][128 * 4] = { 0 }, secondary[128] = { 0 };
+                    uint32_t *const quad_regs[5] = { quad[0], quad[1], quad[2], NULL, quad[4] };
+                    SgxVecInsn instruction = {
+                        .op = operations[operation], .mask = 15, .predicate = -1,
+                        .dest = { .bank = SGX_VEC_OUTPUT, .f16 = format },
+                        .src = {
+                            { .bank = SGX_VEC_PRIMARY, .f16 = format, .lane = { 0, 1, 2, 3 } },
+                            { .bank = SGX_VEC_SECONDARY, .f16 = format, .lane = { 0, 1, 2, 3 } },
+                        },
+                    };
+                    SgxVecPlan plan;
+
+                    for (unsigned instance = 0; instance < 4; instance++) {
+                        for (unsigned channel = 0; channel < 4; channel++) {
+                            const unsigned word = format ? channel / 2 : channel;
+                            const unsigned shift = format ? (channel & 1) * 16 : 0;
+                            uint32_t first_bits = boundary[(first + instance * 3 + channel) %
+                                                           ARRAY_SIZE(boundary)];
+                            uint32_t second_bits = boundary[(second + channel) % ARRAY_SIZE(boundary)];
+
+                            if (format) {
+                                float first_value, second_value;
+
+                                memcpy(&first_value, &first_bits, sizeof(first_value));
+                                memcpy(&second_value, &second_bits, sizeof(second_value));
+                                first_bits = sgx_float_to_half(first_value);
+                                second_bits = sgx_float_to_half(second_value);
+                            }
+                            decoded[instance][SGX_VEC_PRIMARY][word] |= first_bits << shift;
+                            decoded[instance][SGX_VEC_SECONDARY][word] |= second_bits << shift;
+                        }
+                        memcpy(planned[instance], decoded[instance], sizeof(planned[instance]));
+                        for (unsigned word = 0; word < 4; word++) {
+                            quad[SGX_VEC_PRIMARY][word * 4 + instance] =
+                                decoded[instance][SGX_VEC_PRIMARY][word];
+                        }
+                    }
+                    memcpy(secondary, decoded[0][SGX_VEC_SECONDARY], sizeof(secondary));
+                    g_assert_true(sgx_vec_plan(&instruction, 1, words, &plan));
+                    for (unsigned instance = 0; instance < 4; instance++) {
+                        SgxVecRegisters decoded_regs = {
+                            .bank = { decoded[instance][0], decoded[instance][1],
+                                      decoded[instance][2], decoded[instance][3] },
+                            .words = { 128, 128, 128, 128 }, .internal = decoded[instance][4],
+                        };
+                        uint32_t *const planned_regs[5] = {
+                            planned[instance][0], planned[instance][1], planned[instance][2],
+                            planned[instance][3], planned[instance][4],
+                        };
+
+                        g_assert_true(sgx_vec_execute(&instruction, 1, &decoded_regs, NULL));
+                        sgx_vec_run(&plan, planned_regs);
+                    }
+                    sgx_vec_run4(&plan, quad_regs, secondary, 15);
+                    for (unsigned instance = 0; instance < 4; instance++) {
+                        for (unsigned word = 0; word < (format ? 2 : 4); word++) {
+                            const uint32_t expected = decoded[instance][SGX_VEC_OUTPUT][word];
+
+                            g_assert_cmphex(planned[instance][SGX_VEC_OUTPUT][word], ==, expected);
+                            g_assert_cmphex(quad[SGX_VEC_OUTPUT][word * 4 + instance], ==, expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void test_half4_mixed(void)
+{
+    static const uint32_t boundary[] = {
+        0x00000000, 0x80000000, 0x00000001, 0x80000001,
+        0x33000000, 0x33000001, 0xb3000000, 0xb3000001,
+        0x387fffff, 0x38800000, 0x38800001, 0xb8800000,
+        0x477fe000, 0x477fefff, 0x477ff000, 0xc77ff000,
+        0x7f800000, 0xff800000, 0x7f800001, 0xff800001,
+        0x7fc00000, 0xffc00000, 0x7fffffff, 0xffffffff,
+    };
+    GRand *random = g_rand_new_with_seed(0x16f4);
+
+    for (unsigned iteration = 0; iteration < 65536; iteration++) {
+        uint16_t source[4], converted[4];
+        float decoded[4], input[4];
+
+        for (unsigned lane = 0; lane < 4; lane++) {
+            const uint32_t bits = iteration & 1 ? g_rand_int(random) :
+                                  boundary[(iteration / 2 + lane * 7) % ARRAY_SIZE(boundary)];
+
+            source[lane] = g_rand_int(random);
+            memcpy(&input[lane], &bits, sizeof(bits));
+        }
+        sgx_half_to_float4(source, decoded);
+        sgx_float_to_half4(input, converted);
+        for (unsigned lane = 0; lane < 4; lane++) {
+            g_assert_cmphex(float_bits(decoded[lane]), ==,
+                            float_bits(sgx_half_to_float(source[lane])));
+            g_assert_cmphex(converted[lane], ==, sgx_float_to_half(input[lane]));
+        }
+    }
+    g_rand_free(random);
+}
+
 /*
  * The four-at-once half conversions against the scalar ones: every half, and every float
  * whose low mantissa byte sits at a rounding boundary of the half it becomes.
@@ -3740,6 +3857,8 @@ int main(int argc, char **argv)
     g_test_add_func("/psp2-sgx/vec/plan", test_vec_plan);
     g_test_add_func("/psp2-sgx/vec/run4", test_vec_run4);
     g_test_add_func("/psp2-sgx/vec/half4", test_half4);
+    g_test_add_func("/psp2-sgx/vec/half4-mixed", test_half4_mixed);
+    g_test_add_func("/psp2-sgx/vec/minmax-special", test_vec_minmax_special);
     g_test_add_func("/psp2-sgx/texture/twiddled", test_texture_twiddled);
     return g_test_run();
 }
