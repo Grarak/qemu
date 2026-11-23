@@ -11,12 +11,15 @@ binary, so this cannot be a CPU target; it is an interpreter device instead, wir
 | `mep-core.c/.h` | fetch, decode, execute, the control bus (INTC), exceptions and interrupts. No QEMU headers, so it also builds standalone |
 | `test-mep.c` | standalone driver: loads a flat binary into a stub Cmep address space with a UART and runs it |
 | `gen-isa-test.py` | emits a self-checking MeP assembly program; the expected values are computed in Python from the manual, independently of `mep-core.c` |
+| `gen-ivc2.py` | turns SID's `mep-cop1-*-decode.cxx` and `-sem.cxx` into `mep-ivc2.h`: the IVC2 coprocessor slot decoder, one function per instruction |
+| `mep-ivc2.c`, `mep-ivc2-cop.c.inc` | the IVC2 coprocessor (Venezia's MPEs): SID's queued register writes and its `ivc2_*` helpers, ported to C. GPL, since SID is |
+| `test-ivc2.c` | standalone IVC2 checks with hand-computed expectations: `gcc -O2 -Wall -o test-ivc2 test-ivc2.c mep-ivc2.c` |
 | `LICENSE.mepulator` | mepulator's MIT licence; the DSL and 88 of the instructions came from it |
 
 Build and run the standalone driver:
 
     python3 gen-mep-insn.py mep-insn.in mep-insn.h
-    gcc -O2 -Wall -Wextra -Wno-unused-parameter -o test-mep mep-core.c test-mep.c
+    gcc -O2 -Wall -Wextra -Wno-unused-parameter -o test-mep mep-core.c mep-ivc2.c test-mep.c
 
     ./test-mep "$FW_ROOT"/SLB2_dec/secure_kernel.bin 0x800000 --pc 0x800100
     ./test-mep "$FW_ROOT"/SLB2_dec/second_loader.bin 0x800000

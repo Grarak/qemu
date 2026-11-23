@@ -140,6 +140,14 @@ struct MepCpu {
      * 6 COFA0, 7 COFA1, 15 CSAR1, 16..23 ACC0 lanes, 24..31 ACC1 lanes.
      */
     uint64_t ccr[32];
+    /*
+     * IVC2 writes queued until the bundle retires, as SID does it: every slot
+     * reads the registers as they were before the bundle.
+     */
+    uint64_t cp_w[32];
+    uint64_t ccr_w[32];
+    uint32_t cp_queue, ccr_queue;
+    MepSlot ivc2_slot;      /* the slot executing, which some saturations depend on */
     uint32_t cp_flag;       /* condition bits tested by bcpeq and friends */
 
     uint32_t cbus[MEP_CBUS_NREG];
@@ -190,6 +198,8 @@ struct MepCpu {
  * into it.  Returns false if the slot word does not decode.
  */
 bool mep_ivc2_slot(MepCpu *cpu, MepSlot slot, uint32_t insn);
+/* Lands the slots' queued register writes once the bundle has run. */
+void mep_ivc2_commit(MepCpu *cpu);
 
 void mep_reset(MepCpu *cpu, uint32_t vector_base);
 void mep_step(MepCpu *cpu);

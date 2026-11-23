@@ -574,6 +574,9 @@ static inline __attribute__((always_inline)) void mep_step_one(MepCpu *cpu)
             cpu->state = MEP_HALTED;
             return;
         }
+        if (cpu->cp_queue | cpu->ccr_queue) {
+            mep_ivc2_commit(cpu);
+        }
         cpu->icount++;
         goto repeat_check;
     }
@@ -617,6 +620,10 @@ static inline __attribute__((always_inline)) void mep_step_one(MepCpu *cpu)
             cpu->state = MEP_HALTED;
             return;
         }
+    }
+    /* mep-ivc2.c is a separate (GPL) unit, so skip the call with nothing queued. */
+    if (cpu->cp_queue | cpu->ccr_queue) {
+        mep_ivc2_commit(cpu);
     }
     cpu->icount++;
 
