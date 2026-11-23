@@ -113,6 +113,7 @@ arm_common_ss.add(when: 'CONFIG_VEXPRESS', if_true: files('vexpress.c'))
 arm_common_ss.add(files('boot.c'))
 
 psp2_vulkan = dependency('vulkan', required: false)
+arm_common_ss.add(when: 'CONFIG_PSP2', if_true: files('psp2-iftu2.c'))
 if config_all_devices.has_key('CONFIG_PSP2') and not psp2_vulkan.found()
   error('the psp2 machine renders SGX work with Vulkan: install the Vulkan headers and loader (libvulkan-dev)')
 endif

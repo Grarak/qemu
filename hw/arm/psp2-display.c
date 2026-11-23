@@ -31,6 +31,7 @@
 #include "qemu/timer.h"
 #include "qemu/guest-random.h"
 #include "system/memory.h"
+#include "system/address-spaces.h"
 #include "hw/core/cpu.h"
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
@@ -38,6 +39,8 @@
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
 #include "psp2-frame-stream.h"
+#include "psp2-iftu2.h"
+#include "trace.h"
 
 /* --------------------------------------------------------------------------------------
  * DSI0 (0xE5050000): SceDsi programs the video timing
@@ -746,14 +749,44 @@ static void psp2_add_iftu(MemoryRegion *sysmem, int unit, hwaddr base, qemu_irq 
     vmstate_register(NULL, unit, &vmstate_psp2_iftu_ctl, c);
 }
 
-/* IFTU2: a job started with +0x00 = 1 completes shortly after; +0x40 status, write clears. */
 typedef struct Psp2Iftu2 {
     MemoryRegion iomem;
     qemu_irq irq;
     QEMUTimer *done;
     uint32_t regs[0x1000 / 4];
+    uint32_t job_regs[0x1000 / 4];
     uint32_t status;
+    bool pending;
 } Psp2Iftu2;
+
+static bool psp2_iftu2_memory_valid(void *opaque, uint64_t address,
+                                  size_t size, bool write)
+{
+    MemoryRegionSection section = memory_region_find(get_system_memory(),
+                                                     address, size);
+    bool valid = section.mr && int128_get64(section.size) == size &&
+                 memory_region_is_ram(section.mr) &&
+                 (!write || !memory_region_is_rom(section.mr));
+
+    if (section.mr) {
+        memory_region_unref(section.mr);
+    }
+    return valid;
+}
+
+static bool psp2_iftu2_memory_read(void *opaque, uint64_t address,
+                                 void *data, size_t size)
+{
+    return address_space_read(&address_space_memory, address,
+                              MEMTXATTRS_UNSPECIFIED, data, size) == MEMTX_OK;
+}
+
+static bool psp2_iftu2_memory_write(void *opaque, uint64_t address,
+                                  const void *data, size_t size)
+{
+    return address_space_write(&address_space_memory, address,
+                               MEMTXATTRS_UNSPECIFIED, data, size) == MEMTX_OK;
+}
 
 static void psp2_iftu2_update_irq(Psp2Iftu2 *s)
 {
@@ -763,7 +796,21 @@ static void psp2_iftu2_update_irq(Psp2Iftu2 *s)
 static void psp2_iftu2_done(void *opaque)
 {
     Psp2Iftu2 *s = opaque;
+    const Psp2IftuMemory memory = {
+        .valid = psp2_iftu2_memory_valid,
+        .read = psp2_iftu2_memory_read,
+        .write = psp2_iftu2_memory_write,
+    };
 
+    s->pending = false;
+    if (!psp2_iftu2_convert(s->job_regs, &memory)) {
+        qemu_log_mask(LOG_UNIMP, "psp2.iftu2: unsupported or invalid conversion "
+                      "src=%08x %ux%u dst=%08x %ux%u; no fake completion\n",
+                      s->job_regs[0x240 / 4], s->job_regs[0x244 / 4],
+                      s->job_regs[0x248 / 4], s->job_regs[0x2a0 / 4],
+                      s->job_regs[0x2a4 / 4], s->job_regs[0x2a8 / 4]);
+        return;
+    }
     s->status |= 0x108;
     psp2_iftu2_update_irq(s);
 }
@@ -783,6 +830,12 @@ static void psp2_iftu2_write(void *opaque, hwaddr addr, uint64_t value, unsigned
     case 0x00:
         s->regs[0] = value;
         if (value & 1) {
+            if (s->pending) {
+                qemu_log_mask(LOG_GUEST_ERROR, "psp2.iftu2: start while busy\n");
+                return;
+            }
+            memcpy(s->job_regs, s->regs, sizeof(s->job_regs));
+            s->pending = true;
             timer_mod(s->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50 * SCALE_US);
         }
         return;
@@ -809,15 +862,29 @@ static const MemoryRegionOps psp2_iftu2_ops = {
 
 static const VMStateDescription vmstate_psp2_iftu2 = {
     .name = "psp2.iftu2",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, Psp2Iftu2, 0x1000 / 4),
+        VMSTATE_UINT32_ARRAY_V(job_regs, Psp2Iftu2, 0x1000 / 4, 2),
+        VMSTATE_BOOL_V(pending, Psp2Iftu2, 2),
         VMSTATE_UINT32(status, Psp2Iftu2),
         VMSTATE_TIMER_PTR(done, Psp2Iftu2),
         VMSTATE_END_OF_LIST()
     }
 };
+
+static void psp2_iftu2_reset(void *opaque)
+{
+    Psp2Iftu2 *state = opaque;
+
+    timer_del(state->done);
+    memset(state->regs, 0, sizeof(state->regs));
+    memset(state->job_regs, 0, sizeof(state->job_regs));
+    state->status = 0;
+    state->pending = false;
+    psp2_iftu2_update_irq(state);
+}
 
 static void psp2_add_iftu2(MemoryRegion *sysmem, qemu_irq irq)
 {
@@ -825,6 +892,7 @@ static void psp2_add_iftu2(MemoryRegion *sysmem, qemu_irq irq)
 
     s->irq = irq;
     s->done = timer_new_ns(QEMU_CLOCK_VIRTUAL, psp2_iftu2_done, s);
+    qemu_register_reset(psp2_iftu2_reset, s);
     vmstate_register(NULL, 0, &vmstate_psp2_iftu2, s);
     memory_region_init_io(&s->iomem, NULL, &psp2_iftu2_ops, s, "psp2.iftu2", 0x1000);
     memory_region_add_subregion_overlap(sysmem, 0xE5040000, &s->iomem, 1);

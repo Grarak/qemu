@@ -173,6 +173,7 @@ if have_system
       'test-psp2-sgx-region': [],
       'test-psp2-sgx-pvrtc': [meson.project_source_root() / 'hw/arm/psp2-sgx-pvrtc.c'],
       'test-psp2-syscon-secure': [crypto],
+      'test-psp2-iftu2': [meson.project_source_root() / 'hw/arm/psp2-iftu2.c'],
     }
   endif
 endif

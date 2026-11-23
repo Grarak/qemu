@@ -128,65 +128,6 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
         return;
     }
 
-    dev = DEVICE(&s->dma);
-    stm32f100_event_attach(&s->dma.event, &s->peripheral_events);
-    stm32f100_event_attach(&s->adc.event, &s->peripheral_events);
-    qdev_connect_clock_in(dev, "hclk", s->rcc.bus_clock[0]);
-    object_property_set_link(OBJECT(dev), "memory", OBJECT(system_memory),
-                             &error_abort);
-    if (!sysbus_realize(SYS_BUS_DEVICE(dev), errp)) {
-        return;
-    }
-    stm32f100_map(s, SYS_BUS_DEVICE(dev), 0x40020000);
-    for (unsigned channel = 0; channel < STM32F100_DMA_CHANNELS; channel++) {
-        sysbus_connect_irq(SYS_BUS_DEVICE(dev), channel,
-                            qdev_get_gpio_in(armv7m, 11 + channel));
-    }
-
-    dev = DEVICE(&s->exti);
-    qdev_connect_clock_in(dev, "pclk", s->rcc.pclk2);
-    if (!sysbus_realize(SYS_BUS_DEVICE(dev), errp)) {
-        return;
-    }
-    stm32f100_map(s, SYS_BUS_DEVICE(dev), 0x40010400);
-    for (unsigned index = 0; index < ARRAY_SIZE(exti_irq); index++) {
-        sysbus_connect_irq(SYS_BUS_DEVICE(dev), index,
-                            qdev_get_gpio_in_named(dev_soc, "exti-irq", index));
-    }
-    dev = DEVICE(&s->afio);
-    qdev_connect_clock_in(dev, "pclk", s->rcc.bus_clock[64]);
-    qdev_connect_gpio_out_named(DEVICE(&s->rcc), "apb2-reset", 0,
-                                qdev_get_gpio_in_named(dev, "reset", 0));
-    if (!sysbus_realize(SYS_BUS_DEVICE(dev), errp)) {
-        return;
-    }
-    stm32f100_map(s, SYS_BUS_DEVICE(dev), 0x40010000);
-    for (unsigned line = 0; line < 16; line++) {
-        qdev_connect_gpio_out_named(dev, "exti", line,
-            qdev_get_gpio_in_named(DEVICE(&s->exti), "input", line));
-    }
-
-    for (unsigned port = 0; port < s->gpio_ports; port++) {
-        object_initialize_child(OBJECT(s), "gpio[*]", &s->gpio[port],
-                                TYPE_STM32F100_GPIO);
-        stm32f100_event_attach(&s->gpio[port].sample_event,
-                               &s->peripheral_events);
-        dev = DEVICE(&s->gpio[port]);
-        qdev_prop_set_uint8(dev, "port", port);
-        qdev_connect_clock_in(dev, "pclk", s->rcc.bus_clock[64 + port + 2]);
-        qdev_connect_gpio_out_named(DEVICE(&s->rcc), "apb2-reset", port + 2,
-                                    qdev_get_gpio_in_named(dev, "reset", 0));
-        if (!sysbus_realize(SYS_BUS_DEVICE(dev), errp)) {
-            return;
-        }
-        stm32f100_map(s, SYS_BUS_DEVICE(dev), 0x40010800 + port * 0x400);
-        for (unsigned pin = 0; pin < 16; pin++) {
-            qdev_connect_gpio_out_named(dev, "pad", pin,
-                qdev_get_gpio_in_named(DEVICE(&s->afio), "gpio-input",
-                                       port * 16 + pin));
-        }
-    }
-
     /* Attach UART (uses USART registers) and USART controllers */
     for (i = 0; i < STM_NUM_USARTS; i++) {
         dev = DEVICE(&(s->usart[i]));
@@ -261,7 +202,6 @@ static void stm32f100_soc_realize(DeviceState *dev_soc, Error **errp)
     create_unimplemented_device("timer[15]", 0x40014000, 0x400);
     create_unimplemented_device("timer[16]", 0x40014400, 0x400);
     create_unimplemented_device("timer[17]", 0x40014800, 0x400);
-    create_unimplemented_device("RCC",       0x40021000, 0x400);
     create_unimplemented_device("Flash Int", 0x40022000, 0x400);
     create_unimplemented_device("CRC",       0x40023000, 0x400);
 }
