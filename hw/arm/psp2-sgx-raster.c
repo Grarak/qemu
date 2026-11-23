@@ -1019,6 +1019,11 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
             error_setg(&err, "texture %u state %08x/%08x/%08x/%08x %s a cube map the "
                        "program samples %s", t, words[0], words[1], words[2], words[3],
                        layout.cube ? "is" : "is not", layout.cube ? "in 2D" : "as one");
+        } else if (loaded && sgx_texture_needs_tag(&layout)) {
+            /* The host sampler addresses the decoded texels as OpenGL does. */
+            loaded = false;
+            error_setg(&err, "texture %u state %08x/%08x/%08x/%08x: %s", t, words[0],
+                       words[1], words[2], words[3], sgx_texture_needs_tag(&layout));
         }
         if (!loaded) {
             raster_log_inputs(s, draw, entry);
@@ -1030,9 +1035,9 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
     /*
      * The TA region clip words: MODE in bits 31..30 over
      * LEFT and RIGHT, then TOP and BOTTOM, inclusive and in 32-pixel tiles. MODE 2
-     * (OUTSIDE, SCE_GXM_REGION_CLIP_OUTSIDE) keeps the tiles inside the rectangle and
-     * MODE 3, which SCE_GXM_REGION_CLIP_INSIDE sends, the
-     * tiles outside it, drawn here as the four strips around it. MODE 0 keeps
+     * (OUTSIDE, SCE_GXM_REGION_CLIP_OUTSIDE) keeps the tiles inside the rectangle, and so
+     * does MODE 3, which SCE_GXM_REGION_CLIP_INSIDE sends
+     * (DevKit; isp_region_clip). MODE 0 keeps
      * everything; MODE 1 is unobserved.
      */
     {
@@ -1050,15 +1055,9 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
 
         if (mode == 1) {
             RASTER_REJECT(s, draw, "region clip mode 1");
-        } else if (mode == 2) {
+        } else if (mode >= 2) {
             rects = empty ? 0 : 1;
             memcpy(rect[0], (int64_t[]){ left, top, right, bottom }, sizeof(rect[0]));
-        } else if (mode == 3 && !empty) {
-            memcpy(rect[0], (int64_t[]){ x0, y0, x1, top }, sizeof(rect[0]));
-            memcpy(rect[1], (int64_t[]){ x0, bottom, x1, y1 }, sizeof(rect[0]));
-            memcpy(rect[2], (int64_t[]){ x0, top, left, bottom }, sizeof(rect[0]));
-            memcpy(rect[3], (int64_t[]){ right, top, x1, bottom }, sizeof(rect[0]));
-            rects = 4;
         }
         for (unsigned n = 0; n < rects; n++) {
             if (rect[n][0] >= rect[n][2] || rect[n][1] >= rect[n][3]) {

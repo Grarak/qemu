@@ -300,34 +300,72 @@ fail:
     return false;
 }
 
-static int sgx_sop_factor(unsigned select, bool complement, uint32_t first, uint32_t second,
-                          bool alpha)
-{
-    int factor;
-
-    if (select == 0) {
-        factor = 0;
-    } else if (select == (alpha ? 1 : 3)) {
-        factor = first >> 24;
-    } else if (select == (alpha ? 2 : 4)) {
-        factor = second >> 24;
-    } else {
-        return -1;
-    }
-    return complement ? 255 - factor : factor;
-}
+/*
+ * SOP2 and SOPWM, the integer unit's blends of two registers read as four unsigned bytes, x in
+ * the low byte and alpha in the top one. SOP2 computes
+ * colour = src1 * CSEL1 cop src2 * CSEL2 and alpha = src1.a * ASEL1 aop src2.a * ASEL2; SOPWM
+ * scales all four channels by SEL1 and SEL2 and writes the bytes its mask names. The DevKit
+ * (raw SOP2s on src1 0x80c04020 and src2 0x4010a0f0) settled:
+ * - CSEL 1-5 = SRC1, SRC2, SRC1ALPHA, SRC2ALPHA, MINSRC1A1MSRC2A; CSEL1 6 (SRC2DESTX2) = twice
+ *   source 2's channel; CSEL2 6 (ZEROSRC2MINUSHALF) gave 0 in every colour channel;
+ * - ASEL 1-2 = SRC1ALPHA, SRC2ALPHA; ASEL1 3 (SRC2ALPHAX2) = twice source 2's alpha;
+ * - COP/AOP 0-3 = ADD, SUB (source 1 minus source 2, clamped at 0), MIN and MAX;
+ * - SRC1MOD complements source 1's colour and ASRC1MOD its alpha as operands; ADSTMOD negates
+ *   the alpha result, which then clamps (-(128 + 64) gave 0);
+ * - each result is the sum of byte products divided by 255 and rounded to nearest
+ *   (192 * 192 -> 145, 240 * 240 -> 226), clamped to 0..255.
+ * Forms outside what was measured fail closed: CSEL2 6 other than as ZERO * src1 + it * src2
+ * with ADD, ASEL2 3, a complemented doubled factor, MIN and MAX with factors other than ONE,
+ * a factor reading a channel a source modifier changes (whether it sees the modified value is
+ * not known), repeats, predicates and bank extensions.
+ */
+enum {
+    SOP_ZERO, SOP_SRC1, SOP_SRC2, SOP_SRC1A, SOP_SRC2A, SOP_MINA, SOP_SRC2X2, SOP_SRC2AX2,
+    SOP_REJECT,
+};
 
 /* A decoded SOP2 or SOPWM: sources and destination in B_R..B_SA, numbers under 64. */
 typedef struct SgxSop {
     uint8_t src_bank[2], src[2], dest_bank, dest;
-    uint8_t select[4], operation[2];
-    bool complement[4], alpha_reverse, end;
+    uint8_t factor[4];                  /* SOP_*: colour 1, colour 2, alpha 1, alpha 2 */
+    uint8_t operation[2];               /* colour, alpha: 0 ADD, 1 SUB, 2 MIN, 3 MAX */
+    uint8_t write_bytes;                /* the destination bytes written, byte 0 in bit 0 */
+    bool complement[4], src1_complement, src1_alpha_complement, alpha_negate, end;
 } SgxSop;
+
+static int sgx_sop_factor(unsigned factor, bool complement, uint32_t first, uint32_t second,
+                          unsigned lane)
+{
+    const int a1 = first >> 24, a2 = second >> 24;
+    int value;
+
+    switch (factor) {
+    case SOP_ZERO:    value = 0; break;
+    case SOP_SRC1:    value = (first >> (lane * 8)) & 0xff; break;
+    case SOP_SRC2:    value = (second >> (lane * 8)) & 0xff; break;
+    case SOP_SRC1A:   value = a1; break;
+    case SOP_SRC2A:   value = a2; break;
+    case SOP_MINA:    value = MIN(a1, 255 - a2); break;
+    case SOP_SRC2X2:  return 2 * (int)((second >> (lane * 8)) & 0xff);
+    case SOP_SRC2AX2: return 2 * a2;
+    default:          return 0;
+    }
+    return complement ? 255 - value : value;
+}
 
 /* NULL, or why the form is not modelled. */
 static const char *sgx_sop_decode(uint64_t insn, SgxSop *op)
 {
     static const uint8_t banks[4] = { B_R, B_O, B_PA, B_SA };
+    /* SOP2's CSEL1, CSEL2, ASEL1, ASEL2 and SOPWM's SEL. */
+    static const uint8_t csel1[8] = {
+        SOP_ZERO, SOP_SRC1, SOP_SRC2, SOP_SRC1A, SOP_SRC2A, SOP_MINA, SOP_SRC2X2, SOP_REJECT
+    };
+    static const uint8_t csel2[8] = {
+        SOP_ZERO, SOP_SRC1, SOP_SRC2, SOP_SRC1A, SOP_SRC2A, SOP_MINA, SOP_ZERO, SOP_REJECT
+    };
+    static const uint8_t asel1[4] = { SOP_ZERO, SOP_SRC1A, SOP_SRC2A, SOP_SRC2AX2 };
+    static const uint8_t asel2[4] = { SOP_ZERO, SOP_SRC1A, SOP_SRC2A, SOP_REJECT };
     const uint32_t hi = insn >> 32, lo = insn;
     const bool wm = (insn >> 59) == 0x12;
 
@@ -336,47 +374,80 @@ static const char *sgx_sop_decode(uint64_t insn, SgxSop *op)
         .src = { F(lo, 13, 7), F(lo, 6, 0) },
         .dest_bank = banks[F(hi, 1, 0)],
         .dest = F(lo, 27, 21),
+        .write_bytes = 0xf,
         .end = F(hi, 18, 18),
     };
     if (F(hi, 26, 25) || F(hi, 1, 0) == 3 || op->dest >= 64 ||
-        op->src[0] >= 64 || op->src[1] >= 64 || (lo & 0x00108000)) {
+        op->src[0] >= 64 || op->src[1] >= 64) {
         return "SOP operand form";
     }
     if (wm) {
-        if (F(hi, 14, 11) != 15 || F(hi, 21, 20) || F(hi, 10, 9) ||
-            F(hi, 8, 3) || (lo & 0x0010c000)) {
+        /*
+         * SOPWM's WRITEMASK (USE1 bits 14..11) names W, X, Y and Z from bit 0: alpha, then the
+         * bytes x, y and z. The patcher's R|A mask is 3 (`9184180190000000`), and the
+         * DevKit kept the target's G and B there.
+         * Only ZERO and ONE factors with ADD were measured.
+         */
+        const unsigned mask = F(hi, 14, 11);
+
+        if (F(hi, 21, 20) || F(hi, 10, 9) || F(hi, 8, 3) || (lo & 0x0010c000)) {
             return "SOPWM form not measured";
         }
+        op->write_bytes = (mask & 1) << 3 | (mask >> 1);
         op->complement[0] = op->complement[2] = F(hi, 24, 24);
         op->complement[1] = op->complement[3] = F(hi, 15, 15);
-    } else {
-        if (hi & 0x000b7000) {
-            return "SOP2 repeat or bank extension";
-        }
-        op->select[0] = F(hi, 8, 6);
-        op->select[1] = F(hi, 5, 3);
-        op->select[2] = F(hi, 21, 20);
-        op->select[3] = F(hi, 10, 9);
-        op->complement[0] = F(hi, 24, 24);
-        op->complement[1] = F(hi, 15, 15);
-        op->complement[2] = F(hi, 11, 11);
-        op->complement[3] = F(hi, 2, 2);
-        op->operation[0] = F(lo, 19, 18);
-        op->operation[1] = F(lo, 17, 16);
-        op->alpha_reverse = lo & 0x4000;
+        return NULL;
     }
-    if (op->operation[0] > 1 || op->operation[1] > 1) {
-        return "SOP source or operation";
+    if (hi & 0x000b7000) {
+        return "SOP2 repeat or bank extension";
     }
-    /* A factor's selector alone decides whether it is modelled. */
+    op->factor[0] = csel1[F(hi, 8, 6)];
+    op->factor[1] = csel2[F(hi, 5, 3)];
+    op->factor[2] = asel1[F(hi, 21, 20)];
+    op->factor[3] = asel2[F(hi, 10, 9)];
+    op->complement[0] = F(hi, 24, 24);
+    op->complement[1] = F(hi, 15, 15);
+    op->complement[2] = F(hi, 11, 11);
+    op->complement[3] = F(hi, 2, 2);
+    op->operation[0] = F(lo, 19, 18);
+    op->operation[1] = F(lo, 17, 16);
+    op->src1_complement = F(lo, 20, 20);
+    op->src1_alpha_complement = F(lo, 15, 15);
+    op->alpha_negate = F(lo, 14, 14);
     for (unsigned n = 0; n < 4; n++) {
-        if (sgx_sop_factor(op->select[n], op->complement[n], 0, 0, n >= 2) < 0) {
+        if (op->factor[n] == SOP_REJECT ||
+            ((op->factor[n] == SOP_SRC2X2 || op->factor[n] == SOP_SRC2AX2) &&
+             op->complement[n])) {
             return "SOP factor selector not measured";
+        }
+    }
+    if (F(hi, 5, 3) == 6 &&
+        (op->factor[0] != SOP_ZERO || op->complement[0] || op->complement[1] ||
+         op->operation[0])) {
+        return "SOP2 ZEROSRC2MINUSHALF form not measured";
+    }
+    for (unsigned half = 0; half < 2; half++) {
+        if (op->operation[half] >= 2 &&
+            (op->factor[half * 2] != SOP_ZERO || !op->complement[half * 2] ||
+             op->factor[half * 2 + 1] != SOP_ZERO || !op->complement[half * 2 + 1])) {
+            return "SOP2 MIN/MAX with factors not measured";
+        }
+    }
+    if (op->src1_complement &&
+        (op->factor[0] == SOP_SRC1 || op->factor[1] == SOP_SRC1)) {
+        return "SOP2 SRC1MOD with a factor reading source 1";
+    }
+    if (op->src1_alpha_complement) {
+        for (unsigned n = 0; n < 4; n++) {
+            if (op->factor[n] == SOP_SRC1A || op->factor[n] == SOP_MINA) {
+                return "SOP2 ASRC1MOD with a factor reading source 1's alpha";
+            }
         }
     }
     return NULL;
 }
 
+/* The blended word, every byte; SOPWM's write mask applies at the destination (sgx_sop). */
 static uint32_t sgx_sop_blend(const SgxSop *op, uint32_t first, uint32_t second)
 {
     uint32_t result = 0;
@@ -384,17 +455,26 @@ static uint32_t sgx_sop_blend(const SgxSop *op, uint32_t first, uint32_t second)
     for (unsigned lane = 0; lane < 4; lane++) {
         const bool alpha = lane == 3;
         const unsigned index = alpha ? 2 : 0;
-        const int factor1 = sgx_sop_factor(op->select[index], op->complement[index], first,
-                                           second, alpha);
-        const int factor2 = sgx_sop_factor(op->select[index + 1], op->complement[index + 1],
-                                           first, second, alpha);
-        const int first_byte = (first >> (lane * 8)) & 0xff;
+        const int factor1 = sgx_sop_factor(op->factor[index], op->complement[index], first,
+                                           second, lane);
+        const int factor2 = sgx_sop_factor(op->factor[index + 1], op->complement[index + 1],
+                                           first, second, lane);
+        int first_byte = (first >> (lane * 8)) & 0xff;
         const int second_byte = (second >> (lane * 8)) & 0xff;
-        int value;
+        int value, term1, term2;
 
-        value = first_byte * factor1 +
-                (op->operation[alpha] ? -second_byte * factor2 : second_byte * factor2);
-        if (alpha && op->alpha_reverse) {
+        if (alpha ? op->src1_alpha_complement : op->src1_complement) {
+            first_byte = 255 - first_byte;
+        }
+        term1 = first_byte * factor1;
+        term2 = second_byte * factor2;
+        switch (op->operation[alpha]) {
+        case 0:  value = term1 + term2; break;
+        case 1:  value = term1 - term2; break;
+        case 2:  value = MIN(term1, term2); break;
+        default: value = MAX(term1, term2); break;
+        }
+        if (alpha && op->alpha_negate) {
             value = -value;
         }
         value = MIN(255, MAX(0, (value + 127) / 255));
@@ -405,7 +485,7 @@ static uint32_t sgx_sop_blend(const SgxSop *op, uint32_t first, uint32_t second)
 
 static bool sgx_sop(Psp2Sgx *s, SgxThread *t, uint64_t insn)
 {
-    uint32_t first, second;
+    uint32_t first, second, value, old;
     SgxSop op;
     const char *why = sgx_sop_decode(insn, &op);
 
@@ -416,7 +496,19 @@ static bool sgx_sop(Psp2Sgx *s, SgxThread *t, uint64_t insn)
         !sgx_get(s, t, op.src_bank[1], op.src[1], &second)) {
         return sgx_stop(s, t, "SOP source or operation", insn);
     }
-    if (!sgx_put(s, t, op.dest_bank, op.dest, sgx_sop_blend(&op, first, second))) {
+    value = sgx_sop_blend(&op, first, second);
+    if (op.write_bytes != 0xf) {
+        uint32_t keep = 0;
+
+        if (!sgx_get(s, t, op.dest_bank, op.dest, &old)) {
+            return sgx_stop(s, t, "SOP destination", insn);
+        }
+        for (unsigned lane = 0; lane < 4; lane++) {
+            keep |= op.write_bytes & (1u << lane) ? 0 : 0xffu << (lane * 8);
+        }
+        value = (value & ~keep) | (old & keep);
+    }
+    if (!sgx_put(s, t, op.dest_bank, op.dest, value)) {
         return sgx_stop(s, t, "SOP destination", insn);
     }
     if (op.end) {
@@ -696,6 +788,9 @@ static void sgx_end_phase(Psp2Sgx *s, SgxThread *t)
         uint32_t *count = &s->regs[(SGX_CORE_BANK(0) + 0x0B40 + t->monitor * 4) / 4];
 
         *count = (*count & ~0xffu) | ((*count + 1) & 0xff);
+        if (t->monitor < 4) {
+            s->globcom_wide[0][t->monitor] = 0;
+        }
     }
 }
 
@@ -710,6 +805,12 @@ static int32_t sext32(uint32_t v, unsigned bits)
  * `or r2, r3, r4` with the field at 4 gave plain r3 | r4. PARTIAL (bit 34) left
  * AND/OR/XOR at full width there (`and.partial` of 0x89abcdef, 0x0f0f1234 = 0x090b0024) and makes
  * the shifts work on two 16-bit lanes: SHL, SHR, ASR and ROL of 0x89ab1234 by an immediate 4 (8
+ * for ROL) gave 9ab02340, 089a0123, f89a0123 and ab893412: an
+ * immediate count shifts both lanes. A register count holds one count per lane: by 0x00080004,
+ * SHL, SHR, ASR and ROL of 0x89ab1234 gave ab002340, 00890123, ff890123 and ab892341, the low lane
+ * by 4 and the high lane by 8. A full-width shift reads the whole 32-bit count: SHL by 0x00080004,
+ * 36 and 0x104 each gave 0. A lane count of 16 or more is not
+ * measured; it is taken as for the full width.
  */
 static uint32_t sgx_vbw_shift(unsigned op, uint32_t a, uint32_t b, unsigned bits)
 {
@@ -730,7 +831,7 @@ static bool sgx_vbw(Psp2Sgx *s, SgxThread *t, uint64_t i)
     unsigned bits = F(i, 34, 34) && F(i, 61, 59) >= 4 ? 16 : 32, rot;
     unsigned shape = F(i, 61, 59) << 1 | F(i, 35, 35);
     bool imm2 = false;
-    uint32_t mask = bits == 16 ? 0xffff : 0xffffffff, a, b, v;
+    uint32_t mask = bits == 16 ? 0xffff : 0xffffffff, a, b, b_high, v;
     int take = sgx_pred(t, F(i, 58, 56), true);
 
     if (take <= 0) {
@@ -772,9 +873,7 @@ static bool sgx_vbw(Psp2Sgx *s, SgxThread *t, uint64_t i)
     } else if (!sgx_get(s, t, src12_banks[F(i, 48, 48)][F(i, 29, 28)], F(i, 6, 0), &b)) {
         return sgx_stop(s, t, "vbw source 2", i);
     }
-    if (bits == 32) {
-        a &= mask;
-    }
+    b_high = b >> 16 & mask;
     b &= mask;
     rot = F(i, 42, 38) % bits;
     if (imm2 && rot) {
@@ -782,6 +881,10 @@ static bool sgx_vbw(Psp2Sgx *s, SgxThread *t, uint64_t i)
     }
     if (F(i, 43, 43)) {
         b = ~b & mask;
+        b_high = ~b_high & mask;
+    }
+    if (imm2) {
+        b_high = b;
     }
     switch (shape) {
     case 2 << 1 | 0: v = a & b; break;
@@ -794,7 +897,7 @@ static bool sgx_vbw(Psp2Sgx *s, SgxThread *t, uint64_t i)
     case 5 << 1 | 1:
         v = sgx_vbw_shift(shape, a, b, bits);
         if (bits == 16) {
-            v |= sgx_vbw_shift(shape, a >> 16, b, bits) << 16;
+            v |= sgx_vbw_shift(shape, a >> 16, b_high, bits) << 16;
         }
         break;
     default:
@@ -868,10 +971,24 @@ static bool sgx_vtst(Psp2Sgx *s, SgxThread *t, uint64_t i)
     if (!sgx_get(s, t, ba, F(i, 13, 7), &a) || !sgx_get(s, t, bb, F(i, 6, 0), &b)) {
         return sgx_stop(s, t, "vtst source", i);
     }
-    /* IADD32 and ISUB32 take immediates as signed 7-bit values, as sgx_imad's do. */
+    /*
+     * Immediates, on the DevKit: IADD32 and ISUB32 take source 2's as a signed 7-bit value, IADDU32 and
+     * ISUBU32 as unsigned. The 16-bit adds and subtracts take it sign-extended to 16 bits in
+     * both lanes, the unsigned ones too (ISUBU16 unmeasured): IADD16 and IADDU16 of 0x00010001
+     * and #0x3f gave 0x00400040, and #0x40 0xffc1ffc1. Two encodings read no immediate: source
+     * 1 of IADD32 (#0x7f + 5 gave 0x50cc9ee3, #0x10 + 5 0xf35f118b; pa127 held another value)
+     * and source 2 of IMUL16 (0x00010001 * #0x7f or #0x3f gave 0x50cc9ede). What they read is
+     * unknown; the immediate stands in for it.
+     */
+    if (sel == 1 && (ba == B_IMM || (bb == B_IMM && (op == 8 || op == 11)))) {
+        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: vtst op %u with an immediate the DevKit does "
+                      "not read as one\n", op);
+    }
     if (sel == 1 && (op == 12 || op == 14)) {
         a = ba == B_IMM ? (uint32_t)sext32(a, 7) : a;
         b = bb == B_IMM ? (uint32_t)sext32(b, 7) : b;
+    } else if (sel == 1 && op >= 6 && op <= 10 && op != 8 && bb == B_IMM) {
+        b = ((uint32_t)sext32(b, 7) & 0xffff) * 0x10001;
     }
     if (sel == 1 && op >= 6 && op <= 11) {
         bits = 16;
@@ -1021,29 +1138,37 @@ static bool sgx_imad(Psp2Sgx *s, SgxThread *t, uint64_t i, unsigned op1)
         return sgx_stop(s, t, "multiply-add source", i);
     }
     /*
-     * A source the instruction takes as signed holds a 7-bit two's complement immediate,
-     * -64..63.
-     * i32mad's source 2 is signed in its 32-bit and sign-extended forms, source 1 when the
-     * instruction is signed; i32mad2's sources when it is signed. The microkernel counts a
-     * render context's kicks down with `i32mad rN, rN, #1, #0x7f` (A 0x05ae, 0x09a0, 0x1cec,
-     * 0x1ed2): taken as +127 the count stayed at 0x80, and the context's cleanup never
-     * completed. i16mad's lanes are left alone: how an immediate reaches the high lane is
-     * unmeasured.
+     * i32mad takes a 7-bit immediate as two's complement (-64..63) where the source is signed:
+     * source 2 in its
+     * 32-bit and S16 forms, source 1 when the instruction is signed. On the DevKit
+     * #0x7f added -1 in those cases and 127 in the
+     * Z16 form and as an unsigned source 1. The microkernel counts a render context's kicks
+     * down with `i32mad rN, rN, #1, #0x7f` (A 0x05ae, 0x09a0, 0x1cec, 0x1ed2): taken as +127
+     * the count stayed at 0x80, and the context's cleanup never completed. i32mad2 (IMA32)
+     * took #0x7f as 127 in both sources, with or without bit 41. i16mad takes it sign-extended
+     * to 16 bits in both lanes, in the unsigned mode too (signed_imm_lanes: 0x00010001 *
+     * 0x00010001 + #0x3f gave 0x00400040, + #0x40 0xffc1ffc1).
      */
-    if (op1 != 0x14) {
-        bool sgn1 = op1 == 0x15 ? F(i, 43, 43) : F(i, 41, 41);
-        bool sgn2 = op1 == 0x15 ? F(i, 39, 38) != 0 : F(i, 41, 41);
-
-        g1 = b1 == B_IMM && sgn1 ? (uint32_t)sext32(g1, 7) : g1;
-        g2 = b2 == B_IMM && sgn2 ? (uint32_t)sext32(g2, 7) : g2;
+    if (op1 == 0x15) {
+        g1 = b1 == B_IMM && F(i, 43, 43) ? (uint32_t)sext32(g1, 7) : g1;
+        g2 = b2 == B_IMM && F(i, 39, 38) != 0 ? (uint32_t)sext32(g2, 7) : g2;
+    } else if (op1 == 0x14) {
+        g1 = b1 == B_IMM ? ((uint32_t)sext32(g1, 7) & 0xffff) * 0x10001 : g1;
+        g2 = b2 == B_IMM ? ((uint32_t)sext32(g2, 7) & 0xffff) * 0x10001 : g2;
     }
     switch (op1) {
     case 0x15:                                  /* i32mad: 16 x 16 + 32 */
-        if (F(i, 46, 44) || F(i, 42, 42) || F(i, 56, 56) || F(i, 53, 52) || F(i, 39, 38) != 2) {
+        if (F(i, 46, 44) || F(i, 42, 42) || F(i, 56, 56) || F(i, 53, 52) || F(i, 39, 38) == 3) {
             return sgx_stop(s, t, "i32mad variant", i);
         }
         s0 = F(i, 43, 43) ? (int16_t)g0 : (int32_t)(g0 & 0xffff);
         s1 = F(i, 43, 43) ? (int16_t)g1 : (int32_t)(g1 & 0xffff);
+        /*
+         * Source 2's type: 0 the low 16 bits zero-extended, 1
+         * sign-extended, 2 all 32. The DevKit's S16 #0x7f added -1 and Z16 #0x7f 127; the
+         * register forms follow the names, unmeasured.
+         */
+        g2 = F(i, 39, 38) == 0 ? g2 & 0xffff : F(i, 39, 38) == 1 ? (uint32_t)(int16_t)g2 : g2;
         v = (uint32_t)((int64_t)s0 * s1) + g2;
         break;
     case 0x14:                                  /* i16mad; assumed: src2_neg subtracts */
@@ -1217,23 +1342,52 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
     if (cat == 3) {
         /*
          * ATST8 with feedback, as the GXM compiler emits it for a discard: the pixel passes
-         * where the SPRED predicate holds (0 is refused, 1 p0, 2 p1, 3 !p0) and is killed
-         * elsewhere, and the ISP takes the result as punch-through feedback (Vita3K's
-         * usse_program_analyzer reads SPRED as the negated kill predicate). Sources 1 and 2
-         * name the SA holding ISP feedback word 0 (AREF 31..24, ACMPMODE 15..13, DWDISABLE
-         * bit 3); the compiler's word is 0xE000, ACMPMODE ALWAYS with depth writes on. The
-         * word is not read, so another ACMPMODE and DWDISABLE are not modelled, nor are SYNCS,
-         * C10, PDSTENABLE, TWOSIDED, OPTDWD, DISABLEFEEDBACK and the other visibility tests.
+         * where the SPRED predicate holds (0 is refused, 1 p0, 2 p1, 3 !p0) and source 0's
+         * alpha passes the alpha test of ISP feedback word 0, which source 1 names (SGX543
+         * layout: AREF 31..24, ACMPMODE 15..13,
+         * DWDISABLE bit 3); the ISP takes the result as punch-through feedback. psp2cgc's word
+         * is 0xE000, ALWAYS. On the DevKit (with source 0 pa0, which held
+         * F32 red 0 in its first phase) NEVER and
+         * GREATER c0 killed every pixel, LESS 40 and EQUAL 00 kept the predicate's pixels and
+         * EQUAL 3c killed them all: the compared value is 0 and the test is value CMP AREF.
+         * Which byte of source 0 it reads is not settled by that (every byte was 0); the
+         * top one, where SOP2 keeps alpha, is taken. DWDISABLE left depth written, so it is
+         * ignored. The destination takes source 0 (discard_f names pa0 for both).
+         * SYNCS, C10, PDSTENABLE, TWOSIDED, OPTDWD and
+         * DISABLEFEEDBACK are not modelled and fail closed.
          */
         SgxExec *e = sgx_exec(s);
         const unsigned spred = F(hi, 10, 9);
         const unsigned thread = t >= e->thread && t < e->thread + SGX_MAX_THREADS ?
                                 t - e->thread : SGX_MAX_THREADS;
+        uint32_t colour, feedback;
+        unsigned alpha, aref;
+        bool pass;
 
         if (sub != 1 || !spred || (hi & 0x00c00078)) {
             return sgx_stop(s, t, "visibility test operation", i);
         }
-        if (thread < SGX_MAX_THREADS && !sgx_pred(t, spred, false)) {
+        if (!sgx_get(s, t, src0_banks[F(hi, 19, 19)][F(hi, 2, 2)], F(lo, 20, 14), &colour) ||
+            !sgx_get(s, t, src12_banks[F(hi, 17, 17)][F(lo, 31, 30)], F(lo, 13, 7),
+                     &feedback)) {
+            return sgx_stop(s, t, "ATST8 source", i);
+        }
+        alpha = colour >> 24;
+        aref = feedback >> 24;
+        switch (F(feedback, 15, 13)) {
+        case 0:  pass = false; break;
+        case 1:  pass = alpha < aref; break;
+        case 2:  pass = alpha == aref; break;
+        case 3:  pass = alpha <= aref; break;
+        case 4:  pass = alpha > aref; break;
+        case 5:  pass = alpha != aref; break;
+        case 6:  pass = alpha >= aref; break;
+        default: pass = true; break;
+        }
+        if (!sgx_put(s, t, dest_banks[0][F(hi, 1, 0)], F(lo, 27, 21), colour)) {
+            return sgx_stop(s, t, "ATST8 destination", i);
+        }
+        if (thread < SGX_MAX_THREADS && !(pass && sgx_pred(t, spred, false))) {
             e->thread_killed[thread] = 1;
         }
         if (F(hi, 18, 18)) {
@@ -1402,6 +1556,16 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
             sgx_slc_update(s);
         }
         v = qatomic_read(&s->regs[index]);
+        if ((index * 4 & 0x3fff) >= 0x0B40 && (index * 4 & 0x3fff) < 0x0B50 &&
+            index * 4 >= SGX_CORE_BANK(0) && index * 4 < SGX_CORE_BANK(SGX_NCORES)) {
+            uint32_t *wide = &s->globcom_wide[(index * 4 - SGX_CORE_BANK(0)) >> 14]
+                                             [((index * 4 & 0x3fff) - 0x0B40) / 4];
+
+            if (*wide) {                /* the first load after a USSE str: sgx_reg_write */
+                v = *wide & 0x3fff;
+                *wide = 0;
+            }
+        }
         TRACE2(s, "SGX      REG RD 0x%05x -> 0x%x (usse)\n", index * 4, v);
         if (!sgx_put(s, t, F(hi, 7, 7) ? B_PA : B_R, F(lo, 27, 21), v)) {
             return sgx_stop(s, t, "ldr destination", i);

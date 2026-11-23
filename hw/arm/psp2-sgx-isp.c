@@ -396,8 +396,8 @@ static unsigned isp_clip_plane(const IspClipVertex *in, unsigned count, IspClipV
 /*
  * One triangle of a draw, in clip space: the TA clips it to -w <= z <= w (gxm's viewport
  * transform takes depth = zOffset + zScale * z / w) and to its guard band, and the
- * viewport transform snaps the positions to 16.4 fixed point.
- * DevKit probe: the snap's rounding (nearest, ties to even, here).
+ * viewport transform snaps the positions to 16.4 fixed point, to nearest with ties up
+ * (DevKit, 4x multisampling: an edge at 6.5/16 covers a sample at 6/16). Open: ties below zero.
  */
 static void isp_triangle(Isp *isp, uint32_t draw, const IspClipVertex *tri, bool cull)
 {
@@ -453,8 +453,8 @@ static void isp_triangle(Isp *isp, uint32_t draw, const IspClipVertex *tri, bool
                 g_array_set_size(isp->vertices, first);
                 return;
             }
-            v.x = llrint(((double)vp[0] + (double)vp[1] * (a[k].c[0] / w)) * 16);
-            v.y = llrint(((double)vp[2] + (double)vp[3] * (a[k].c[1] / w)) * 16);
+            v.x = floor(((double)vp[0] + (double)vp[1] * (a[k].c[0] / w)) * 16 + 0.5);
+            v.y = floor(((double)vp[2] + (double)vp[3] * (a[k].c[1] / w)) * 16 + 0.5);
             v.z = (float)((double)vp[4] + (double)vp[5] * (a[k].c[2] / w));
             v.rhw = (float)(1 / w);
             memcpy(v.out, a[k].out, sizeof(v.out));
@@ -1198,6 +1198,7 @@ static const IspPdsRun *isp_pixel_pds(Isp *isp, uint32_t va, unsigned units, uin
  * draw's state words, primitives, first vertices, what its pixel PDS program issues for tile
  * (0, 0), rNNNN-dD-code.bin, its USSE program's first 64 instructions for ussedis.py, and
  * rNNNN-dD-tT.ppm and -a.pgm, level 0 of each byte-format texture it samples.
+ * PSP2_SGX_ISP_DRAWS_AFTER=seconds skips renders before that much virtual time (the shell's).
  */
 static void isp_dump_draws(Isp *isp)
 {
@@ -1210,6 +1211,11 @@ static void isp_dump_draws(Isp *isp)
     FILE *f;
 
     if (!dir || dumped >= 32) {
+        return;
+    }
+    if (g_getenv("PSP2_SGX_ISP_DRAWS_AFTER") &&
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) <
+        atoll(g_getenv("PSP2_SGX_ISP_DRAWS_AFTER")) * NANOSECONDS_PER_SECOND) {
         return;
     }
     want = g_strdup_printf(",%u,", isp->scene->draw_count);
@@ -1229,6 +1235,8 @@ static void isp_dump_draws(Isp *isp)
     fprintf(f, "render %u: %u draws, %u prims, %ux%u tiles, samples %ux%u\n", render,
             isp->scene->draw_count, isp->prims->len, isp->tiles_x, isp->tiles_y, isp->sx,
             isp->sy);
+    fprintf(f, "DOUBLE_PIXEL_PARTITIONS %08x DMS_CTRL %08x\n", isp->s->regs[0x148 / 4],
+            isp->s->regs[0xa74 / 4]);
     fprintf(f, "background BGOBJ %08x BGOBJDEPTH %08x BGOBJTAG %08x ZLSCTL %08x",
             isp->s->regs[0x4bc / 4], isp->s->regs[0x4b8 / 4], isp->s->regs[0x4c4 / 4],
             isp->zls);
@@ -1727,9 +1735,11 @@ static void isp_flush(Isp *isp)
  * ------------------------------------------------------------------ */
 
 /*
- * The TA's region clip in 32-pixel units, inclusive, as the
- * host raster reads it: MODE 2 keeps the inside of the rectangle, 3 the outside, 0 all.
- * DevKit probe: whether a multisampled render's clip counts 32-sample tiles instead.
+ * The TA's region clip in 32-pixel units, inclusive: MODE 2
+ * (SCE_GXM_REGION_CLIP_OUTSIDE) and MODE 3 (SCE_GXM_REGION_CLIP_INSIDE) both keep the tiles
+ * inside the rectangle, 0 keeps all. On the DevKit an INSIDE draw is kept
+ * at (220,30) inside the rectangle and dropped at (140,40) outside it. What else distinguishes MODE 3 is not known.
+ * Open: whether a multisampled render's clip counts 32-sample tiles instead.
  */
 static bool isp_region_clip(const uint32_t *state, int64_t x, int64_t y)
 {
@@ -1740,7 +1750,7 @@ static bool isp_region_clip(const uint32_t *state, int64_t x, int64_t y)
                         py >= ((state[11] >> 16) & 0x1ff) * 32 &&
                         py < ((state[11] & 0x1ff) + 1) * 32;
 
-    return mode == 2 ? inside : mode == 3 ? !inside : true;
+    return mode >= 2 ? inside : true;
 }
 
 /*
@@ -2040,10 +2050,11 @@ static void isp_zls(Isp *isp, uint32_t header, bool store)
 
 /*
  * The PBE packet an EMITPIX left (sgx_special): source 0's format, COUNT and MEMLAYOUT
- * (26..27, 0 linear, 1 tiled), the surface address, the stride in two-pixel units less one,
- * and the inclusive clip; the sideband's TILERELATIVE, SCALE_AA and GAMMACORRECT. It stores
- * one partition of the tile, a 16x8-sample block (isp_partition_sample), from the output
- * buffer; a COUNT of 0 stores nothing.
+ * (26..27, 0 linear, 1 tiled, 3 as 0: linear on the DevKit), the surface address, the stride in two-pixel units less one, and the inclusive
+ * clip; the sideband's TILERELATIVE, SCALE_AA, DITHER and GAMMACORRECT.
+ * It stores one partition of the tile, a 16x8-sample block (isp_partition_sample), from the
+ * output buffer; a COUNT of 0 stores nothing.
+ * SCALE_AA averages a pixel's samples, and on a 1x render each 2x2 block of pixels (DevKit).
  * Open: a COUNT of 256, a pipe's pixels, would be two partitions.
  */
 static bool isp_pbe(Isp *isp, unsigned partition)
@@ -2056,15 +2067,16 @@ static bool isp_pbe(Isp *isp, unsigned partition)
     const unsigned stride = ((w[2] & 0x3fff) + 1) * 2;
     const unsigned clip_x = w[5] & 0xfff, clip_y = (w[5] >> 12) & 0xfff;
     const bool scale = e->pbe_sideband & PBESB_SCALE_AA;
-    const bool gamma = (e->pbe_sideband & 0x3000) == SGX_PBESB_GAMMA;
-    const unsigned bx = scale ? isp->sx : 1, by = scale ? isp->sy : 1;
+    const bool single = isp->sx == 1 && isp->sy == 1;
+    const unsigned bx = scale ? (single ? 2 : isp->sx) : 1;
+    const unsigned by = scale ? (single ? 2 : isp->sy) : 1;
     const unsigned out_w = ISP_TILE / bx;
     const unsigned origin = isp_partition_sample(partition, 0);
     const unsigned col0 = origin % ISP_TILE / bx, row0 = origin / ISP_TILE / by;
     static uint32_t warned_format = UINT32_MAX;
     uint8_t line[16 * 8];
 
-    if (!sgx_pbe_bytes(format) || layout > 1) {
+    if (!sgx_pbe_bytes(format) || layout == 2) {
         if (warned_format != w[0]) {
             warned_format = w[0];
             isp_warn(isp, "PBE format %08x layout %u not modelled", w[0], layout);
@@ -2095,7 +2107,8 @@ static bool isp_pbe(Isp *isp, unsigned partition)
                     samples[n++] = (row * by + sy) * ISP_TILE + (col0 + c) * bx + sx;
                 }
             }
-            bpp = sgx_pbe_pack(format, gamma, isp->o, samples, n, line + bytes);
+            bpp = sgx_pbe_pack(format, e->pbe_sideband, x0 + c, y, isp->o, samples, n,
+                               line + bytes);
             bytes += bpp;
         }
         if (!bpp) {
@@ -2127,12 +2140,11 @@ static unsigned isp_pbe_words(uint32_t format)
     switch (format) {
     case SGX_PBE_F16F16F16F16_ABGR:
     case SGX_PBE_F16F16F16F16_RGBA:
-    case SGX_PBE_U8U8U8U8_ABGR_F16:
     case SGX_PBE_U2F10F10F10_ABGR_F16:
     case SGX_PBE_F32F32_GR:
         return 2;
     default:
-        return 1;
+        return format & 0x02000000 ? 2 : 1;     /* SRCFORM_F16: four halves */
     }
 }
 

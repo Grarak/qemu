@@ -58,6 +58,10 @@ typedef enum SgxTextureFormat {
     SGX_TEXTURE_F16F16F16F16_ABGR,
     SGX_TEXTURE_S8S8S8S8_ABGR,      /* signed normalised; decodes to half floats */
     SGX_TEXTURE_U2F10F10F10_ABGR,   /* three unsigned F10 and a 2-bit alpha; to halves */
+    /* One-component formats under layout.swizzle1 (SCE_GXM_TEXTURE_SWIZZLE1_*). */
+    SGX_TEXTURE_U8_SWIZZLE1,
+    SGX_TEXTURE_F16_SWIZZLE1,       /* to half floats */
+    SGX_TEXTURE_F32_R,              /* SWIZZLE1_R: red, then 0, 0, 1 as two F32 words */
     /* Twiddled compressed formats (TEXTYPE 2D with TEXFEXT); texels decode to RGBA bytes. */
     SGX_TEXTURE_PVRT2BPP,
     SGX_TEXTURE_PVRT4BPP,
@@ -66,6 +70,7 @@ typedef enum SgxTextureFormat {
     SGX_TEXTURE_BC1,
     SGX_TEXTURE_BC2,
     SGX_TEXTURE_BC3,
+    SGX_TEXTURE_ETC1,               /* TEXFEXT TEXFORMAT 4, gxm's 0x84000000 */
     /* A depth-stencil store sampled back; texels decode to F32 depth and stencil words. */
     SGX_TEXTURE_X8U24,
 } SgxTextureFormat;
@@ -99,7 +104,26 @@ typedef struct SgxTextureLayout {
     bool mip_linear;        /* MIPFILTER: filtering between mip levels */
     uint8_t dadjust;        /* DADJUST: level of detail bias in eighths from -3.875, 0 at 31 */
     unsigned stride;        /* texels a row in memory, where the format has its own */
+    /*
+     * TEXTYPE NP2_STRIDE_EXT (LINEAR_STRIDED): REPEAT and MIRROR wrap over the size
+     * rounded up to a power of two, and the address then clamps to the texture (DevKit).
+     */
+    bool strided;
+    /* A TEXFEXT block format under TEXTYPE LINEAR: blocks at the 4bpp texel address. */
+    bool block_linear;
+    uint8_t swizzle1;       /* DOUTT3 SWIZ of a *_SWIZZLE1 format */
+    /*
+     * The size the coordinates scale by, where it exceeds the decoded texels: a SWIZZLED
+     * side of 8192 to 32768 addresses its first 4096 texels (DevKit). 0: width, height.
+     */
+    unsigned scale_width, scale_height;
 } SgxTextureLayout;
+
+/*
+ * Whether a sampler with OpenGL's addressing over the decoded texels reads this layout as
+ * the TAG does; NULL, or what it lacks. The software sampler (psp2-sgx-tex.c) reads all.
+ */
+const char *sgx_texture_needs_tag(const SgxTextureLayout *layout);
 
 #define SGX_VERTEX_TEXTURES 2
 
@@ -325,9 +349,13 @@ enum { SGX_VEC_NEGATE = 1, SGX_VEC_ABS = 2 };
  * A VPCK.scl destination byte (lane n is byte n of the word): U8 stores
  * round(v * 255) of v in 0..1, S8 round(v * 127) of v in -1..1 as two's
  * complement, and O8 round((v + 1) / 2 * 255), the byte an O8 unpack reads
- * back as byte / 255 * 2 - 1.
+ * back as byte / 255 * 2 - 1. U8_INT is the unscaled U8 pack: round(v) in
+ * 0..255.
  */
-enum { SGX_VEC_NORM8_NONE, SGX_VEC_NORM8_U8, SGX_VEC_NORM8_S8, SGX_VEC_NORM8_O8 };
+enum {
+    SGX_VEC_NORM8_NONE, SGX_VEC_NORM8_U8, SGX_VEC_NORM8_S8, SGX_VEC_NORM8_O8,
+    SGX_VEC_NORM8_U8_INT,
+};
 
 typedef struct SgxVecOperand {
     uint8_t bank;
@@ -335,6 +363,8 @@ typedef struct SgxVecOperand {
     bool u8;                /* the word at number holds four bytes */
     bool u8_unscaled;       /* VPCK without SCALE converts the byte to a float integer */
     uint8_t norm8;          /* a destination word of four normalised bytes, SGX_VEC_NORM8_* */
+    bool half_saturate;     /* VPCK to F16: a finite value beyond the largest half writes it */
+    bool s16;               /* VPCK to S16: signed 16-bit integer lanes where F16 has halves */
     uint8_t modifier;       /* SGX_VEC_ABS, then SGX_VEC_NEGATE */
     uint16_t number;        /* first word, internal register or constant */
     uint8_t lane[4];        /* per destination lane: x, y, z, w, 0, 1, 2 or 0.5 */

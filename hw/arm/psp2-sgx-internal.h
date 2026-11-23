@@ -353,6 +353,11 @@ typedef struct Psp2Sgx {
      */
     uint32_t sa[SGX_NCORES][SGX_NPIPES][SGX_NREG];
     /*
+     * USE_GLOBCOM<n> holds 8 bits, but the first USSE ldr after a USSE str returns the stored
+     * value's low 14 bits (sgx_reg_write). Bit 31 marks a pending wide read. Not migrated.
+     */
+    uint32_t globcom_wide[SGX_NCORES][4];
+    /*
      * The pixel data master's own secondary attributes, per core and pipe: "Each data master
      * (VDM or PDM) has its own secondary attributes" (GPU User's Guide, "USSE"), so a pixel
      * task made persistent replaces these and leaves the event tasks' above alone. That

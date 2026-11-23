@@ -1022,7 +1022,15 @@ static bool sgx_host_vertices(Psp2Sgx *s)
             g_free(data);
             data = NULL;
             error_setg(&err, "vertex texture %u: %s textures not modelled", t,
-                       textures[t].layout.cube ? "cube map" : "depth-stencil");
+                       textures[t].layout.cube ? "cube map" :
+                       textures[t].layout.format == SGX_TEXTURE_F32_R ? "F32" :
+                       "depth-stencil");
+        } else if (data && sgx_texture_needs_tag(&textures[t].layout)) {
+            /* vertex_texture_read addresses the decoded texels as OpenGL does. */
+            g_free(data);
+            data = NULL;
+            error_setg(&err, "vertex texture %u: %s", t,
+                       sgx_texture_needs_tag(&textures[t].layout));
         }
         if (!data) {
             return sgx_host_vertices_failed(s, task, code, err);

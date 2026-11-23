@@ -491,6 +491,137 @@ static void test_vec_unpack_u8_unscaled(void)
     g_assert_cmphex(temp[13], ==, 0x5a5a000d);
 }
 
+/*
+ * The DevKit's raw VPCK, pack.s16 and F16 non-MAD words: each word run on the
+ * test's registers, the destination preset to the sentinel 0x5a5a5a5a, against the
+ * word the DevKit stored.
+ */
+static void test_vec_devkit_microtests(void)
+{
+    static const struct {
+        uint64_t insn;
+        unsigned dest;
+        uint32_t expect[2];
+        bool second;            /* dest + 1 is checked too */
+    } cases[] = {
+        /* vpck_u8 */
+        { 0x40000c3c005d850c, 2, { 0xff40bf80 } },
+        { 0x40200c3c005d850c, 2, { 0xff40bf80 } },
+        { 0x40000c3c005d8710, 2, { 0x018000ff } },
+        { 0x40000c3c005d8914, 2, { 0x0000ff00 } },
+        { 0x40000c3c00598b18, 2, { 0xc803c803 } },
+        { 0x40200c3c00598b18, 2, { 0xc803c803 } },
+        { 0x40000c0c005d850c, 2, { 0x5a5abf80 } },
+        { 0x40000c14005d850c, 2, { 0x5a405a80 } },
+        { 0x40000d7c00598d1c, 2, { 0x7bff2e66, 0xc1000000 }, true },
+        { 0x40010d0420400200, 2, { 0x5a5a0003 } },
+        { 0x40010d0420400201, 2, { 0x5a5afffe } },
+        { 0x40010d0420400300, 2, { 0x5a5a7fff } },
+        { 0x40010d0420400301, 2, { 0x5a5a8000 } },
+        { 0x40010d0420403c00, 2, { 0x5a5a0003 } },
+        /* f16nmad: r4 r5 = 1 2 3 0.5, r6 r7 = 2 2 2 2 as F16 pairs */
+        { 0x1024478401040083, 8, { 0x44004000, 0x3c004600 }, true },
+        { 0x1024478401041083, 8, { 0x44004200, 0x41004500 }, true },
+        { 0x1024478401045083, 8, { 0x40003c00, 0x38004000 }, true },
+        { 0x1024478401046083, 8, { 0x40004000, 0x40004200 }, true },
+        { 0x1024408401040083, 8, { 0x5a5a4000, 0x5a5a5a5a }, true },
+        { 0x1024430401040083, 8, { 0x44005a5a, 0x5a5a4600 }, true },
+        { 0x0824418401040083, 8, { 0x40807c1e, 0x38808221 }, true },
+    };
+    static const float sets[] = {
+        0.5f, 0.75f, 0.25f, 1.0f,
+        2.0f, -1.0f, 0x1.000002p-1f, 1.0f / 255,
+        NAN, INFINITY, -INFINITY, -0.0f,
+        3.0f, 200.0f, 7.0f, 300.0f,
+        0.1f, 65504.0f * 4, 1e-8f, -2.5f,
+    };
+    Error *err = NULL;
+    unsigned failed = 0;
+
+    for (size_t n = 0; n < ARRAY_SIZE(cases); n++) {
+        uint32_t temp[124] = { 0 }, output[SGX_USSE_REGISTERS] = { 0 };
+        uint32_t primary[SGX_USSE_REGISTERS] = { 0 }, secondary[SGX_USSE_REGISTERS] = { 0 };
+        uint32_t internal[16] = { 0 };
+        SgxVecRegisters regs = {
+            .bank = { temp, output, primary, secondary },
+            .words = { ARRAY_SIZE(temp), SGX_USSE_REGISTERS, SGX_USSE_REGISTERS,
+                       SGX_USSE_REGISTERS },
+            .internal = internal,
+        };
+        SgxVecInsn vec[SGX_VEC_OPS];
+        const bool nmad = (cases[n].insn >> 59) != 8;
+
+        for (size_t k = 0; k < ARRAY_SIZE(sets); k++) {
+            temp[10 + k] = float_bits(sets[k]);
+        }
+        if (nmad) {
+            temp[4] = 0x40003c00;       /* 1, 2 */
+            temp[5] = 0x38004200;       /* 3, 0.5 */
+            temp[6] = temp[7] = 0x40004000;
+        } else {
+            temp[4] = float_bits(3.0f);
+            temp[5] = float_bits(-2.0f);
+            temp[6] = float_bits(40000.0f);
+            temp[7] = float_bits(-40000.0f);
+        }
+        internal[0] = float_bits(3.0f);
+        temp[cases[n].dest] = temp[cases[n].dest + 1] = 0x5a5a5a5a;
+        if (sgx_vec_decode(cases[n].insn, vec, &err) != 1 ||
+            !sgx_vec_execute(vec, 1, &regs, &err)) {
+            printf("# %016" PRIx64 ": %s\n", cases[n].insn,
+                   err ? error_get_pretty(err) : "not one operation");
+            error_free(err);
+            err = NULL;
+            failed++;
+            continue;
+        }
+        if (temp[cases[n].dest] != cases[n].expect[0] ||
+            (cases[n].second && temp[cases[n].dest + 1] != cases[n].expect[1])) {
+            printf("# %016" PRIx64 ": %08x %08x, the DevKit %08x %08x\n", cases[n].insn,
+                   temp[cases[n].dest], temp[cases[n].dest + 1], cases[n].expect[0],
+                   cases[n].expect[1]);
+            failed++;
+        }
+        /* The planned forms, one instance and four, write the same words. */
+        {
+            uint32_t temp4[124 * 4], output4[SGX_USSE_REGISTERS * 4] = { 0 };
+            uint32_t primary4[SGX_USSE_REGISTERS * 4] = { 0 }, internal4[16 * 4];
+            uint32_t *const run4[5] = { temp4, output4, primary4, NULL, internal4 };
+            SgxVecPlan plan;
+
+            for (unsigned w = 0; w < 124; w++) {
+                for (unsigned k = 0; k < 4; k++) {
+                    temp4[w * 4 + k] = w == cases[n].dest || w == cases[n].dest + 1 ?
+                                       0x5a5a5a5a : temp[w];
+                }
+            }
+            for (unsigned w = 0; w < 16 * 4; w++) {
+                internal4[w] = w < 4 ? float_bits(3.0f) : 0;
+            }
+            if (nmad) {
+                for (unsigned k = 0; k < 4; k++) {
+                    temp4[4 * 4 + k] = 0x40003c00;
+                    temp4[5 * 4 + k] = 0x38004200;
+                    temp4[6 * 4 + k] = temp4[7 * 4 + k] = 0x40004000;
+                }
+            }
+            g_assert_true(sgx_vec_plan(vec, 1, regs.words, &plan));
+            sgx_vec_run4(&plan, run4, secondary, 0xf);
+            for (unsigned k = 0; k < 4; k++) {
+                if (temp4[cases[n].dest * 4 + k] != cases[n].expect[0] ||
+                    (cases[n].second &&
+                     temp4[(cases[n].dest + 1) * 4 + k] != cases[n].expect[1])) {
+                    printf("# %016" PRIx64 " run4 instance %u: %08x %08x\n", cases[n].insn, k,
+                           temp4[cases[n].dest * 4 + k], temp4[(cases[n].dest + 1) * 4 + k]);
+                    failed++;
+                    break;
+                }
+            }
+        }
+    }
+    g_assert_cmpuint(failed, ==, 0);
+}
+
 static void test_vertex_word_copy(void)
 {
     /* or.u32 o0.x, pa0.x, 0x0; or.u32 o1.x, pa1.x, 0x0 */
@@ -1501,7 +1632,10 @@ static void test_fragment_paf_glow(void)
     g_assert_cmpuint(program.instructions, ==, 4);
     g_assert_false(program.blend.enable);
     g_array_unref(program.spirv);
-    /* Only the scaled form is modelled: without the flag the bytes are not normalised. */
+    /*
+     * Without the flag the bytes are not normalised; the unscaled form is modelled from F32
+     * alone, which the DevKit measured.
+     */
     FRAGMENT(&f16_sample, &program, "unscaled pack to 8-bit integers", words[0], words[1],
              words[2] & ~(UINT64_C(1) << 18));
     /*
@@ -3450,6 +3584,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     g_test_add_func("/psp2-sgx/vec/pack-norm8", test_vec_pack_norm8);
     g_test_add_func("/psp2-sgx/vec/unpack-u8-unscaled", test_vec_unpack_u8_unscaled);
+    g_test_add_func("/psp2-sgx/vec/devkit-microtests", test_vec_devkit_microtests);
     g_test_add_func("/psp2-sgx/vertex/phase-and-emit", test_vertex_phase_and_emit);
     g_test_add_func("/psp2-sgx/vertex/relocated-phase", test_vertex_relocated_phase);
     g_test_add_func("/psp2-sgx/vertex/first-phase", test_vertex_first_phase);

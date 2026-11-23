@@ -506,6 +506,20 @@ GArray *sgx_fragment_background(void)
  * a blend input they fail.
  */
 /* A zero test and a sign test combined, as vec_condition() evaluates them. */
+/* vec_half_saturate(): a finite value clamps to the largest half; others pass. */
+static uint32_t spv_half_saturate(SpvModule *m, uint32_t type_bool, uint32_t value)
+{
+    const uint32_t finite =
+        SPV_OP(m, SPV_OP_FORD_LESS_THAN, type_bool,
+               SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl, GLSL_FABS, value),
+               spv_float(m, INFINITY));
+
+    return SPV_OP(m, SPV_OP_SELECT, m->type_float, finite,
+                  SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl, GLSL_FCLAMP, value,
+                         spv_float(m, -65504.0f), spv_float(m, 65504.0f)),
+                  value);
+}
+
 static uint32_t spv_condition(SpvModule *m, uint32_t type_bool, uint32_t true_id,
                               unsigned zero, unsigned sign, bool crcomb_and, uint32_t value)
 {
@@ -931,7 +945,8 @@ static bool frag_vec_write_norm8(FragmentState *f, const SgxVecInsn *vec,
     SpvModule *m = &f->m;
     const SgxVecOperand *dest = &vec->dest;
     const unsigned word = dest->number;
-    const bool u8 = dest->norm8 == SGX_VEC_NORM8_U8;
+    const bool u8 = dest->norm8 == SGX_VEC_NORM8_U8 || dest->norm8 == SGX_VEC_NORM8_U8_INT;
+    const bool integer = dest->norm8 == SGX_VEC_NORM8_U8_INT;
     uint8_t undefined = 3, *halves, next = 0;
     uint32_t bits, *words;
     bool *written;
@@ -959,13 +974,15 @@ static bool frag_vec_write_norm8(FragmentState *f, const SgxVecInsn *vec,
             continue;
         }
         value = SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl, GLSL_FCLAMP, result[lane],
-                       spv_float(m, u8 ? 0.0f : -1.0f), spv_float(m, 1.0f));
+                       spv_float(m, u8 ? 0.0f : -1.0f), spv_float(m, integer ? 255.0f : 1.0f));
         if (dest->norm8 == SGX_VEC_NORM8_O8) {
             value = SPV_OP(m, SPV_OP_FADD, m->type_float, value, spv_float(m, 1.0f));
         }
-        value = SPV_OP(m, SPV_OP_FMUL, m->type_float, value,
-                       spv_float(m, u8 ? 255.0f :
-                                    dest->norm8 == SGX_VEC_NORM8_S8 ? 127.0f : 127.5f));
+        if (!integer) {
+            value = SPV_OP(m, SPV_OP_FMUL, m->type_float, value,
+                           spv_float(m, u8 ? 255.0f :
+                                        dest->norm8 == SGX_VEC_NORM8_S8 ? 127.0f : 127.5f));
+        }
         value = SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl, GLSL_ROUND, value);
         byte = SPV_OP(m, SPV_OP_BITCAST, m->type_uint,
                       SPV_OP(m, SPV_OP_CONVERT_F_TO_S, m->type_int, value));
@@ -996,6 +1013,10 @@ static bool frag_vec_write(FragmentState *f, const SgxVecInsn *vec, const uint32
 
     if (dest->norm8) {
         return frag_vec_write_norm8(f, vec, result, errp);
+    }
+    if (dest->s16) {
+        error_setg(errp, "S16 pack not modelled on the host");
+        return false;
     }
 
     for (unsigned lane = 0; lane < 4; lane++) {
@@ -1038,7 +1059,9 @@ static bool frag_vec_write(FragmentState *f, const SgxVecInsn *vec, const uint32
         words = frag_bank(f, dest->bank, &written, &halves);
         for (unsigned k = 0; k < 2; k++) {
             if (vec->mask & (1u << (pair + k))) {
-                half[k] = result[pair + k];
+                half[k] = result[pair + k] && dest->half_saturate ?
+                          spv_half_saturate(m, f->type_bool, result[pair + k]) :
+                          result[pair + k];
             } else if (written[word] || (halves[word] && !(halves[word] & (1u << k)))) {
                 half[k] = frag_lane(f, frag_unpack_half(f, words[word]), k);
             } else {
@@ -2408,7 +2431,7 @@ fail:
 #define VEC_SW(a, b, c, d)  { CH_##a, CH_##b, CH_##c, CH_##d }
 #define VEC_UNDEFINED       { VEC_NONE, VEC_NONE, VEC_NONE, VEC_NONE }
 
-enum { PCK_U8 = 0, PCK_S8 = 1, PCK_O8 = 2, PCK_F16 = 5, PCK_F32 = 6 };
+enum { PCK_U8 = 0, PCK_S8 = 1, PCK_O8 = 2, PCK_S16 = 4, PCK_F16 = 5, PCK_F32 = 6 };
 
 static const uint8_t vec_dest_bank[2][4] = {
     { SGX_VEC_TEMP, SGX_VEC_OUTPUT, SGX_VEC_PRIMARY, VEC_NONE },
@@ -2905,20 +2928,29 @@ static bool vec_decode_pack(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **e
         return false;
     }
     if (!(source == PCK_U8 && (dest == PCK_F16 || dest == PCK_F32)) &&
-        !(float_source && (dest == PCK_F16 || dest == PCK_F32 || byte_dest))) {
+        !(float_source && (dest == PCK_F16 || dest == PCK_F32 || dest == PCK_S16 ||
+                           byte_dest))) {
         error_setg(errp, "vector pack format %u to %u not modelled", source, dest);
         return false;
     }
     /*
      * A float source packed into normalised bytes: pack.s8.f16.scl and
      * pack.o8.f16.scl in a game's fragment programs. Scaled, it is a
-     * whole-vector conversion with a sparse swizzle, as for U8 below; the
-     * unscaled form (two lanes, replicated) is rejected with the other
-     * unscaled packs.
+     * whole-vector conversion with a sparse swizzle, as for U8 below.
+     * Unscaled, the hardware converts two channels and writes the converted
+     * data to both halves of the destination:
+     * on the DevKit F32 3, 200, 7 and 300
+     * packed to U8 as 0xc803c803, with or without USE1 bit 21. Each lane rounds to the nearest integer and
+     * saturates to 0..255 here, which the integral values measured do not show.
+     * Only F32 to U8 with a full mask was measured; the rest fails closed.
      */
     if (float_source && byte_dest) {
-        if (!VEC_BITS(lo, 18, 18)) {
-            error_setg(errp, "unscaled pack to 8-bit integers not modelled");
+        const bool unscaled = !VEC_BITS(lo, 18, 18);
+
+        if (unscaled &&
+            (dest != PCK_U8 || source != PCK_F32 || VEC_BITS(hi, 5, 2) != 15)) {
+            error_setg(errp, "unscaled pack to 8-bit integers other than F32 to U8 under a "
+                       "full mask not measured");
             return false;
         }
         vec->op = SGX_VEC_MOV;
@@ -2932,16 +2964,23 @@ static bool vec_decode_pack(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **e
             return false;
         }
         /* Mask bits name bytes. */
-        vec->dest.norm8 = dest == PCK_U8 ? SGX_VEC_NORM8_U8 :
+        vec->dest.norm8 = unscaled ? SGX_VEC_NORM8_U8_INT :
+                          dest == PCK_U8 ? SGX_VEC_NORM8_U8 :
                           dest == PCK_S8 ? SGX_VEC_NORM8_S8 : SGX_VEC_NORM8_O8;
         if (!vec_mask(vec, VEC_BITS(hi, 5, 2), true, errp) ||
             !vec_register(&vec->src[0], vec_src_bank[VEC_BITS(hi, 17, 17)][VEC_BITS(lo, 31, 30)],
                           VEC_BITS(lo, 13, 8), true, 128, source == PCK_F16, errp)) {
             return false;
         }
+        /* The replicated form converts the lanes x and y select into bytes 2 and 3 too. */
+        const unsigned lanes[4] = {
+            select[0], select[1], unscaled ? select[0] : select[2],
+            unscaled ? select[1] : select[3],
+        };
+
         split = source == PCK_F32 && vec->src[0].bank != SGX_VEC_INTERNAL;
         for (unsigned lane = 0; lane < 4; lane++) {
-            second |= split && select[lane] >= 2 && (vec->mask & (1u << lane));
+            second |= split && lanes[lane] >= 2 && (vec->mask & (1u << lane));
         }
         if (second &&
             !vec_register(&vec->src[1], vec_src_bank[VEC_BITS(hi, 16, 16)][VEC_BITS(lo, 29, 28)],
@@ -2949,11 +2988,11 @@ static bool vec_decode_pack(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **e
             return false;
         }
         for (unsigned lane = 0; lane < 4; lane++) {
-            if (split && select[lane] >= 2) {
+            if (split && lanes[lane] >= 2) {
                 vec->source[lane] = 1;
-                vec->src[1].lane[lane] = select[lane] - 2;
+                vec->src[1].lane[lane] = lanes[lane] - 2;
             } else {
-                vec->src[0].lane[lane] = select[lane];
+                vec->src[0].lane[lane] = lanes[lane];
             }
         }
         return true;
@@ -2969,6 +3008,13 @@ static bool vec_decode_pack(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **e
         error_setg(errp, "scaled float pack not modelled");
         return false;
     }
+    /*
+     * S16: each lane a signed 16-bit integer where
+     * F16 has its halves. On the DevKit F32 3.0, -2.0, 40000.0 and -40000.0 packed to 3,
+     * 0xfffe, 0x7fff and 0x8000 under mask x, the destination's upper half kept, from a
+     * temporary and from i0, predicated or not. Rounding of
+     * a fraction is not measured; nearest is taken, the only mode SGX543 has.
+     */
     if (source == PCK_U8 && !VEC_BITS(lo, 18, 18) &&
         (dest != PCK_F32 || VEC_BITS(hi, 5, 2) != 3)) {
         error_setg(errp, "unscaled U8 unpack form not measured");
@@ -2977,12 +3023,25 @@ static bool vec_decode_pack(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **e
     vec->op = SGX_VEC_MOV;
     vec->end = VEC_BITS(hi, 18, 18);
     if (!vec_register(&vec->dest, vec_dest_bank[VEC_BITS(hi, 19, 19)][VEC_BITS(hi, 1, 0)],
-                      VEC_BITS(lo, 27, 21), false, 128, dest == PCK_F16, errp) ||
+                      VEC_BITS(lo, 27, 21), false, 128, dest == PCK_F16 || dest == PCK_S16,
+                      errp) ||
         !vec_mask(vec, pack_mask(vec, VEC_BITS(hi, 5, 2), dest), true, errp) ||
         !vec_register(&vec->src[0], vec_src_bank[VEC_BITS(hi, 17, 17)][VEC_BITS(lo, 31, 30)],
                       source == PCK_U8 ? VEC_BITS(lo, 13, 7) : VEC_BITS(lo, 13, 8),
                       source != PCK_U8, 128, source == PCK_F16, errp)) {
         return false;
+    }
+    /*
+     * F32 to F16 saturates: 262016 packed to 0x7bff, the largest finite half, not to
+     * infinity. An infinite source is not measured and stays one.
+     */
+    vec->dest.half_saturate = source == PCK_F32 && dest == PCK_F16;
+    if (dest == PCK_S16) {
+        if (vec->dest.bank == SGX_VEC_INTERNAL) {
+            error_setg(errp, "S16 pack into FPINTERNAL not modelled");
+            return false;
+        }
+        vec->dest.s16 = true;
     }
     if (source == PCK_U8) {
         if (vec->src[0].bank == SGX_VEC_INTERNAL || vec->src[0].bank == SGX_VEC_CONSTANT) {
@@ -3544,6 +3603,9 @@ static uint8_t vec_norm8_byte(unsigned norm8, float value)
 {
     const float low = norm8 == SGX_VEC_NORM8_U8 ? 0.0f : -1.0f;
 
+    if (norm8 == SGX_VEC_NORM8_U8_INT) {
+        return isnan(value) ? 0 : (uint8_t)roundf(fminf(fmaxf(value, 0.0f), 255.0f));
+    }
     value = isnan(value) ? 0.0f : fminf(fmaxf(value, low), 1.0f);
     switch (norm8) {
     case SGX_VEC_NORM8_U8:
@@ -3553,6 +3615,18 @@ static uint8_t vec_norm8_byte(unsigned norm8, float value)
     default:
         return (uint8_t)roundf((value + 1.0f) * 127.5f);
     }
+}
+
+/* A VPCK S16 lane: nearest, saturated; NaN, which was not measured, gives 0. */
+static uint16_t vec_s16(float value)
+{
+    return isnan(value) ? 0 : (uint16_t)(int16_t)roundf(fminf(fmaxf(value, -32768.0f), 32767.0f));
+}
+
+/* A VPCK F32 to F16 lane: a finite value beyond the largest half saturates to it. */
+static float vec_half_saturate(float value)
+{
+    return !isfinite(value) ? value : fminf(fmaxf(value, -65504.0f), 65504.0f);
 }
 
 static bool vec_write(const SgxVecOperand *op, unsigned lane, float value,
@@ -3581,7 +3655,9 @@ static bool vec_write(const SgxVecOperand *op, unsigned lane, float value,
         const unsigned shift = lane & 1 ? 16 : 0;
 
         *target = (*target & ~(UINT32_C(0xffff) << shift)) |
-                  (uint32_t)vec_to_half(value) << shift;
+                  (uint32_t)(op->s16 ? vec_s16(value) :
+                             vec_to_half(op->half_saturate ? vec_half_saturate(value) : value))
+                  << shift;
     } else {
         *target = bits;
     }
@@ -3676,6 +3752,7 @@ bool sgx_vec_execute(const SgxVecInsn *vec, unsigned count, SgxVecRegisters *reg
 enum {
     SGX_VEC_LANE_CONSTANT, SGX_VEC_LANE_F32, SGX_VEC_LANE_F16, SGX_VEC_LANE_U8,
     SGX_VEC_LANE_U8_UNSCALED, SGX_VEC_LANE_NORM8,
+    SGX_VEC_LANE_F16_SATURATE, SGX_VEC_LANE_S16,   /* writes: vec_half_saturate, vec_s16 */
 };
 
 /* How vec_read() reads lane of op, or false where it fails. */
@@ -3755,7 +3832,8 @@ static bool vec_plan_write(const SgxVecOperand *op, unsigned lane, const unsigne
         w->modifier = op->norm8;
         w->shift = lane * 8;
     } else if (op->f16) {
-        w->kind = SGX_VEC_LANE_F16;
+        w->kind = op->s16 ? SGX_VEC_LANE_S16 :
+                  op->half_saturate ? SGX_VEC_LANE_F16_SATURATE : SGX_VEC_LANE_F16;
         w->shift = lane & 1 ? 16 : 0;
     }
     return true;
@@ -3946,6 +4024,14 @@ void sgx_vec_run(const SgxVecPlan *plan, uint32_t *const regs[5])
             case SGX_VEC_LANE_F16:
                 *target = (*target & ~(UINT32_C(0xffff) << w->shift)) |
                           (uint32_t)vec_to_half(value) << w->shift;
+                break;
+            case SGX_VEC_LANE_F16_SATURATE:
+                *target = (*target & ~(UINT32_C(0xffff) << w->shift)) |
+                          (uint32_t)vec_to_half(vec_half_saturate(value)) << w->shift;
+                break;
+            case SGX_VEC_LANE_S16:
+                *target = (*target & ~(UINT32_C(0xffff) << w->shift)) |
+                          (uint32_t)vec_s16(value) << w->shift;
                 break;
             default:
                 memcpy(&bits, &value, sizeof(bits));
@@ -4190,6 +4276,12 @@ void sgx_vec_run4(const SgxVecPlan *plan, uint32_t *const regs[5], const uint32_
                 if (w->kind == SGX_VEC_LANE_NORM8) {
                     target[k] = (target[k] & ~(UINT32_C(0xff) << w->shift)) |
                                 (uint32_t)vec_norm8_byte(w->modifier, value) << w->shift;
+                } else if (w->kind == SGX_VEC_LANE_F16_SATURATE ||
+                           w->kind == SGX_VEC_LANE_S16) {
+                    target[k] = (target[k] & ~(UINT32_C(0xffff) << w->shift)) |
+                                (uint32_t)(w->kind == SGX_VEC_LANE_S16 ? vec_s16(value) :
+                                           vec_to_half(vec_half_saturate(value)))
+                                << w->shift;
                 } else {
                     memcpy(&target[k], &value, sizeof(value));
                 }
@@ -4709,8 +4801,9 @@ static bool vertex_write(VertexDecode *d, const SgxVecOperand *dest, unsigned la
     const unsigned word = dest->number + (dest->f16 ? lane / 2 : lane);
     const bool stale = d->stale & (1u << lane);
 
-    if (dest->norm8) {
-        error_setg(errp, "8-bit pack in a vertex program not modelled");
+    if (dest->norm8 || dest->s16) {
+        error_setg(errp, "%s pack in a vertex program not modelled",
+                   dest->s16 ? "S16" : "8-bit");
         return false;
     }
 
@@ -5729,14 +5822,18 @@ static bool vc_write(VertexCompute *vc, const SgxVecOperand *dest, unsigned lane
     SpvModule *m = &vc->m;
     const unsigned word = dest->number + (dest->f16 ? lane / 2 : lane);
 
-    if (dest->norm8) {
-        error_setg(errp, "8-bit pack in a vertex program not modelled");
+    if (dest->norm8 || dest->s16) {
+        error_setg(errp, "%s pack in a vertex program not modelled",
+                   dest->s16 ? "S16" : "8-bit");
         return false;
     }
     if (dest->bank == SGX_VEC_INTERNAL) {
         SPV_EMIT(m, SPV_CODE, SPV_OP_STORE,
                  vc_internal_pointer(vc, dest->number * 4 + lane), value);
         return true;
+    }
+    if (dest->f16 && dest->half_saturate) {
+        value = spv_half_saturate(m, vc->type_bool, value);
     }
     if (dest->bank >= VC_BANKS || word >= vc->bank_words[dest->bank]) {
         error_setg(errp, "vector write beyond unified-store word %u", word);
@@ -6427,7 +6524,9 @@ static unsigned texture_texel_bytes(SgxTextureFormat format)
 {
     switch (format) {
     case SGX_TEXTURE_F16_R000:
+    case SGX_TEXTURE_F16_SWIZZLE1:
         return 2;
+    case SGX_TEXTURE_F32_R:
     case SGX_TEXTURE_U8U8U8U8_ABGR:
     case SGX_TEXTURE_U8U8U8U8_1BGR:
     case SGX_TEXTURE_U8U8U8U8_ARGB:
@@ -6467,7 +6566,8 @@ static uint64_t texture_level_offset(const SgxTextureLayout *layout, unsigned le
  * A twiddled texel's index: Morton order over the square the shorter side
  * spans, y in the low bit, and the longer side's remaining bits above the
  * interleaved ones (Vita3K's swizzled_texture_to_linear_texture, as the BC
- * block order above).
+ * block order above). width and height are powers of two; a SWIZZLED_ARBITRARY
+ * texture passes its sides rounded up to them.
  */
 static size_t texture_twiddle(unsigned x, unsigned y, unsigned width, unsigned height)
 {
@@ -6481,19 +6581,35 @@ static size_t texture_twiddle(unsigned x, unsigned y, unsigned width, unsigned h
     return at | (size_t)((width >= height ? x : y) >> bits) << (2 * bits);
 }
 
+/* The 4x4-block formats: BC1 to BC3 and ETC1. */
 static bool texture_bc(SgxTextureFormat format)
 {
-    return format >= SGX_TEXTURE_BC1 && format <= SGX_TEXTURE_BC3;
+    return (format >= SGX_TEXTURE_BC1 && format <= SGX_TEXTURE_BC3) ||
+           format == SGX_TEXTURE_ETC1;
 }
 
-/* A BC mip level: 8 (BC1) or 16 bytes per 4x4 block. */
+static unsigned texture_bc_block_bytes(SgxTextureFormat format)
+{
+    return format == SGX_TEXTURE_BC1 || format == SGX_TEXTURE_ETC1 ? 8 : 16;
+}
+
+/*
+ * A block-format mip level: 8 (BC1, ETC1) or 16 bytes per 4x4 block. Under TEXTYPE
+ * LINEAR the level is its texels at 4 (8-byte blocks) or 8 bits each, rows of the width
+ * rounded up to 8, in whole blocks.
+ */
 static size_t texture_bc_level_bytes(const SgxTextureLayout *layout, unsigned level)
 {
     const size_t blocks_x = DIV_ROUND_UP(texture_level_size(layout->width, level), 4);
     const size_t blocks_y = DIV_ROUND_UP(texture_level_size(layout->height, level), 4);
     const unsigned block_bytes = texture_bc_block_bytes(layout->format);
 
-    return blocks_x * blocks_y * (layout->format == SGX_TEXTURE_BC1 ? 8 : 16);
+    if (layout->block_linear) {
+        return ROUND_UP((size_t)ROUND_UP(texture_level_size(layout->width, level), 8) *
+                        texture_level_size(layout->height, level) * block_bytes / 16,
+                        block_bytes);
+    }
+    return blocks_x * blocks_y * texture_bc_block_bytes(layout->format);
 }
 
 /* RGB565 as bytes, each channel's high bits repeated into its low bits. */
@@ -6507,6 +6623,56 @@ static void texture_bc_rgb565(uint16_t c, uint8_t *rgb)
 }
 
 /*
+ * One ETC1 block as sixteen RGBA texels, row by row, with the block's 64 bits numbered as
+ * OES_compressed_ETC1_RGB8_texture numbers them: bits 63..32 hold the base colours, the
+ * tables, DIFF (33) and FLIP (32), bits 31..0 each texel's index, the LSBs in 15..0 and
+ * the MSBs in 31..16, texel (x, y) at bit x * 4 + y. On the SGX each 32-bit half is a
+ * little-endian word, the colour half first: the DevKit decoded the bytes ff 00 88 00
+ * 00 00 00 00 to 2f bb 2f,
+ * which is the word 0x008800ff read as bits 63..32: differential, table 7, green base
+ * 17, index 0 (+47). The KTX byte order (big-endian) would have given ff 02 8a.
+ */
+static void texture_etc1_block(const uint8_t *block, uint8_t *texel)
+{
+    static const int modifier[8][2] = {
+        { 2, 8 }, { 5, 17 }, { 9, 29 }, { 13, 42 },
+        { 18, 60 }, { 24, 80 }, { 33, 106 }, { 47, 183 },
+    };
+    const uint32_t high = ldl_le_p(block), indices = ldl_le_p(block + 4);
+    const bool diff = high & 2, flip = high & 1;
+    const unsigned table[2] = { (high >> 5) & 7, (high >> 2) & 7 };
+    int base[2][3];
+
+    for (unsigned c = 0; c < 3; c++) {
+        const unsigned shift = 24 - 8 * c;     /* R 31..24, G 23..16, B 15..8 */
+
+        if (diff) {
+            const int first = (high >> (shift + 3)) & 31;
+            const int second = (first + sextract32(high, shift, 3)) & 31;
+
+            base[0][c] = first << 3 | first >> 2;
+            base[1][c] = second << 3 | second >> 2;
+        } else {
+            base[0][c] = ((high >> (shift + 4)) & 15) * 17;
+            base[1][c] = ((high >> shift) & 15) * 17;
+        }
+    }
+    for (unsigned y = 0; y < 4; y++) {
+        for (unsigned x = 0; x < 4; x++) {
+            const unsigned bit = x * 4 + y, sub = flip ? y >= 2 : x >= 2;
+            const unsigned index = ((indices >> (bit + 16)) & 1) << 1 | ((indices >> bit) & 1);
+            const int delta = (index & 2 ? -1 : 1) * modifier[table[sub]][index & 1];
+            uint8_t *out = texel + (y * 4 + x) * 4;
+
+            for (unsigned c = 0; c < 3; c++) {
+                out[c] = MIN(255, MAX(0, base[sub][c] + delta));
+            }
+            out[3] = 255;
+        }
+    }
+}
+
+/*
  * One 4x4 block as sixteen RGBA texels, row by row (the S3TC formats BC1, BC2
  * and BC3), as the DevKit decodes them: the interpolated colours
  * and alphas round to nearest, and BC2 and BC3 colour follows BC1's rule too:
@@ -6515,6 +6681,10 @@ static void texture_bc_rgb565(uint16_t c, uint8_t *rgb)
  */
 static void texture_bc_block(SgxTextureFormat format, const uint8_t *block, uint8_t *texel)
 {
+    if (format == SGX_TEXTURE_ETC1) {
+        texture_etc1_block(block, texel);
+        return;
+    }
     const uint8_t *color = format == SGX_TEXTURE_BC1 ? block : block + 8;
     const uint16_t c0 = lduw_le_p(color), c1 = lduw_le_p(color + 2);
     const uint32_t indices = ldl_le_p(color + 4);
@@ -6571,7 +6741,7 @@ static void texture_bc_decode(SgxTextureFormat format, const uint8_t *data, unsi
 {
     const unsigned blocks_x = DIV_ROUND_UP(width, 4), blocks_y = DIV_ROUND_UP(height, 4);
     const unsigned least = MIN(blocks_x, blocks_y), bits = ctz32(least);
-    const unsigned block_bytes = format == SGX_TEXTURE_BC1 ? 8 : 16;
+    const unsigned block_bytes = texture_bc_block_bytes(format);
 
     for (unsigned i = 0; i < blocks_x * blocks_y; i++) {
         unsigned x = 0, y = 0;
@@ -6592,6 +6762,36 @@ static void texture_bc_decode(SgxTextureFormat format, const uint8_t *data, unsi
                 memcpy(rgba + ((size_t)(y * 4 + ty) * width + x * 4 + tx) * 4,
                        texel + (ty * 4 + tx) * 4, 4);
             }
+        }
+    }
+}
+
+/*
+ * A block-format level under TEXTYPE LINEAR: texel i = y * stride + x, rows of the width
+ * rounded up to 8 texels, is texel i % 16 (row by row) of block i / 16, for 8- and 16-byte
+ * blocks alike. On the DevKit a 16x8 LINEAR UBC1 read block 1 across the second texel row
+ * and block 5 across the sixth, every 8x8
+ * LINEAR BC1-5 and ETC1 sample measured fits, and so do
+ * BC1, BC3 and ETC1 at widths 4, 12 and 20, which a stride of the width misses.
+ */
+static void texture_block_linear_decode(SgxTextureFormat format, const uint8_t *data,
+                                        unsigned width, unsigned height, uint8_t *rgba)
+{
+    const size_t stride = ROUND_UP(width, 8);
+    const unsigned block_bytes = texture_bc_block_bytes(format);
+    const uint8_t *decoded = NULL;
+    uint8_t texel[64];
+
+    for (unsigned y = 0; y < height; y++) {
+        for (unsigned x = 0; x < width; x++) {
+            const size_t i = y * stride + x;
+            const uint8_t *block = data + i / 16 * block_bytes;
+
+            if (block != decoded) {
+                texture_bc_block(format, block, texel);
+                decoded = block;
+            }
+            memcpy(rgba + ((size_t)y * width + x) * 4, texel + (i % 16) * 4, 4);
         }
     }
 }
@@ -6662,14 +6862,24 @@ static void texture_srgb_half(const uint8_t *srgb, uint8_t *out)
 static bool texture_layout_compressed(const uint32_t words[4], SgxTextureLayout *layout,
                                       Error **errp)
 {
+    /*
+     * TEXFORMAT 4 is ETC1: gxm's undocumented 0x84000000, which vitaGL uses; the DevKit
+     * samples it under plain sceGxmInitialize (texture_etc1_block). Its blocks are taken
+     * in the BC formats' Morton order, which one solid colour does not show.
+     */
     static const SgxTextureFormat formats[8] = {
         SGX_TEXTURE_PVRT2BPP, SGX_TEXTURE_PVRT4BPP,
         SGX_TEXTURE_PVRTII2BPP, SGX_TEXTURE_PVRTII4BPP,
-        [5] = SGX_TEXTURE_BC1, SGX_TEXTURE_BC2, SGX_TEXTURE_BC3,
+        SGX_TEXTURE_ETC1, SGX_TEXTURE_BC1, SGX_TEXTURE_BC2, SGX_TEXTURE_BC3,
     };
     const unsigned format = (words[1] >> 24) & 31;
     const unsigned usize = (words[1] >> 16) & 15, vsize = words[1] & 15;
     const bool cube = (words[1] >> 29) == 2;
+    /*
+     * TEXTYPE LINEAR, 12-bit sizes less one: the block formats (texture_block_linear_decode)
+     * and PVRTC, a word a texel (sgx_pvrtc_decode_linear).
+     */
+    const bool linear = (words[1] >> 29) == 3;
     /*
      * GAMMA (bit 27) on a compressed format: the decoded colour is sRGB, as for
      * U8888 below. A game's level samples a 32x32 BC3 cube map so
@@ -6678,18 +6888,21 @@ static bool texture_layout_compressed(const uint32_t words[4], SgxTextureLayout 
     const bool gamma = words[0] & (1u << 27);
     size_t bytes = 0;
 
-    if (format >= ARRAY_SIZE(formats) || format == 4 || usize > 12 || vsize > 12 ||
+    if (format >= ARRAY_SIZE(formats) ||
+        (linear ? !texture_bc(formats[format]) && !texture_pvrtc(formats[format]) :
+                  usize > 12 || vsize > 12 || (words[1] & 0x00f0fff0)) ||
         (cube && usize != vsize) ||
-        (words[1] & 0x00f0fff0) || (words[2] & 3) || words[3] != 0x80000000 ||
-        !texture_sampling(words[0] & 0x77ffffff, layout)) {
+        (words[2] & 3) || words[3] != 0x80000000 ||
+        !texture_sampling(words[0] & 0x77ffffff, layout) || (linear && layout->levels > 1)) {
         error_setg(errp, "unsupported texture state %08x/%08x/%08x/%08x",
                    words[0], words[1], words[2], words[3]);
         return false;
     }
     layout->format = formats[format];
     layout->gamma = gamma;
-    layout->width = 1u << usize;
-    layout->height = 1u << vsize;
+    layout->block_linear = linear;
+    layout->width = linear ? ((words[1] >> 12) & 4095) + 1 : 1u << usize;
+    layout->height = linear ? (words[1] & 4095) + 1 : 1u << vsize;
     if (layout->levels > 1 + MAX(usize, vsize)) {
         error_setg(errp, "%u mip levels beyond the %ux%u chain not modelled",
                    layout->levels, layout->width, layout->height);
@@ -6724,8 +6937,12 @@ static bool texture_layout_compressed(const uint32_t words[4], SgxTextureLayout 
     return true;
 }
 
-bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
-                        Error **errp)
+/*
+ * The decoded format of an uncompressed TEXFORMAT (as TEXTYPE LINEAR's 0x6X/0x7X000000) and
+ * DOUTT3 word, into layout's format, f16, f32 and swizzle1; false if it is not modelled.
+ */
+static bool texture_uncompressed_format(uint32_t format, uint32_t word3, bool fext,
+                                        SgxTextureLayout *layout)
 {
     /*
      * T1_TEXTYPE LINEAR (3) formats with NORM (T3 bit 31) and neither LODMIN
@@ -6768,6 +6985,62 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
          */
         { 0x7a000000, 0x80000000, SGX_TEXTURE_U2F10F10F10_ABGR, true, true },
     };
+
+    for (unsigned n = 0; n < ARRAY_SIZE(linear); n++) {
+        if (format == linear[n].format && word3 == linear[n].word3 && fext == linear[n].fext) {
+            layout->format = linear[n].decoded;
+            layout->f16 = linear[n].f16;
+            layout->f32 = false;
+            return true;
+        }
+    }
+    /*
+     * The one-component U8 (TEXFORMAT 0), F16 (11) and F32 (18) under the other SWIZ values
+     * of GPU User's Guide Table 11, gxm's SCE_GXM_TEXTURE_SWIZZLE1 numbering: R, 000R, 111R,
+     * RRRR, 0RRR, 1RRR, R000, R111, each in ABGR order. SWIZZLE1_R leaves green, blue and
+     * alpha undefined; they read 0, 0 and 1 here. The DevKit filtered an F16 RRRR texture.
+     * F32 is modelled under
+     * SWIZZLE1_R alone, which returns one F32 word (the guide's "float" query format).
+     */
+    if (!fext && (word3 & ~0x70000000u) == 0x80000000) {
+        layout->swizzle1 = (word3 >> 28) & 7;
+        layout->f16 = format == 0x6b000000;
+        layout->f32 = format == 0x72000000;
+        if (format == 0x60000000) {
+            layout->format = SGX_TEXTURE_U8_SWIZZLE1;
+            return true;
+        }
+        if (format == 0x6b000000) {
+            layout->format = SGX_TEXTURE_F16_SWIZZLE1;
+            return true;
+        }
+        if (format == 0x72000000 && !layout->swizzle1) {
+            layout->format = SGX_TEXTURE_F32_R;
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * F32 does not filter: the DevKit magnified a 2x1 F32 texture of 0 and 1 under MAGFILTER
+ * LINEAR as 0 0 0 0 255 255 255 255 across it, where F16 gave a ramp (the GPU User's Guide filters F32 only for a
+ * shadow compare). MINFILTER is taken the same way, which the guide's rule implies but
+ * which was not measured.
+ */
+static void texture_f32_point(SgxTextureLayout *layout)
+{
+    if (layout->format == SGX_TEXTURE_F32_R) {
+        layout->mag_nearest = layout->min_nearest = true;
+    }
+}
+
+bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
+                        Error **errp)
+{
+    const unsigned type = words[1] >> 29;
+    const bool fext = words[0] >> 31;
+    const unsigned usize = (words[1] >> 16) & 15, vsize = words[1] & 15;
     /*
      * TEXTYPE TILED (4) takes the formats and swizzles of STRIDE (3) in 32x32-texel
      * tiles, each row-major, the tiles row-major across the width rounded up to a
@@ -6775,7 +7048,7 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
      * writes, which a game's lighting pass reads back from its F16x4 G-buffer.
      * One level only.
      */
-    const bool tiled = (words[1] >> 29) == 4;
+    const bool tiled = type == 4;
     /*
      * TEXTYPE 2D (0) without TEXFEXT is gxm's SCE_GXM_TEXTURE_SWIZZLED of an
      * uncompressed format: log2 sizes in bits 19..16 and 3..0, as the compressed
@@ -6784,29 +7057,46 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
      * SCE_GXM_TEXTURE_CUBE: six square twiddled faces, as the compressed cube maps
      * below lay them out. A game's level samples a 32x32 U8888 one with GAMMA
      * (0bea1690/4c050005).
+     *
+     * A 2D side of 8192 to 32768 (log2 13 to 15, beyond gxm's 4096) scales the
+     * coordinates by its size but addresses texel x & 4095: the DevKit sampled a
+     * 8192x1, 16384x1 and 32768x1 U8888 (and 1xN) at the texel wanted modulo 4096.
+     * Such a texture decodes its
+     * first 4096 texels on that side, whose Morton order the wider one shares, and has
+     * one level here.
      */
-    const bool cube = (words[1] >> 29) == 2;
-    const bool twiddled = (!(words[1] >> 29) || cube) && !(words[0] & 0x80000000) &&
-                          !(words[1] & 0x00f0fff0) && ((words[1] >> 16) & 15) <= 12 &&
-                          (words[1] & 15) <= 12 &&
-                          (!cube || ((words[1] >> 16) & 15) == (words[1] & 15));
-    const uint32_t format = tiled || twiddled ? (words[1] & 0x1f000000) | 0x60000000 :
-                                                words[1] & 0xff000000;
+    const bool cube = type == 2;
+    const bool twiddled = (type == 0 || cube) && !fext && !(words[1] & 0x00f0fff0) &&
+                          (!cube || (usize == vsize && usize <= 12));
+    /*
+     * TEXTYPE 5 is SWIZZLED_ARBITRARY: the sizes less one in 12-bit
+     * fields as STRIDE has them, the texels twiddled over the sides rounded up to powers
+     * of two, as gxm's sceGxmTextureInitSwizzledArbitrary lays them out. On the DevKit a
+     * 6x5 one sampled its texels, and REPEAT and MIRROR worked over its own size.
+     * Uncompressed and one level only.
+     */
+    const bool arbitrary = type == 5 && !fext;
+    const uint32_t format = tiled || twiddled || arbitrary ?
+                            (words[1] & 0x1f000000) | 0x60000000 : words[1] & 0xff000000;
 
-    layout->width = twiddled ? 1u << ((words[1] >> 16) & 15) : ((words[1] >> 12) & 4095) + 1;
-    layout->height = twiddled ? 1u << (words[1] & 15) : (words[1] & 4095) + 1;
+    layout->width = twiddled ? 1u << MIN(usize, 12) : ((words[1] >> 12) & 4095) + 1;
+    layout->height = twiddled ? 1u << MIN(vsize, 12) : (words[1] & 4095) + 1;
+    layout->scale_width = twiddled && usize > 12 ? 1u << usize : 0;
+    layout->scale_height = twiddled && vsize > 12 ? 1u << vsize : 0;
     layout->levels = 1;
     layout->f32 = false;
     layout->gamma = false;
     layout->tiled = tiled;
-    layout->twiddled = twiddled;
+    layout->twiddled = twiddled || arbitrary;
     layout->stride = 0;
+    layout->strided = false;
+    layout->block_linear = false;
+    layout->swizzle1 = 0;
     layout->addr_u = layout->addr_v = SGX_TEXTURE_ADDR_CLAMP;
     layout->mip_linear = false;
     layout->cube = false;
     layout->face_bytes = 0;
-    if ((words[0] & 0x80000000) && (!(words[1] & 0xe0000000) || (words[1] >> 29) == 2) &&
-        ((words[1] >> 24) & 31) < 8) {
+    if (fext && (type == 0 || type == 2 || type == 3) && ((words[1] >> 24) & 31) < 8) {
         return texture_layout_compressed(words, layout, errp);
     }
     /*
@@ -6819,7 +7109,7 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
      * (0x83e00090), which the decoded texels take like any other texture. Other LOD, filter, gamma, swizzle or packing modes
      * are rejected.
      */
-    if ((words[0] & 0x80000000) && (format == 0x74000000 || format == 0x75000000) &&
+    if (fext && (format == 0x74000000 || format == 0x75000000) &&
         !(words[2] & 3) && ((words[3] & 0xfc000000) == 0x80000000 ||
                             (words[3] & 0xfc000000) == 0xc0000000) &&
         texture_sampling(words[0] & 0x7fffffff, layout) && layout->levels == 1 &&
@@ -6835,24 +7125,61 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
         return true;
     }
     /*
+     * TEXTYPE 6 is SGX543's NP2_STRIDE_EXT, gxm's LINEAR_STRIDED. The stride, less one,
+     * in 32-bit words, takes DOUTT0 bits 26..17 (stride bits 12..3), 11..9 (2..0) and
+     * 2..1 (14..13), over the LOD, filter
+     * and address fields it borrows; what is left samples as usual, MINFILTER (whose bits
+     * carry stride) taken as MAGFILTER, one level and no bias. On the DevKit:
+     * - REPEAT and MIRROR wrap over the size rounded up to a power of two and then clamp
+     *   to the texture: a 6x5 U8888 at stride 40 read u 2 3 4 5 5 5 | 0..5 | 5 5 0 1 2 3
+     *   under REPEAT and 5..0 | 0..5 | 5 5 5 5 5 4 under MIRROR; MIRROR_CLAMP clamps as usual (psp2-sgx-tex.c tex_address);
+     * - an 8-byte format reads a row every stride rounded down to 8 bytes: an F16x4 4x4
+     *   at stride 36 read as one at 32.
+     * TEXFORMAT 21 X8U24, gxm's X8U24 base format 0x15000000, is a
+     * depth-stencil surface read back, as a game samples the I24ZI8S depth its scene
+     * render stores: depth decodes to the red lane as an unsigned normalised float and
+     * the stencil byte to green, as written; the channel order of other swizzles than
+     * the observed 80000000 is not known. The other formats are those of TEXTYPE
+     * LINEAR. U8U8U8 (TEXFEXT 24) read its first row and then zeros on the DevKit:
+     * where its later rows are is not known, and it is not modelled.
      */
-    if (format == 0xd5000000 && words[3] == 0x80000000 && !(words[2] & 3) &&
-        texture_sampling(words[0] & ~0x07fe0e06u, layout) && layout->levels == 1 &&
-        !layout->mip_linear) {
-        const unsigned stride = ((((words[0] >> 17) & 0x3ff) << 3) | ((words[0] >> 9) & 7) |
-                                 (((words[0] >> 1) & 3) << 13)) + 1;
+    if (type == 6 && !fext) {
+        const unsigned words32 = ((((words[0] >> 17) & 0x3ff) << 3) | ((words[0] >> 9) & 7) |
+                                  (((words[0] >> 1) & 3) << 13)) + 1;
+        const uint32_t base = (words[1] & 0x1f000000) | 0x60000000;
+        const bool gamma = (words[0] & (1u << 27)) && base == 0x6c000000;
+        unsigned texel, stride;
 
-        if (stride < layout->width) {
-            error_setg(errp, "X8U24 stride %u under its width %u", stride, layout->width);
+        if (base == 0x75000000 && words[3] == 0x80000000) {
+            layout->format = SGX_TEXTURE_X8U24;
+            layout->f16 = false;
+            layout->f32 = true;
+        } else if (!texture_uncompressed_format(base, words[3], false, layout)) {
+            error_setg(errp, "unsupported texture state %08x/%08x/%08x/%08x",
+                       words[0], words[1], words[2], words[3]);
             return false;
         }
-        layout->format = SGX_TEXTURE_X8U24;
+        if ((words[2] & 3) ||
+            !texture_sampling(words[0] & ~0x07fe0e06u & ~(gamma ? 1u << 27 : 0), layout)) {
+            error_setg(errp, "unsupported texture state %08x/%08x/%08x/%08x",
+                       words[0], words[1], words[2], words[3]);
+            return false;
+        }
+        texel = texture_texel_bytes(layout->format);
+        stride = words32 * 4 / texel;
+        if (stride < layout->width) {
+            error_setg(errp, "LINEAR_STRIDED stride %u texels under its width %u", stride,
+                       layout->width);
+            return false;
+        }
+        layout->gamma = gamma;
+        layout->f16 |= gamma;
         layout->min_nearest = layout->mag_nearest;
-        layout->f16 = false;
-        layout->f32 = true;
         layout->stride = stride;
-        layout->index_bytes = (stride * (layout->height - 1) + layout->width) * 4;
+        layout->strided = true;
+        layout->index_bytes = ((size_t)stride * (layout->height - 1) + layout->width) * texel;
         layout->palette_bytes = 0;
+        texture_f32_point(layout);
         return true;
     }
     /*
@@ -6863,74 +7190,91 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
      */
     const bool gamma = (words[0] & (1u << 27)) && format == 0x6c000000;
 
-    for (unsigned n = 0; n < ARRAY_SIZE(linear); n++) {
-        if (format == linear[n].format && words[3] == linear[n].word3 && !(words[2] & 3) &&
-            (words[0] >> 31) == linear[n].fext &&
-            texture_sampling(words[0] & ~(gamma ? 1u << 27 : 0) & 0x7fffffff, layout)) {
-            const unsigned last = layout->levels - 1;
-            const unsigned width = texture_level_size(layout->width, last);
-            const unsigned height = texture_level_size(layout->height, last);
+    if ((type == 3 || tiled || twiddled || arbitrary) &&
+        texture_uncompressed_format(format, words[3], fext, layout) && !(words[2] & 3) &&
+        texture_sampling(words[0] & ~(gamma ? 1u << 27 : 0) & 0x7fffffff, layout)) {
+        const unsigned last = layout->levels - 1;
+        const unsigned width = texture_level_size(layout->width, last);
+        const unsigned height = texture_level_size(layout->height, last);
 
-            if (last > 31 - clz32(MAX(layout->width, layout->height))) {
-                error_setg(errp, "%u mip levels beyond the %ux%u chain not modelled",
-                           layout->levels, layout->width, layout->height);
+        if (last > 31 - clz32(MAX(layout->width, layout->height))) {
+            error_setg(errp, "%u mip levels beyond the %ux%u chain not modelled",
+                       layout->levels, layout->width, layout->height);
+            return false;
+        }
+        if (layout->levels != 1 &&
+            (arbitrary || layout->scale_width || layout->scale_height)) {
+            error_setg(errp, "%u mip levels of a %s texture not modelled", layout->levels,
+                       arbitrary ? "SWIZZLED_ARBITRARY" : "wider than 4096");
+            return false;
+        }
+        layout->f16 |= gamma;
+        layout->gamma = gamma;
+        texture_f32_point(layout);
+        if (tiled) {
+            if (layout->levels != 1) {
+                error_setg(errp, "%u mip levels of a tiled texture not modelled",
+                           layout->levels);
                 return false;
             }
-            layout->format = linear[n].decoded;
-            layout->f16 = linear[n].f16 || gamma;
-            layout->gamma = gamma;
-            if (tiled) {
-                if (layout->levels != 1) {
-                    error_setg(errp, "%u mip levels of a tiled texture not modelled",
-                               layout->levels);
-                    return false;
-                }
-                layout->index_bytes = ROUND_UP(layout->width, 32) *
-                                      ROUND_UP(layout->height, 32) *
-                                      texture_texel_bytes(layout->format);
-                layout->palette_bytes = 0;
-                return true;
-            }
-            if (twiddled) {
-                const unsigned texel = texture_texel_bytes(layout->format);
-
-                layout->index_bytes = texture_level_offset(layout, layout->levels) * texel;
-                layout->palette_bytes = 0;
-                if (cube) {
-                    /*
-                     * As for the compressed faces, following Vita3K's texture cache
-                     * (renderer/texture/cache.cpp, GPL-2.0): a mip-mapped face holds
-                     * every level down to 1x1 and starts on 2 KiB once it is 16x16 at
-                     * 16 or 32 bits a texel (32x32 at 8, 8x8 at 64), otherwise on 4
-                     * bytes; a NOTMIPMAP (15) face is its top level alone.
-                     */
-                    const bool mipmapped = ((words[0] >> 17) & 15) != 15;
-                    const unsigned side = layout->width;
-                    const unsigned align = !mipmapped ? 4 :
-                        texel == 8 ? (side >= 8 ? 2048 : 4) :
-                        texel >= 2 ? (side >= 16 ? 2048 : 4) : (side >= 32 ? 2048 : 4);
-                    size_t face = 0;
-
-                    for (unsigned level = 0; side >> level && level < (mipmapped ? 32 : 1); level++) {
-                        face += (size_t)(side >> level) * (side >> level) * texel;
-                    }
-                    layout->cube = true;
-                    layout->face_bytes = ROUND_UP(face, align);
-                    layout->index_bytes += 5 * layout->face_bytes;
-                }
-                return true;
-            }
-            /* Stride is the level's width rounded up to a multiple of 8 texels. */
-            layout->index_bytes = (texture_level_offset(layout, last) +
-                                   (uint64_t)ROUND_UP(width, 8) * height) *
+            layout->index_bytes = ROUND_UP(layout->width, 32) *
+                                  ROUND_UP(layout->height, 32) *
                                   texture_texel_bytes(layout->format);
             layout->palette_bytes = 0;
             return true;
         }
+        if (twiddled || arbitrary) {
+            const unsigned texel = texture_texel_bytes(layout->format);
+
+            layout->index_bytes = texture_level_offset(layout, layout->levels) * texel;
+            layout->palette_bytes = 0;
+            if (cube) {
+                /*
+                 * As for the compressed faces, following Vita3K's texture cache
+                 * (renderer/texture/cache.cpp, GPL-2.0): a mip-mapped face holds
+                 * every level down to 1x1 and starts on 2 KiB once it is 16x16 at
+                 * 16 or 32 bits a texel (32x32 at 8, 8x8 at 64), otherwise on 4
+                 * bytes; a NOTMIPMAP (15) face is its top level alone.
+                 */
+                const bool mipmapped = ((words[0] >> 17) & 15) != 15;
+                const unsigned side = layout->width;
+                const unsigned align = !mipmapped ? 4 :
+                    texel == 8 ? (side >= 8 ? 2048 : 4) :
+                    texel >= 2 ? (side >= 16 ? 2048 : 4) : (side >= 32 ? 2048 : 4);
+                size_t face = 0;
+
+                for (unsigned level = 0; side >> level && level < (mipmapped ? 32 : 1); level++) {
+                    face += (size_t)(side >> level) * (side >> level) * texel;
+                }
+                layout->cube = true;
+                layout->face_bytes = ROUND_UP(face, align);
+                layout->index_bytes += 5 * layout->face_bytes;
+            }
+            return true;
+        }
+        /* Stride is the level's width rounded up to a multiple of 8 texels. */
+        layout->index_bytes = (texture_level_offset(layout, last) +
+                               (uint64_t)ROUND_UP(width, 8) * height) *
+                              texture_texel_bytes(layout->format);
+        layout->palette_bytes = 0;
+        return true;
     }
     error_setg(errp, "unsupported texture state %08x/%08x/%08x/%08x",
                words[0], words[1], words[2], words[3]);
     return false;
+}
+
+const char *sgx_texture_needs_tag(const SgxTextureLayout *layout)
+{
+    if (layout->scale_width || layout->scale_height) {
+        return "a SWIZZLED side beyond 4096 texels addresses its first 4096";
+    }
+    if (layout->strided &&
+        ((layout->addr_u <= SGX_TEXTURE_ADDR_MIRROR && !is_power_of_2(layout->width)) ||
+         (layout->addr_v <= SGX_TEXTURE_ADDR_MIRROR && !is_power_of_2(layout->height)))) {
+        return "LINEAR_STRIDED REPEAT or MIRROR wraps over the next power of two";
+    }
+    return NULL;
 }
 
 size_t sgx_texture_decoded_bytes(const SgxTextureLayout *layout)
@@ -6976,7 +7320,15 @@ void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
                 g_autofree uint8_t *srgb = layout->gamma ? g_malloc(texels * 4) : NULL;
                 uint8_t *const decoded = srgb ? srgb : rgba;
 
-                if (texture_bc(layout->format)) {
+                if (layout->block_linear && texture_pvrtc(layout->format)) {
+                    sgx_pvrtc_decode_linear(data, width, height,
+                                            texture_pvrtc_2bpp(layout->format),
+                                            layout->format >= SGX_TEXTURE_PVRTII2BPP, decoded);
+                    data += texture_pvrtc_level_bytes(layout, level);
+                } else if (layout->block_linear) {
+                    texture_block_linear_decode(layout->format, data, width, height, decoded);
+                    data += texture_bc_level_bytes(layout, level);
+                } else if (texture_bc(layout->format)) {
                     texture_bc_decode(layout->format, data, width, height, decoded);
                     data += texture_bc_level_bytes(layout, level);
                 } else {
@@ -6997,8 +7349,12 @@ void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
         const unsigned face = n / layout->levels, level = n % layout->levels;
         const unsigned width = texture_level_size(layout->width, level);
         const unsigned height = texture_level_size(layout->height, level);
-        /* Rows are padded to eight texels; P4 packs the low nibble first. */
-        const unsigned stride = ROUND_UP(width, 8);
+        /*
+         * Rows are padded to eight texels, or LINEAR_STRIDED's own; P4 packs the low
+         * nibble first. A SWIZZLED_ARBITRARY texture twiddles over its sides rounded up
+         * to powers of two.
+         */
+        const unsigned stride = layout->strided ? layout->stride : ROUND_UP(width, 8);
         const uint8_t *data = indices + face * layout->face_bytes +
                               texture_level_offset(layout, level) * bytes;
 
@@ -7007,7 +7363,7 @@ void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
                 const size_t at = layout->tiled ?
                     ((size_t)(y / 32) * (ROUND_UP(width, 32) / 32) + x / 32) * 1024 +
                     (y % 32) * 32 + x % 32 :
-                    layout->twiddled ? texture_twiddle(x, y, width, height) :
+                    layout->twiddled ? texture_twiddle(x, y, pow2ceil(width), pow2ceil(height)) :
                     (size_t)y * stride + x;
                 const uint8_t *texel = data + at * bytes;
                 uint8_t srgb[4];
@@ -7044,6 +7400,32 @@ void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
                 case SGX_TEXTURE_F16_R000:
                     memset(rgba, 0, 6);
                     memcpy(rgba + 6, texel, 2);
+                    break;
+                case SGX_TEXTURE_U8_SWIZZLE1:
+                case SGX_TEXTURE_F16_SWIZZLE1: {
+                    /* Red, green, blue, alpha of each SWIZ: 0 zero, 1 one, 2 the texel. */
+                    static const uint8_t lanes[8][4] = {
+                        { 2, 0, 0, 1 }, { 2, 0, 0, 0 }, { 2, 1, 1, 1 }, { 2, 2, 2, 2 },
+                        { 2, 2, 2, 0 }, { 2, 2, 2, 1 }, { 0, 0, 0, 2 }, { 1, 1, 1, 2 },
+                    };
+                    const bool half = layout->format == SGX_TEXTURE_F16_SWIZZLE1;
+
+                    for (unsigned k = 0; k < 4; k++) {
+                        const unsigned lane = lanes[layout->swizzle1][k];
+
+                        if (half) {
+                            stw_le_p(rgba + k * 2, lane == 2 ? lduw_le_p(texel) :
+                                                   lane ? 0x3c00 : 0);
+                        } else {
+                            rgba[k] = lane == 2 ? texel[0] : lane ? 0xff : 0;
+                        }
+                    }
+                    break;
+                }
+                case SGX_TEXTURE_F32_R:
+                    /* Red and a zero green as floats; tex_texel adds blue 0 and alpha 1. */
+                    memcpy(rgba, texel, 4);
+                    memset(rgba + 4, 0, 4);
                     break;
                 case SGX_TEXTURE_U8U8U8U8_ABGR:
                     memcpy(rgba, texel, 4);
@@ -7099,7 +7481,7 @@ void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
                     rgba = out;
                     texture_srgb_half(srgb, rgba);
                 }
-                rgba += layout->f16 ? 8 : 4;
+                rgba += layout->f16 || layout->f32 ? 8 : 4;
             }
         }
     }

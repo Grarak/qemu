@@ -41,8 +41,14 @@
  */
 #define SGX_PBE_U8U8U8U8_ABGR_F16 0x02000000
 /*
+ * gxm U8 (SCE_GXM_COLOR_BASE_FORMAT_U8, swizzle R): one byte a pixel, the low byte of
+ * the shader's packed output (DevKit, EXTMODE1 U8). A game renders a 384x192 target
+ * this way.
  */
 #define SGX_PBE_U8_R              0x80800000
+#define SGX_PBE_U5U6U5_BGR        0x30000000
+/* The sideband's DITHER and GAMMACORRECT (bits 3 and 12-13). */
+#define SGX_PBESB_DITHER          0x8
 #define SGX_PBESB_GAMMA           0x1000
 
 /*
@@ -141,12 +147,15 @@ static inline uint8_t sgx_isp_stencil_pass(uint32_t ispa, uint32_t ispc, uint8_t
 }
 
 /*
- * One stored pixel of PBE format (SGX_PBE_*) from count samples' output words (four words
- * a sample, samples[] indexing o): the downscale box-filters them and GAMMACORRECT encodes
- * the average. Returns the bytes written to out, 0 for a format not modelled.
+ * One stored pixel of PBE format (SGX_PBE_* or a gxm integer colour format) from count
+ * samples' output words (four words a sample, samples[] indexing o): the downscale
+ * box-filters them, and the sideband's GAMMACORRECT encodes the average and its DITHER
+ * narrows it by the pixel's surface position (x, y). Returns the bytes written to out, 0
+ * for a format not modelled.
  */
-unsigned sgx_pbe_pack(uint32_t format, bool gamma, const uint32_t (*o)[4],
-                      const unsigned *samples, unsigned count, uint8_t *out);
+unsigned sgx_pbe_pack(uint32_t format, uint32_t sideband, unsigned x, unsigned y,
+                      const uint32_t (*o)[4], const unsigned *samples, unsigned count,
+                      uint8_t *out);
 
 /* Bytes a pixel of PBE format takes in memory. */
 unsigned sgx_pbe_bytes(uint32_t format);

@@ -1114,6 +1114,14 @@ void sgx_reg_write(Psp2Sgx *s, uint32_t off, uint32_t val, bool host)
     /*
      * USE_GLOBCOM<n> holds 8 bits: the DevKit's CPU
      */
+    if (base >= 0x0B40 && base < 0x0B50) {
+        for (unsigned core = 0; core < SGX_NCORES; core++) {
+            if (bank == 0 || bank == SGX_CORE_BANK(core)) {
+                s->globcom_wide[core][(base - 0x0B40) / 4] =
+                    host ? 0 : 0x80000000u | (val & 0x3fff);
+            }
+        }
+    }
     if (base >= 0x0B40 && base < 0x0B50 && bank >= SGX_CORE_BANK(0) &&
         bank < SGX_CORE_BANK(SGX_NCORES)) {
         s->regs[off / 4] = val & 0xff;
@@ -1795,6 +1803,7 @@ static void psp2_sgx_reset(void *opaque)
     memset(s->ta_state, 0, sizeof(s->ta_state));
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->sa, 0, sizeof(s->sa));
+    memset(s->globcom_wide, 0, sizeof(s->globcom_wide));
     sgx_slc_reset(s);
     memset(s->exec.thread, 0, sizeof(s->exec.thread));
     memset(s->mutex_owner, 0, sizeof(s->mutex_owner));
