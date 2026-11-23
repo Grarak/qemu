@@ -397,6 +397,9 @@ bool sgx_xlate_pte(Psp2Sgx *s, uint32_t va, hwaddr *pa, uint32_t *pte_out, const
     } else if (e->ta_executing) {
         dir = s->ta_directory;
     } else {
+        if (e->ptla_executing) {
+            idx = (s->regs[SGX_BIF_BANK0 / 4] >> 16) & 0xf;
+        }
         if (idx > 7) {
             qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: %s: invalid EDM directory index %u\n",
                           what, idx);
@@ -1216,6 +1219,9 @@ void sgx_reg_write(Psp2Sgx *s, uint32_t off, uint32_t val, bool host)
             s->regs[(SGX_CORE_BANK(core) + base) / 4] = val;
         }
     }
+    if (off == SGX_MASTER_PTLA_SLAVE_CMD_0) {
+        sgx_ptla_write(s, val);
+    }
     /*
      * USE_GLOBCOM<n> holds 8 bits: the DevKit's CPU
      * read 0x89abcdef back as 0xef. But one latch holds the last GLOBCOM write's low 14 bits
@@ -1952,6 +1958,7 @@ static void sgx_reset(Psp2Sgx *s, bool full)
     s->exec.pbe_pending = s->exec.pbe_sideband = s->exec.pbe_flags = 0;
     memset(s->exec.pbe_words, 0, sizeof(s->exec.pbe_words));
     s->exec.pixel_sa_words = SGX_NREG;
+    memset(s->ptla, 0, sizeof(s->ptla));
     s->ta_pc = s->ta_directory = s->ta_status = s->ta_state_count = 0;
     s->exec.ta_executing = s->ta_failed = false;
     s->ta_vertex_count = s->ta_primitive = s->ta_index_count = 0;
@@ -2179,6 +2186,9 @@ static int sgx_post_load(Psp2Sgx *s, int version_id)
     if (version_id < 6) {
         s->isp_status = 0;
     }
+    if (version_id < 20) {
+        memset(s->ptla, 0, sizeof(s->ptla));
+    }
     if (s->isp_status > 3) {
         return -EINVAL;
     }
@@ -2312,7 +2322,7 @@ static bool sgx_sa_shared(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_psp2_sgx = {
     .name = "psp2.sgx",
-    .version_id = 19,
+    .version_id = 21,
     .minimum_version_id = 14,
     .pre_load = psp2_sgx_pre_load,
     .post_load = psp2_sgx_post_load,
@@ -2347,6 +2357,7 @@ static const VMStateDescription vmstate_psp2_sgx = {
         VMSTATE_UINT8_ARRAY_V(exec.thread_pipe, Psp2Sgx, SGX_MAX_THREADS, 8),
         VMSTATE_UINT8_ARRAY_V(exec.thread_dm, Psp2Sgx, SGX_MAX_THREADS, 16),
         VMSTATE_UINT8_ARRAY_V(exec.thread_pa_is_sa, Psp2Sgx, SGX_MAX_THREADS, 19),
+        VMSTATE_UINT32_ARRAY_V(ptla, Psp2Sgx, SGX_PTLA_WORDS, 20),
         VMSTATE_UINT32_V(ta_pc, Psp2Sgx, 2),
         VMSTATE_UINT32_V(ta_directory, Psp2Sgx, 2),
         VMSTATE_UINT32_V(ta_status, Psp2Sgx, 2),

@@ -113,6 +113,15 @@ extern bool psp2_sgx_slc_off;
 #define SGX_MASTER_SOFT_RESET           0x4080
 #define SGX_MASTER_SOFT_RESET_SLC       0x00000080
 #define SGX_MASTER_SLC_CTRL_BYPASS      0x4D04
+#define SGX_MASTER_PTLA_SLAVE_CMD_0     0x4180
+
+/* Psp2Sgx.ptla: the block being received, then the state blocks leave for a BLIT. */
+enum {
+    SGX_PTLA_HEADER, SGX_PTLA_HAVE, SGX_PTLA_NEED, SGX_PTLA_PAYLOAD,
+    SGX_PTLA_CKEY = SGX_PTLA_PAYLOAD + 3, SGX_PTLA_CKEY_MASK, SGX_PTLA_UPSCALE,
+    SGX_PTLA_SRCOFF, SGX_PTLA_SRCSIZE, SGX_PTLA_SRC_SURF, SGX_PTLA_SRC_ADDR,
+    SGX_PTLA_DST_SURF, SGX_PTLA_DST_ADDR, SGX_PTLA_WORDS
+};
 #define SGX_MASTER_SLC_EVENT_STATUS     0x4D10
 #define SGX_MASTER_SLC_EVENT_CLEAR      0x4D14
 #define SGX_MASTER_SLC_CTRL_INVAL       0x4D28
@@ -328,6 +337,8 @@ typedef struct SgxExec {
      */
     bool isp_executing;
     uint32_t isp_directory;
+    /* A PTLA blit is running: memory goes through BIF_BANK0's INDEX_PTLA (psp2-sgx-ptla.c). */
+    bool ptla_executing;
     SgxIspTlb isp_tlb[256];
     /*
      * A tile worker's: the render's shared decoded textures, and the ones this worker has
@@ -408,6 +419,8 @@ typedef struct Psp2Sgx {
     bool timer_pending[SGX_NCORES];
     uint32_t rr;
     uint32_t mutex_owner[16];   /* the thread holding each USE mutex, 0 when free; atomic */
+    /* The PTLA's block parser and the surfaces and state its blocks set (psp2-sgx-ptla.c). */
+    uint32_t ptla[SGX_PTLA_WORDS];
     uint32_t ta_pc, ta_directory, ta_status;
     uint32_t ta_scene;          /* the scene the TA writes */
     uint32_t ta_sa[SGX_NREG], ta_state[SGX_NREG], ta_state_count;
@@ -755,6 +768,8 @@ void sgx_queue_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0,
 uint32_t sgx_event_sideband(Psp2Sgx *s, uint32_t bank);
 void sgx_update_irq(Psp2Sgx *s);
 void sgx_reg_write(Psp2Sgx *s, uint32_t off, uint32_t val, bool host);
+/* A word written to MASTER_PTLA_SLAVE_CMD_0 (psp2-sgx-ptla.c). */
+void sgx_ptla_write(Psp2Sgx *s, uint32_t val);
 void sgx_service_end(Psp2Sgx *s, SgxThread *t);
 /* Adds n tasks to a service register's COUNT for data master dm (SGX_PDSSB3_DM_*). */
 void sgx_service_count(Psp2Sgx *s, unsigned core, unsigned pipe, unsigned dm, unsigned n);
