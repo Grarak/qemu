@@ -51,5 +51,7 @@ void psp2_mttcg_restart_prefix(void);
 bool psp2_tb_progress_enabled(void);
 /* Turn the SEV progress rule on or off. */
 void psp2_tb_progress_set(bool on);
+/* Whether LDREX/STREX follow an exclusive monitor, not a value compare (op_helper.c). */
+bool psp2_llsc_enabled(void);
 
 #endif

@@ -2061,6 +2061,10 @@ static void gen_load_exclusive(DisasContext *s, int rt, int rt2,
         gen_set_label(settled);
     }
 
+    if (psp2_llsc_enabled()) {
+        gen_helper_psp2_ldrex_mark(tcg_env, addr);
+    }
+
     if (size == 3) {
         TCGv_i32 tmp2 = tcg_temp_new_i32();
         TCGv_i64 t64 = tcg_temp_new_i64();
@@ -2119,9 +2123,29 @@ static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2,
     tcg_gen_extu_i32_i64(extaddr, addr);
     tcg_gen_brcond_i64(TCG_COND_NE, extaddr, cpu_exclusive_addr, fail_label);
 
-    taddr = gen_aa32_addr(s, addr, opc);
     t0 = tcg_temp_new_i32();
     t1 = load_reg(s, rt);
+    if (psp2_llsc_enabled()) {
+        /* op_helper.c: fails too when another CPU stored exclusively since */
+        TCGv_i64 n64 = tcg_temp_new_i64();
+
+        if (size == 3) {
+            t2 = load_reg(s, rt2);
+            if (s->be_data == MO_BE) {
+                tcg_gen_concat_i32_i64(n64, t2, t1);
+            } else {
+                tcg_gen_concat_i32_i64(n64, t1, t2);
+            }
+        } else {
+            tcg_gen_extu_i32_i64(n64, t1);
+        }
+        gen_helper_psp2_strex(t0, tcg_env, addr, n64,
+                              tcg_constant_i32(make_memop_idx(opc, get_mem_index(s))));
+        tcg_gen_mov_i32(cpu_R[rd], t0);
+        tcg_gen_br(done_label);
+        goto fail;
+    }
+    taddr = gen_aa32_addr(s, addr, opc);
     if (size == 3) {
         TCGv_i64 o64 = tcg_temp_new_i64();
         TCGv_i64 n64 = tcg_temp_new_i64();
@@ -2157,6 +2181,7 @@ static void gen_store_exclusive(DisasContext *s, int rd, int rt, int rt2,
     tcg_gen_mov_i32(cpu_R[rd], t0);
     tcg_gen_br(done_label);
 
+fail:
     gen_set_label(fail_label);
     tcg_gen_movi_i32(cpu_R[rd], 1);
     gen_set_label(done_label);

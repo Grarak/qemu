@@ -64,6 +64,8 @@ DEF_HELPER_1(vesb, void, env)
 DEF_HELPER_1(sev, void, env)
 DEF_HELPER_1(psp2_sev_settle, void, env)
 DEF_HELPER_2(psp2_ns_mmu_enable, void, env, i32)
+DEF_HELPER_2(psp2_ldrex_mark, void, env, i32)
+DEF_HELPER_4(psp2_strex, i32, env, i32, i64, i32)
 
 DEF_HELPER_3(cpsr_write, void, env, i32, i32)
 DEF_HELPER_2(cpsr_write_eret, void, env, i32)

@@ -25,6 +25,7 @@
 #include "cpu-features.h"
 #include "accel/tcg/cpu-loop.h"
 #include "accel/tcg/probe.h"
+#include "accel/tcg/cpu-ldst-common.h"
 #include "system/tcg.h"
 #include "cpregs.h"
 #include "trace.h"
@@ -2042,4 +2043,113 @@ void HELPER(vesb)(CPUARMState *env)
         env->cp15.hcr_el2 &= ~HCR_VSE;
         cpu_reset_interrupt(env_cpu(env), CPU_INTERRUPT_VSERR);
     }
+}
+
+/*
+ * LDREX/STREX as an exclusive monitor.  QEMU's STREX is a compare-and-swap on
+ * the value LDREX saw, which misses a location that changed and changed back
+ * between the two (A -> B -> A).  Lock-free lists written for real LL/SC rely
+ * on that store failing: SceUlt's semaphores keep {count, waiter} in a pair
+ * updated with LDREXD/STREXD, and the waiter records are reused at the same
+ * addresses, so a stale STREXD there loses a wakeup and the waiting thread
+ * sleeps forever (a game's job workers do).
+ *
+ * Each 8-byte granule hashes to a version that every successful STREX bumps
+ * under the granule's lock; LDREX records the version and STREX fails when it
+ * has moved on.  Plain stores still only count by value, and granules sharing
+ * a version only cost a spurious failure, which the architecture allows.
+ * Only the psp2 machine uses the monitor (psp2_tcg_rules_enable()).
+ */
+#define PSP2_LLSC_VERSIONS (1 << 16)
+#define PSP2_LLSC_LOCKS (1 << 10)
+#define PSP2_LLSC_CPUS 64
+
+static uint32_t psp2_llsc_version[PSP2_LLSC_VERSIONS];
+static QemuSpin psp2_llsc_lock[PSP2_LLSC_LOCKS];
+static uint32_t psp2_llsc_seen[PSP2_LLSC_CPUS];
+static gsize psp2_llsc_initialized;
+
+bool psp2_llsc_enabled(void)
+{
+    if (!psp2_tcg_rules_enabled()) {
+        return false;
+    }
+    if (g_once_init_enter(&psp2_llsc_initialized)) {
+        for (int i = 0; i < PSP2_LLSC_LOCKS; i++) {
+            qemu_spin_init(&psp2_llsc_lock[i]);
+        }
+        g_once_init_leave(&psp2_llsc_initialized, 1);
+    }
+    return true;
+}
+
+static unsigned psp2_llsc_granule(uint32_t addr)
+{
+    return (addr >> 3) & (PSP2_LLSC_VERSIONS - 1);
+}
+
+void HELPER(psp2_ldrex_mark)(CPUARMState *env, uint32_t addr)
+{
+    unsigned cpu = env_cpu(env)->cpu_index;
+
+    if (cpu < PSP2_LLSC_CPUS) {
+        psp2_llsc_seen[cpu] = qatomic_load_acquire(&psp2_llsc_version[psp2_llsc_granule(addr)]);
+    }
+}
+
+uint32_t HELPER(psp2_strex)(CPUARMState *env, uint32_t addr, uint64_t newv,
+                            uint32_t oi)
+{
+    unsigned cpu = env_cpu(env)->cpu_index, g = psp2_llsc_granule(addr);
+    MemOp mop = get_memop(oi);
+    unsigned size = memop_size(mop);
+    uint64_t cmpv = env->exclusive_val, old;
+    uintptr_t ra = GETPC();
+    QemuSpin *lock = &psp2_llsc_lock[g & (PSP2_LLSC_LOCKS - 1)];
+    bool be = (mop & MO_BSWAP) != MO_LE;
+
+    /* Any fault is taken now, not with the lock held. */
+    if (addr & (size - 1)) {
+        arm_cpu_do_unaligned_access(env_cpu(env), addr, MMU_DATA_STORE,
+                                    get_mmuidx(oi), ra);
+    }
+    if (!probe_access(env, addr, size, MMU_DATA_STORE, get_mmuidx(oi), ra)) {
+        lock = NULL;    /* not RAM: the cmpxchg may leave through the atomic slow path */
+    }
+
+    if (lock) {
+        qemu_spin_lock(lock);
+    }
+    if (lock && cpu < PSP2_LLSC_CPUS &&
+        qatomic_read(&psp2_llsc_version[g]) != psp2_llsc_seen[cpu]) {
+        qemu_spin_unlock(lock);
+        return 1;
+    }
+    switch (size) {
+    case 1:
+        cmpv = (uint8_t)cmpv;
+        old = cpu_atomic_cmpxchgb_mmu(env, addr, cmpv, (uint8_t)newv, oi, ra);
+        break;
+    case 2:
+        cmpv = (uint16_t)cmpv;
+        old = be ? cpu_atomic_cmpxchgw_be_mmu(env, addr, cmpv, (uint16_t)newv, oi, ra)
+                 : cpu_atomic_cmpxchgw_le_mmu(env, addr, cmpv, (uint16_t)newv, oi, ra);
+        break;
+    case 4:
+        cmpv = (uint32_t)cmpv;
+        old = be ? cpu_atomic_cmpxchgl_be_mmu(env, addr, cmpv, (uint32_t)newv, oi, ra)
+                 : cpu_atomic_cmpxchgl_le_mmu(env, addr, cmpv, (uint32_t)newv, oi, ra);
+        break;
+    default:
+        old = be ? cpu_atomic_cmpxchgq_be_mmu(env, addr, cmpv, newv, oi, ra)
+                 : cpu_atomic_cmpxchgq_le_mmu(env, addr, cmpv, newv, oi, ra);
+        break;
+    }
+    if (lock) {
+        if (old == cmpv) {
+            qatomic_store_release(&psp2_llsc_version[g], psp2_llsc_version[g] + 1);
+        }
+        qemu_spin_unlock(lock);
+    }
+    return old != cmpv;
 }
