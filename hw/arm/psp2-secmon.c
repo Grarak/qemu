@@ -36,14 +36,10 @@
 #include "psp2.h"
 
 /* --------------------------------------------------------------------------------------
- * Secure world. NSKBL runs non-secure and reaches the resident TrustZone secure kernel
- * through SMC (wrapper at 0x51016a10: r0..r3 = arguments, r12 = call id). The secure
- * ARM secure kernel is unavailable in plaintext. The F00D secure kernel and modules
- * are available. Its MAIKA bootstrap now runs for real, while translating the ARM
- * scheduler's individual secure-module operations is still pending. Services are
- * currently emulated at a high level here: the monitor vector table at MVBAR is a trampoline that
- * stores r0..r3/r12 into the psp2.secmon device (per calling CPU), the device dispatches
- * the call in C and the trampoline returns the result in r0.
+ * Legacy direct-NSKBL fallback. Its monitor trampoline stores r0..r3/r12 in
+ * the psp2.secmon device and dispatches the call in C. A full SKBL boot does
+ * not use this vector: SKBL installs its own ARM secure-monitor table and
+ * dispatches SMCs through its relocated secure code.
  */
 #define PSP2_SECMON_BASE    0xE0FF0000
 #define PSP2_SECURE_DRAM_BASE  0x40000000
@@ -279,6 +275,11 @@ static void psp2_secmon_deliver(CPUState *cs, run_on_cpu_data data)
      * The GIC selects its SGI source and banked registers through current_cpu.
      */
     current_cpu = cs;
+    if (getenv("PSP2_SM_COMPLETE_TRACE")) {
+        fprintf(stderr, "psp2.secmon: completion cpu=%d chan=%u id=%u flags=%u evf=%u res0=%08x res1=%08x slot=%" HWADDR_PRIx "\n",
+                cs->cpu_index, r->chan, r->id, r->flags, r->evf,
+                r->res0, r->res1, rec);
+    }
     secmon_st32(rec + 0x00, r->chan);
     secmon_st32(rec + 0x04, r->id);
     secmon_st32(rec + 0x08, r->flags);
@@ -474,6 +475,82 @@ static void psp2_kprx_auth(hwaddr ctx)
     }
 }
 
+/*
+ * update_service_sm command 0xb0002 authenticates and decrypts one 32-byte
+ * Syscon secure-NVS record in place.  Its XTS keys are provisioned per console
+ * and are unavailable to an emulator assembled from public firmware.  Expose
+ * the device-independent result needed by this firmware instead of inventing
+ * ciphertext or weakening the ARM-side consumer: decoded record 3 contains
+ * the installed system-package version at byte offset 8. Record 1, which
+ * UpdateMgr reads when an application is launched, carries the versions of
+ * system packages 1/0x15 and 9 for both slots (its table at 0x8100cd98). It is
+ * returned as never written: UpdateMgr's 0x8100820c reads 0xdeadbeef as
+ * unset and supplies 0x03650000 for those packages itself. With the record
+ * failing instead, the launch ended in the dialog C1-6509-0.
+ *
+ * sm_comm places the service payload at ctx+0x40.  The MeP service's handler
+ * dispatches on +0x00 (operation) and takes the record number from +0x04;
+ * operation 1 returns the decoded 32-byte record at +0x08.  The outer request
+ * therefore has the command at ctx+4, operation at ctx+0x40, record at
+ * ctx+0x44, and the response at ctx+0x48.
+ */
+bool psp2_hle_update_service(hwaddr ctx)
+{
+    uint32_t size = secmon_ld32(ctx);
+    uint32_t command = secmon_ld32(ctx + 4);
+    uint32_t operation = secmon_ld32(ctx + 0x40);
+    uint32_t record = secmon_ld32(ctx + 0x44);
+    uint8_t decoded[0x20] = { 0 };
+
+    if (command == 0xb0002 && getenv("PSP2_SM_REQUEST_TRACE")) {
+        unsigned i;
+
+        fprintf(stderr, "psp2.secmon: update_service reply ctx=%08" HWADDR_PRIx
+                " size=%08x operation=%u record=%u words=",
+                ctx, size, operation, record);
+        for (i = 0; i < 0x68 / 4; i++) {
+            fprintf(stderr, "%s%08x", i ? "," : "",
+                    secmon_ld32(ctx + i * 4));
+        }
+        fputc('\n', stderr);
+    }
+
+    if (command != 0xb0002 || size < 0x68 || (record != 1 && record != 3) ||
+        (operation != 0 && operation != 1)) {
+        return false;
+    }
+
+    if (operation == 1 && record == 1) {
+        for (unsigned i = 0; i < sizeof(decoded); i += 4) {
+            stl_le_p(decoded + i, 0xdeadbeef);
+        }
+        secmon_st32(ctx + 8, 0);
+        address_space_write(&address_space_memory, ctx + 0x48,
+                            MEMTXATTRS_UNSPECIFIED, decoded, sizeof(decoded));
+        qemu_log_mask(LOG_UNIMP, "psp2.secmon: update_service record 1 decode -> unset\n");
+    } else if (operation == 1) {
+        stl_le_p(decoded + 8, 0x01000010);
+        secmon_st32(ctx + 8, 0);
+        address_space_write(&address_space_memory, ctx + 0x48,
+                            MEMTXATTRS_UNSPECIFIED, decoded, sizeof(decoded));
+        if (getenv("PSP2_SM_REQUEST_TRACE")) {
+            fprintf(stderr, "psp2.secmon: update_service record 3 decode -> "
+                    "SPKG version 0x01000010\n");
+        }
+        qemu_log_mask(LOG_UNIMP,
+                      "psp2.secmon: update_service record 3 decode -> "
+                      "SPKG version 0x01000010\n");
+    }
+    return true;
+}
+
+static void psp2_secure_module_call(hwaddr ctx)
+{
+    if (!psp2_hle_update_service(ctx)) {
+        psp2_kprx_auth(ctx);
+    }
+}
+
 /* Secure kernel services. Unknown ids are logged (-d unimp) and answered with 0. */
 /*
  * Secure kernel services. NSKBL and the kernel (SceSblSmschedProxy plus SceSblSsSmComm) speak
@@ -490,6 +567,10 @@ static uint32_t psp2_secmon_call(Psp2SecmonState *s, int cpu, uint32_t id, uint3
     hwaddr slot;
     uint32_t ep;
 
+    if (getenv("PSP2_SMC_TRACE")) {
+        fprintf(stderr, "psp2.secmon: SMC cpu=%d id=%#x a=%08x,%08x,%08x,%08x mbox=%" HWADDR_PRIx "\n",
+                cpu, id, a[0], a[1], a[2], a[3], s->mbox_pa);
+    }
     qemu_log_mask(LOG_UNIMP, "psp2.secmon: cpu%d SMC 0x%x(0x%08x, 0x%08x, 0x%08x, 0x%08x)\n",
                   cpu, id, a[0], a[1], a[2], a[3]);
 
@@ -555,7 +636,7 @@ static uint32_t psp2_secmon_call(Psp2SecmonState *s, int cpu, uint32_t id, uint3
             /* session close: the completion is a wake event on the request, not a callback */
             psp2_secmon_complete(s, cpu, a[1], s->ep_id[ep], 1, 1, 0, 0, (a[2] & ~3u) + 8);
         } else {
-            psp2_kprx_auth(a[2] & ~3u);
+            psp2_secure_module_call(a[2] & ~3u);
             psp2_secmon_complete(s, cpu, a[1], s->ep_id[ep], 2, 0, 0, 0, (a[2] & ~3u) + 8);
         }
         return 0;
@@ -728,7 +809,6 @@ void psp2_add_secmon(MemoryRegion *sysmem)
 {
     Psp2SecmonState *s = g_new0(Psp2SecmonState, 1);
     MemoryRegion *mr = g_new(MemoryRegion, 1);
-
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, psp2_secmon_timer, s);
     psp2_secmon = s;
     vmstate_register(NULL, 0, &vmstate_psp2_secmon, s);

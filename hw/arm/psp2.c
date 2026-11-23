@@ -13,7 +13,7 @@
  *   - NSKBL at physical 0x51000000, all four cores released at its reset vector
  *   - kbl_param (SceBootArgs, 0x200 bytes) at physical 0x40200100
  *   - VFP/NEON enabled (CPACR cp10/cp11, FPEXC.EN), CPUs in non-secure state
- *   - a secure monitor: SMC trampoline at MVBAR into the psp2.secmon HLE device
+ *   - direct-NSKBL fallback only: an SMC trampoline at MVBAR into psp2.secmon
  *
  * Hardware modelled includes the Cortex-A9 MPCore private block at 0x1A000000 and PL310 at
  * +0x2000, the documented SRAM/scratch/VRAM banks, and the peripheral models registered below.
@@ -173,8 +173,10 @@ static void psp2_cpu_reset(void *opaque)
 
     if (skbl_prefix) {
         /* Real ARM reset enters Secure SVC with the MMU off through the vector
-         * copied into scratch RAM by Second Loader.  cpu_reset() already
-         * supplies that architectural state. */
+         * copied into scratch RAM by Second Loader. SKBL later installs its
+         * own MVBAR table; this reset value only makes the pre-install state
+         * well-defined. */
+        env->cp15.mvbar = PSP2_MONITOR_STUB;
         cpu_set_pc(CPU(cpu), 0);
         return;
     }

@@ -237,6 +237,7 @@ static bool psp2_maika_bigmac_transfer(Psp2Maika *s, unsigned channel)
     uint32_t left = s->bigmac[base + 0x08 / 4];
     uint32_t cmd = s->bigmac[base + MAIKA_BM_CMD / 4];
     uint32_t op = cmd & 0x7f;
+    uint32_t output = dst;
     uint8_t buf[4096];
 
     /* The secure scheduler uses one small shared context for both SELF
@@ -412,6 +413,19 @@ static bool psp2_maika_bigmac_transfer(Psp2Maika *s, unsigned channel)
         src += chunk;
         dst += chunk;
         left -= chunk;
+    }
+
+    /*
+     * Full-secure boots preserve SKBL's monitor and run Sony's secure_kernel
+     * on the Cmep.  A secure-module reply is copied from private Cmep SRAM
+     * back to the ARM request buffer here.  update_service_sm needs
+     * console-specific secure-NVS keys which are not part of a firmware dump,
+     * so apply its narrow device-independent HLE after the LLE service has
+     * produced the reply.  The helper validates the command, operation and
+     * record; ordinary Bigmac copies remain untouched.
+     */
+    if (op == MAIKA_BM_FUNC_COPY) {
+        psp2_hle_update_service(output);
     }
     return true;
 }
@@ -672,7 +686,7 @@ static void psp2_maika_write(void *opaque, hwaddr addr, uint64_t value, unsigned
     if (getenv("PSP2_SM_REQUEST_TRACE") && !port->from_cmep &&
         off == MAIKA_ARM2CRY + 4 && (v & 1) && (v & ~3u) >= 0x40200000 &&
         (v & ~3u) < 0x50000000) {
-        uint32_t words[16] = { 0 };
+        uint32_t words[0x68 / 4] = { 0 };
         hwaddr pa = v & ~3u;
 
         address_space_read(&address_space_memory, pa,

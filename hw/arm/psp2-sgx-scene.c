@@ -401,6 +401,11 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
             uint32_t xy[2];
             memcpy(clip, state + SGX_DRAW_CLIP + n * 4, sizeof(clip));
             if (!isfinite(clip[3]) || clip[3] <= 0 || clip[3] != common_w) {
+                TRACE(s, "SGX native scene rejects position draw=%u vertex=%u clip=%08x/%08x/%08x/%08x common_w=%08x\n",
+                      draw, n, state[SGX_DRAW_CLIP + n * 4],
+                      state[SGX_DRAW_CLIP + n * 4 + 1],
+                      state[SGX_DRAW_CLIP + n * 4 + 2],
+                      state[SGX_DRAW_CLIP + n * 4 + 3], state[27]);
                 return false; /* perspective-varying W needs native W records */
             }
             for (unsigned k = 0; k < 3; k++) {

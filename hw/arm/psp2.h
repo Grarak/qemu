@@ -69,7 +69,8 @@
 extern bool psp2_syscon_rtc_lost;
 bool psp2_gpu_in_reset(void);
 
-/* The secure world: an SMC trampoline at MVBAR into a device that answers in C. */
+/* Legacy direct-NSKBL fallback: an SMC trampoline into the C stand-in device.
+ * Full SKBL installs and owns its own MVBAR table. */
 void psp2_add_secmon(MemoryRegion *sysmem);
 /* Long-range and word timers; unit 5 of the long-range block is the system time. */
 void psp2_add_timers(MemoryRegion *sysmem, qemu_irq *pic);
@@ -104,6 +105,7 @@ bool psp2_cmep_dma_read(DeviceState *dev, uint32_t addr, void *buf,
                         size_t len);
 bool psp2_cmep_dma_write(DeviceState *dev, uint32_t addr, const void *buf,
                          size_t len);
+bool psp2_hle_update_service(hwaddr ctx);
 /* The MAIKA register file at 0xE0000000 that the ARM and the Cmep share. */
 typedef struct Psp2Maika Psp2Maika;
 typedef void (*Psp2MaikaCry2ArmNotify)(void *opaque, unsigned channel,
