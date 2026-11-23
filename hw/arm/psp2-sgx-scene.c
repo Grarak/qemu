@@ -7,7 +7,8 @@
 #include "qemu/cutils.h"
 #include "system/address-spaces.h"
 #include "psp2-sgx-internal.h"
-#include "psp2-frame-dump.h"
+#include "qemu/timer.h"
+#include "psp2-frame-stream.h"
 
 bool sgx_region_init(Psp2Sgx *s)
 {
@@ -978,8 +979,16 @@ void sgx_isp_tick(Psp2Sgx *s)
     }
     TRACE(s, "SGX experimental ISP wrote framebuffer=%08x bytes=%u tiles=510; reclamation pending\n",
           framebuffer, bytes);
-    psp2_dump_frame(getenv("PSP2_SGX_FRAME_DIR"), "SGX", request + prefix,
-                    960, 544, framebuffer, true);
+    if (psp2_frame_stream_enabled()) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        g_autofree char *meta = g_strdup_printf("{\"gpu_address\":%u,\"physical\":%" PRIu64 "}",
+                                                framebuffer, (uint64_t)frame_pages[0]);
+
+        psp2_frame_stream_write(PSP2_FRAME_SGX, now, request + prefix, width, height,
+                                framebuffer, true, meta);
+        fprintf(stderr, "SGX FRAME guest_ns=%" PRId64 " gpu=%08x physical=%08" PRIx64 "\n",
+                now, framebuffer, (uint64_t)frame_pages[0]);
+    }
     const char *dump = getenv("PSP2_SGX_FRAME_DUMP");
     if (dump && !g_file_set_contents(dump, (const char *)request + prefix, bytes, NULL)) {
         qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: could not write diagnostic frame dump\n");

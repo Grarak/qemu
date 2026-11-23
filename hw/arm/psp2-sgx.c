@@ -542,7 +542,7 @@ static void sgx_tick(void *opaque)
                 s->regs[SGX_USE0_SERV_EVENT / 4],
                 s->regs[SGX_USE1_SERV_EVENT / 4],
                 s->regs[0x4360 / 4], s->regs[0x436c / 4]);
-        if (s->trace) {
+        if (s->trace || s->state_trace) {
             for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
                 SgxThread *t = &s->thread[n];
 

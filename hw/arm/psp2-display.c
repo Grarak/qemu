@@ -11,6 +11,7 @@
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
+#include "qemu/rcu.h"
 #include "qapi/error.h"
 #include "chardev/char-fe.h"
 #include "hw/core/boards.h"
@@ -36,7 +37,7 @@
 #include "psp2.h"
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
-#include "psp2-frame-dump.h"
+#include "psp2-frame-stream.h"
 
 /* --------------------------------------------------------------------------------------
  * DSI0 (0xE5050000): SceDsi programs the video timing
@@ -53,6 +54,7 @@
  * and its sequencer running (+0x51C = 1). The frame period stays fixed at 59.94 Hz.
  */
 static void psp2_iftu_vsync(int unit);
+static void psp2_iftu_display_off(void);
 static bool psp2_dsi_enabled;
 
 #define PSP2_DSI0_BASE      0xE5050000
@@ -118,6 +120,7 @@ static void psp2_dsi_write(void *opaque, hwaddr addr, uint64_t value, unsigned s
             timer_mod(d->frame, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + PSP2_DSI_FRAME_NS);
         } else {
             timer_del(d->frame);
+            psp2_iftu_display_off();
         }
         return;
     case 0x050:
@@ -201,6 +204,10 @@ static void psp2_add_dsi(MemoryRegion *sysmem, qemu_irq irq)
  * destination rectangle at +0xc0..+0xd4); everything else is plain storage. Planes complete
  * a frame on the matching DSI head's vsync once the control block's start register is set.
  */
+#define PSP2_IFTU_WIDTH     960
+#define PSP2_IFTU_HEIGHT    544
+#define PSP2_IFTU_BYTES     (PSP2_IFTU_WIDTH * PSP2_IFTU_HEIGHT * 4)
+
 typedef struct Psp2IftuPlane {
     MemoryRegion iomem;
     qemu_irq irq;
@@ -215,78 +222,165 @@ typedef struct Psp2IftuCtl {
     uint32_t regs[0x40];
     Psp2IftuPlane *plane[2];
     QemuConsole *con;
-    int64_t capture_next_ns; /* diagnostic only; deliberately not migrated */
-    char *capture_hash;
+    int unit;
+    /* Diagnostic recording only; deliberately not migrated. */
+    int64_t sample_next_ns;
+    uint8_t *frame, *layer;             /* the console's composition */
+    struct Psp2IftuRecorder *recorder;
 } Psp2IftuCtl;
 
-static Psp2IftuCtl *psp2_iftu_ctl[2];
+/* What composing display 0 reads, latched from the registers. */
+typedef struct Psp2IftuState {
+    bool dsi, oled;
+    uint32_t ctl[0x40];
+    struct {
+        uint32_t bank;
+        uint32_t live[0x100 / 4];       /* the live shadow bank */
+        uint32_t alpha, opaque, period; /* plane +0x8c, +0xa0, +0x180 */
+    } plane[2];
+} Psp2IftuState;
 
-/* Initial scanout subset: plane A, packed RGBA bytes, unscaled and uncropped.
- * Unsupported modes remain black rather than reading them with a guessed layout.
- * Source: xerpi/vita-libbaremetal iftu.c/iftu.h and Sony lowio register writes.
- * Presentation never advances guest time or generates completion interrupts.
+/*
+ * Recording composes on its own thread from a state latched at the vsync, so the
+ * vsync holds the BQL only for that copy and not for two plane scans, a compare
+ * and the stream conversion. A latch the thread has not taken yet is replaced by
+ * the next one.
  */
-static bool psp2_iftu_gfx_update(void *opaque)
+typedef struct Psp2IftuRecorder {
+    QemuThread thread;
+    QemuMutex lock;
+    QemuCond cond;
+    bool pending;
+    int64_t pending_ns;
+    Psp2IftuState state;
+    uint8_t *frame, *layer, *recorded;
+    bool have_recorded;
+    char *scanout;
+} Psp2IftuRecorder;
+
+static Psp2IftuCtl *psp2_iftu_ctl[2];
+static int64_t psp2_iftu_sample_ns = NANOSECONDS_PER_SECOND / 30;
+
+static uint32_t *psp2_iftu_live(Psp2IftuPlane *p)
 {
-    Psp2IftuCtl *c = opaque;
-    DisplaySurface *surface = qemu_console_surface(c->con);
-    Psp2IftuPlane *p = c->plane[0];
-    uint32_t *b = &p->regs[(0x200 + 0x100 * p->live_bank) / 4];
+    return &p->regs[(0x200 + 0x100 * p->live_bank) / 4];
+}
+
+static void psp2_iftu_latch(Psp2IftuCtl *c, Psp2IftuState *s)
+{
+    s->dsi = psp2_dsi_enabled;
+    s->oled = psp2_oled_visible();
+    memcpy(s->ctl, c->regs, sizeof(s->ctl));
+    for (unsigned i = 0; i < 2; i++) {
+        Psp2IftuPlane *p = c->plane[i];
+
+        s->plane[i].bank = p->live_bank;
+        memcpy(s->plane[i].live, psp2_iftu_live(p), sizeof(s->plane[i].live));
+        s->plane[i].alpha = p->regs[0x8c / 4];
+        s->plane[i].opaque = p->regs[0xa0 / 4];
+        s->plane[i].period = p->regs[0x180 / 4];
+    }
+}
+
+/*
+ * One plane's live bank as 960x544 RGBA. A blank plane paints black. Supported subset:
+ * format 0x10 (RGBA bytes, named A8B8G8R8 in xerpi's header) and 0x20 (BGRA bytes: the
+ * wiki calls 0x10 BGRX8888 and 0x20 RGBX8888, so 0x20 is taken to be 0x10 with red and
+ * blue swapped; not traced), unscaled, uncropped,
+ * unpadded and origin-aligned; other layouts stay black and report false rather than
+ * being read with a guessed layout. Invalid or non-RAM addresses are never read as MMIO.
+ */
+static bool psp2_iftu_plane_scanout(const uint32_t *b, uint8_t *rgba)
+{
     unsigned width = b[0x44 / 4], height = b[0x48 / 4];
     uint64_t stride = (uint64_t)width * 4 + b[0x54 / 4];
-    unsigned x, y;
-    bool supported = false;
+    bool supported = true, bgra = b[0x40 / 4] == 0x20;
 
-    memset(surface_data(surface), 0, surface_stride(surface) * 544);
-    if (!psp2_dsi_enabled || !(c->regs[0] & 1) ||
-        !psp2_oled_visible() || b[0x4c / 4] || b[0x40 / 4] != 0x10 ||
-        b[0x24 / 4] || b[0x28 / 4] ||
-        b[0xc0 / 4] != 0x10000 || b[0xc4 / 4] != 0x10000 ||
-        b[0xc8 / 4] || b[0xcc / 4] || !width || !height ||
-        width > 4096 || height > 4096) {
-        goto update;
+    memset(rgba, 0, PSP2_IFTU_BYTES);
+    if (b[0x4c / 4]) {
+        return true;
     }
-    supported = true;
-    width = MIN(width, 960);
-    height = MIN(height, 544);
-    for (y = 0; y < height; y++) {
+    if ((b[0x40 / 4] != 0x10 && !bgra) || b[0x24 / 4] || b[0x28 / 4] ||
+        b[0xc0 / 4] != 0x10000 || b[0xc4 / 4] != 0x10000 ||
+        b[0xc8 / 4] || b[0xcc / 4] || b[0x60 / 4] || b[0x64 / 4] ||
+        b[0x68 / 4] || b[0x6c / 4] || !width || !height ||
+        width > 4096 || height > 4096) {
+        return false;
+    }
+    width = MIN(width, PSP2_IFTU_WIDTH);
+    height = MIN(height, PSP2_IFTU_HEIGHT);
+    for (unsigned y = 0; y < height; y++) {
         hwaddr addr = (uint64_t)b[0] + y * stride;
         MemoryRegionSection sec = memory_region_find(get_system_memory(),
                                                      addr, width * 4);
+
         if (sec.mr && memory_region_is_ram(sec.mr) &&
             int128_get64(sec.size) >= width * 4) {
             const uint8_t *src = memory_region_get_ram_ptr(sec.mr) +
                                  sec.offset_within_region;
-            uint32_t *dst = (uint32_t *)(surface_data(surface) +
-                                        y * surface_stride(surface));
-            for (x = 0; x < width; x++) {
-                dst[x] = rgb_to_pixel32(src[x * 4], src[x * 4 + 1],
-                                       src[x * 4 + 2]);
+            uint8_t *dst = rgba + y * PSP2_IFTU_WIDTH * 4;
+
+            for (unsigned x = 0; x < width; x++) {
+                dst[x * 4] = src[x * 4 + (bgra ? 2 : 0)];
+                dst[x * 4 + 1] = src[x * 4 + 1];
+                dst[x * 4 + 2] = src[x * 4 + (bgra ? 0 : 2)];
+                dst[x * 4 + 3] = 255;
             }
-        }
-        if (!sec.mr || !memory_region_is_ram(sec.mr) ||
-            int128_get64(sec.size) < width * 4) {
+        } else {
             supported = false;
         }
         if (sec.mr) {
             memory_region_unref(sec.mr);
         }
     }
-update:
-    if (getenv("PSP2_IFTU_FRAME_DIR")) {
-        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        if (now >= c->capture_next_ns) {
-            c->capture_next_ns = now + 100000000;
-            g_autofree uint8_t *rgba = g_malloc(960 * 544 * 4);
-            for (y = 0; y < 544; y++) {
-                const uint32_t *row = (const uint32_t *)(surface_data(surface) +
-                                                       y * surface_stride(surface));
-                for (x = 0; x < 960; x++) {
-                    uint8_t *pixel = rgba + (y * 960 + x) * 4;
-                    pixel[0] = row[x] >> 16;
-                    pixel[1] = row[x] >> 8;
-                    pixel[2] = row[x];
-                    pixel[3] = 255;
+    return supported;
+}
+
+/*
+ * Display-0 output: plane a is the background and plane b is merged into it.
+ * ksceIftuSetMergeSetting sets control +0x04 bit 0 for any mode but 0x80 and writes
+ * the mode to the blending control +0x20; ksceIftuSetAlpha writes +0xa0 = 1 for alpha
+ * 0x100 (opaque), otherwise +0x8c = alpha.
+ *
+ * Mode 4 weights plane a by plane b's alpha: SceDisplay (0x81006f9c) gunzips its
+ * logo onto plane a and raises the alpha from 0 to 0xff, a step of 3 per vblank, with
+ * plane b blank, and the logo stays up after the ramp. Mode 2 is additive (psdevwiki
+ * IFTU Registers: blending control bit 1): SceAppMgr pairs it with an opaque plane b
+ * and keeps one plane blank, which adds black. SceShell's SGX surfaces are scanned out
+ * on plane b over a blank plane a, and SceInitialSetup's on plane a under SceShell's
+ * blanked plane b. What a live plane b adds in mode 4, how a sum of two framebuffers
+ * saturates, and the other modes are unknown, so those stay black and report false.
+ * Presentation never advances guest time or generates completion interrupts.
+ */
+static bool psp2_iftu_compose(const Psp2IftuState *s, uint8_t *rgba, uint8_t *layer)
+{
+    bool supported;
+
+    if (!s->dsi || !(s->ctl[0x00 / 4] & 1) || !s->oled) {
+        memset(rgba, 0, PSP2_IFTU_BYTES);
+        return false;
+    }
+    supported = psp2_iftu_plane_scanout(s->plane[0].live, rgba);
+    if (s->ctl[0x04 / 4] & 1) {
+        unsigned alpha = s->plane[1].opaque ? 256 : MIN(s->plane[1].alpha, 255);
+        bool blank_a = s->plane[0].live[0x4c / 4];
+        bool blank_b = s->plane[1].live[0x4c / 4];
+
+        supported &= psp2_iftu_plane_scanout(s->plane[1].live, layer);
+        switch (s->ctl[0x20 / 4]) {
+        case 2:
+            if (alpha != 256) {
+                memset(rgba, 0, PSP2_IFTU_BYTES);
+                return false;
+            }
+            /*
+             * With one plane blank the sum cannot overflow. With both live - a first boot
+             * leaves SceDisplay's logo buffer on plane a under SceInitialSetup's plane b -
+             * the sum is clamped; that the hardware saturates rather than wraps is assumed.
+             */
+            for (size_t n = 0; n < PSP2_IFTU_BYTES; n += 4) {
+                for (unsigned i = 0; i < 3; i++) {
+                    rgba[n + i] = MIN(rgba[n + i] + layer[n + i], 255);
                 }
             }
             break;
@@ -306,14 +400,26 @@ update:
         default:
             memset(rgba, 0, PSP2_IFTU_BYTES);
             return false;
-            g_autofree char *hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
-                                                                rgba, 960 * 544 * 4);
-            if (g_strcmp0(hash, c->capture_hash)) {
-                g_free(c->capture_hash);
-                c->capture_hash = g_strdup(hash);
-                psp2_dump_frame(getenv("PSP2_IFTU_FRAME_DIR"), "IFTU", rgba,
-                                960, 544, b[0], supported);
-            }
+        }
+    }
+    return supported;
+}
+
+static bool psp2_iftu_gfx_update(void *opaque)
+{
+    Psp2IftuCtl *c = opaque;
+    DisplaySurface *surface = qemu_console_surface(c->con);
+    Psp2IftuState state;
+
+    psp2_iftu_latch(c, &state);
+    psp2_iftu_compose(&state, c->frame, c->layer);
+    for (unsigned y = 0; y < PSP2_IFTU_HEIGHT; y++) {
+        const uint8_t *src = c->frame + y * PSP2_IFTU_WIDTH * 4;
+        uint32_t *dst = (uint32_t *)(surface_data(surface) +
+                                    y * surface_stride(surface));
+
+        for (unsigned x = 0; x < PSP2_IFTU_WIDTH; x++) {
+            dst[x] = rgb_to_pixel32(src[x * 4], src[x * 4 + 1], src[x * 4 + 2]);
         }
     }
     qemu_console_update_full(c->con);
@@ -323,6 +429,114 @@ update:
 static const GraphicHwOps psp2_iftu_gfx_ops = {
     .gfx_update = psp2_iftu_gfx_update,
 };
+
+/* Both planes' live banks as JSON; the addresses are left out of the change summary. */
+static char *psp2_iftu_describe(const Psp2IftuState *st, bool supported, bool addresses)
+{
+    GString *s = g_string_new(NULL);
+
+    g_string_append_printf(s, "{\"supported\":%s,\"dsi\":%d,\"oled\":%d,"
+                           "\"control\":{\"start\":%u,\"ctrl\":%u,\"select\":[%u,%u],"
+                           "\"merge\":%u},\"planes\":[",
+                           supported ? "true" : "false", st->dsi,
+                           st->oled, st->ctl[0x00 / 4], st->ctl[0x04 / 4],
+                           st->ctl[0x10 / 4], st->ctl[0x18 / 4], st->ctl[0x20 / 4]);
+    for (unsigned i = 0; i < 2; i++) {
+        const uint32_t *b = st->plane[i].live;
+
+        g_string_append_printf(s, "%s{\"bank\":%u,", i ? "," : "", st->plane[i].bank);
+        if (addresses) {
+            g_string_append_printf(s, "\"paddr\":[%u,%u,%u],", b[0x00 / 4],
+                                   b[0x04 / 4], b[0x08 / 4]);
+        }
+        g_string_append_printf(s, "\"format\":%u,\"size\":[%u,%u],\"blank\":%u,"
+                               "\"leftover\":[%u,%u],\"unk20\":%u,\"src\":[%u,%u,%u,%u],"
+                               "\"dst\":[%u,%u,%u,%u],\"padding\":[%u,%u,%u,%u],"
+                               "\"output\":[%u,%u,%u],\"alpha\":%u,\"opaque\":%u,"
+                               "\"period\":%u}",
+                               b[0x40 / 4], b[0x44 / 4], b[0x48 / 4], b[0x4c / 4],
+                               b[0x54 / 4], b[0x58 / 4], b[0x20 / 4],
+                               b[0x24 / 4], b[0x28 / 4], b[0xc0 / 4], b[0xc4 / 4],
+                               b[0xc8 / 4], b[0xcc / 4], b[0xd0 / 4], b[0xd4 / 4],
+                               b[0x60 / 4], b[0x64 / 4], b[0x68 / 4], b[0x6c / 4],
+                               b[0xa0 / 4], b[0xa4 / 4], b[0xa8 / 4],
+                               st->plane[i].alpha, st->plane[i].opaque,
+                               st->plane[i].period);
+    }
+    g_string_append(s, "]}");
+    return g_string_free(s, false);
+}
+
+/*
+ * Record the composed display-0 output on the guest clock: at most once per sampling
+ * period, and only when the pixels changed. The capture tool repeats the last frame.
+ */
+static void *psp2_iftu_record_thread(void *opaque)
+{
+    Psp2IftuRecorder *r = opaque;
+    Psp2IftuState state;
+
+    /* The plane scans look guest RAM up in memory maps that RCU frees. */
+    rcu_register_thread();
+    for (;;) {
+        g_autofree char *summary = NULL;
+        g_autofree char *meta = NULL;
+        int64_t now;
+        bool supported;
+
+        qemu_mutex_lock(&r->lock);
+        while (!r->pending) {
+            qemu_cond_wait(&r->cond, &r->lock);
+        }
+        state = r->state;
+        now = r->pending_ns;
+        r->pending = false;
+        qemu_mutex_unlock(&r->lock);
+
+        supported = psp2_iftu_compose(&state, r->frame, r->layer);
+        summary = psp2_iftu_describe(&state, supported, false);
+        meta = psp2_iftu_describe(&state, supported, true);
+        if (g_strcmp0(summary, r->scanout)) {
+            g_free(r->scanout);
+            r->scanout = g_steal_pointer(&summary);
+        }
+        if (r->have_recorded && !memcmp(r->frame, r->recorded, PSP2_IFTU_BYTES)) {
+            continue;
+        }
+        memcpy(r->recorded, r->frame, PSP2_IFTU_BYTES);
+        r->have_recorded = true;
+        psp2_frame_stream_write(PSP2_FRAME_DISPLAY, now, r->frame, PSP2_IFTU_WIDTH,
+                                PSP2_IFTU_HEIGHT, state.plane[0].live[0], supported, meta);
+    }
+    return NULL;
+}
+
+static void psp2_iftu_record(Psp2IftuCtl *c, bool force)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    Psp2IftuRecorder *r = c->recorder;
+
+    if ((!force && now < c->sample_next_ns) || !psp2_frame_stream_enabled()) {
+        return;
+    }
+    c->sample_next_ns = now + psp2_iftu_sample_ns;
+    if (!r) {
+        r = c->recorder = g_new0(Psp2IftuRecorder, 1);
+        r->frame = g_malloc0(PSP2_IFTU_BYTES);
+        r->layer = g_malloc0(PSP2_IFTU_BYTES);
+        r->recorded = g_malloc0(PSP2_IFTU_BYTES);
+        qemu_mutex_init(&r->lock);
+        qemu_cond_init(&r->cond);
+        qemu_thread_create(&r->thread, "psp2.display", psp2_iftu_record_thread, r,
+                           QEMU_THREAD_DETACHED);
+    }
+    qemu_mutex_lock(&r->lock);
+    psp2_iftu_latch(c, &r->state);
+    r->pending_ns = now;
+    r->pending = true;
+    qemu_cond_signal(&r->cond);
+    qemu_mutex_unlock(&r->lock);
+}
 
 static void psp2_iftu_plane_update_irq(Psp2IftuPlane *p)
 {
@@ -334,21 +548,26 @@ static void psp2_iftu_vsync(int unit)
 {
     Psp2IftuCtl *ctl = psp2_iftu_ctl[unit];
 
-    for (c = 0; c < 2; c++) {
-        Psp2IftuCtl *ctl = psp2_iftu_ctl[c];
-        if (!ctl || !ctl->regs[0]) {
-            continue;
-        }
-        for (i = 0; i < 2; i++) {
-            Psp2IftuPlane *p = ctl->plane[i];
-            p->live_bank = ctl->regs[(i ? 0x18 : 0x10) / 4] & 1;
-            p->status |= 0x108;
-            psp2_iftu_plane_update_irq(p);
-        }
-        if (c == 0 && getenv("PSP2_IFTU_FRAME_DIR") &&
-            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= ctl->capture_next_ns) {
-            psp2_iftu_gfx_update(ctl);
-        }
+    if (!ctl || !ctl->regs[0]) {
+        return;
+    }
+    for (int plane = 0; plane < 2; plane++) {
+        Psp2IftuPlane *p = ctl->plane[plane];
+
+        p->live_bank = ctl->regs[(plane ? 0x18 : 0x10) / 4] & 1;
+        p->status |= 0x108;
+        psp2_iftu_plane_update_irq(p);
+    }
+    if (unit == 0) {
+        psp2_iftu_record(ctl, false);
+    }
+}
+
+/* The panel link stopped: no further vsyncs will sample the now-black output. */
+static void psp2_iftu_display_off(void)
+{
+    if (psp2_iftu_ctl[0]) {
+        psp2_iftu_record(psp2_iftu_ctl[0], true);
     }
 }
 
@@ -435,8 +654,7 @@ static const VMStateDescription vmstate_psp2_iftu_ctl = {
 static void psp2_iftu_reset(void *opaque)
 {
     Psp2IftuCtl *c = opaque;
-    c->capture_next_ns = 0;
-    g_clear_pointer(&c->capture_hash, g_free);
+    c->sample_next_ns = 0;
     memset(c->regs, 0, sizeof(c->regs));
     for (unsigned i = 0; i < 2; i++) {
         Psp2IftuPlane *p = c->plane[i];
@@ -452,6 +670,7 @@ static void psp2_add_iftu(MemoryRegion *sysmem, int unit, hwaddr base, qemu_irq 
     char name[24];
     int i;
 
+    c->unit = unit;
     for (i = 0; i < 2; i++) {
         Psp2IftuPlane *p = g_new0(Psp2IftuPlane, 1);
         p->irq = i ? irq_b : irq_a;
@@ -469,8 +688,10 @@ static void psp2_add_iftu(MemoryRegion *sysmem, int unit, hwaddr base, qemu_irq 
     psp2_iftu_ctl[unit] = c;
     qemu_register_reset(psp2_iftu_reset, c);
     if (unit == 0) {
+        c->frame = g_malloc0(PSP2_IFTU_BYTES);
+        c->layer = g_malloc0(PSP2_IFTU_BYTES);
         c->con = qemu_graphic_console_create(NULL, 0, &psp2_iftu_gfx_ops, c);
-        qemu_console_resize(c->con, 960, 544);
+        qemu_console_resize(c->con, PSP2_IFTU_WIDTH, PSP2_IFTU_HEIGHT);
     }
     vmstate_register(NULL, unit, &vmstate_psp2_iftu_ctl, c);
 }
@@ -561,6 +782,7 @@ static void psp2_add_iftu2(MemoryRegion *sysmem, qemu_irq irq)
 
 void psp2_add_display(MemoryRegion *sysmem, qemu_irq *pic)
 {
+    psp2_iftu_sample_ns = NANOSECONDS_PER_SECOND / psp2_frame_stream_fps;
     psp2_add_iftu(sysmem, 0, 0xE5020000, PSP2_IRQ(pic, 204), PSP2_IRQ(pic, 205));
     psp2_add_iftu(sysmem, 1, 0xE5030000, PSP2_IRQ(pic, 206), PSP2_IRQ(pic, 207));
     psp2_add_iftu2(sysmem, PSP2_IRQ(pic, 255));
