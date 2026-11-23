@@ -148,9 +148,7 @@ bool sgx_region_init(Psp2Sgx *s)
         for (unsigned offset = 0, n = 0; offset < bytes; n++) {
             unsigned length = MIN(4096 - ((base + offset) & 4095), bytes - offset);
 
-            if (address_space_write(&address_space_memory, pages[core][n],
-                                    MEMTXATTRS_UNSPECIFIED, headers + offset,
-                                    length) != MEMTX_OK) {
+            if (!sgx_phys_write(pages[core][n], headers + offset, length)) {
                 qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: region init: core %u write "
                               "failed at +0x%x\n", core, offset);
                 goto out;
@@ -623,8 +621,9 @@ static bool sgx_host_vertices(Psp2Sgx *s)
             return sgx_host_vertices_failed(s, task, code, err);
         }
     }
-    const unsigned draw = s->ta_draw_count;
-    const uint64_t words = s->ta_draw_words + SGX_DRAW_STATE +
+    SgxScene *scene = &s->scene[s->ta_scene];
+    const unsigned draw = scene->draw_count;
+    const uint64_t words = scene->draw_words + SGX_DRAW_STATE +
                            (uint64_t)s->ta_vertex_count * SGX_DRAW_VERTEX;
 
     QEMU_BUILD_BUG_ON(sizeof(SgxVertexOutput) != SGX_DRAW_VERTEX * 4);
@@ -636,27 +635,23 @@ static bool sgx_host_vertices(Psp2Sgx *s)
                       s->ta_vertex_count, s->ta_draw_state_count, draw, words);
         return false;
     }
-    if (draw == s->ta_draw_capacity) {
-        s->ta_draw_capacity = MAX(draw * 2, 16);
-        s->ta_draw_offset = g_renew(uint32_t, s->ta_draw_offset, s->ta_draw_capacity);
-        s->ta_draw_vertices = g_renew(uint32_t, s->ta_draw_vertices, s->ta_draw_capacity);
-        s->ta_draw_primitive = g_renew(uint32_t, s->ta_draw_primitive, s->ta_draw_capacity);
+    if (draw == scene->draw_capacity) {
+        scene->draw_capacity = MAX(draw * 2, 16);
+        scene->offset = g_renew(uint32_t, scene->offset, scene->draw_capacity);
+        scene->vertices = g_renew(uint32_t, scene->vertices, scene->draw_capacity);
+        scene->primitive = g_renew(uint32_t, scene->primitive, scene->draw_capacity);
     }
-    if (words > s->ta_draw_word_capacity) {
-        s->ta_draw_word_capacity = MIN(MAX(words, (uint64_t)s->ta_draw_word_capacity * 2),
-                                       SGX_MAX_DRAW_WORDS);
-        s->ta_draw = g_renew(uint32_t, s->ta_draw, s->ta_draw_word_capacity);
+    if (words > scene->word_capacity) {
+        scene->word_capacity = MIN(MAX(words, (uint64_t)scene->word_capacity * 2),
+                                   SGX_MAX_DRAW_WORDS);
+        scene->draw = g_renew(uint32_t, scene->draw, scene->word_capacity);
     }
-    s->ta_draw_offset[draw] = s->ta_draw_words;
-    s->ta_draw_vertices[draw] = s->ta_vertex_count;
-    s->ta_draw_primitive[draw] = s->ta_primitive;
-    memcpy(sgx_draw_state(s, draw), s->ta_draw_state, SGX_DRAW_STATE * 4);
-    for (unsigned n = 0; n < s->ta_vertex_count; n++) {
-        memcpy(s->ta_clip + n * 4, positions[n].position, 16);
-        memcpy(sgx_draw_vertex(s, draw, n), &positions[n], sizeof(positions[n]));
-    }
-    s->ta_draw_words = words;
-    s->ta_draw_count++;
+    scene->offset[draw] = scene->draw_words;
+    scene->vertices[draw] = s->ta_vertex_count;
+    scene->primitive[draw] = s->ta_primitive;
+    memcpy(sgx_draw_state(scene, draw), s->ta_draw_state, SGX_DRAW_STATE * 4);
+    scene->draw_words = words;
+    scene->draw_count++;
     if (!device) {
         sgx_vertex_store(s, s->ta_scene, draw, positions, s->ta_vertex_count);
         return true;
@@ -743,16 +738,18 @@ static bool sgx_scene_regions(Psp2Sgx *s, uint32_t control)
 static bool scene_reject(Psp2Sgx *s, unsigned draw, unsigned vertex, const char *reason)
 {
     if (s->state_trace) {
+        const SgxScene *scene = &s->scene[s->ta_scene];
+
         fprintf(stderr, "SGX scene allocation rejected reason=%s draw=%u", reason, draw);
-        if (draw < s->ta_draw_count && vertex < s->ta_draw_vertices[draw]) {
+        if (draw < scene->draw_count && vertex < scene->vertices[draw]) {
             float clip[4];
 
-            memcpy(clip, sgx_draw_vertex(s, draw, vertex), sizeof(clip));
+            memcpy(clip, sgx_draw_vertex(scene, draw, vertex), sizeof(clip));
             fprintf(stderr, " vertex=%u clip=%.9g/%.9g/%.9g/%.9g", vertex, clip[0], clip[1],
                     clip[2], clip[3]);
         }
-        for (unsigned n = 0; draw < s->ta_draw_count && n < SGX_DRAW_STATE; n++) {
-            fprintf(stderr, "%s%08x", n ? "/" : " state=", sgx_draw_state(s, draw)[n]);
+        for (unsigned n = 0; draw < scene->draw_count && n < SGX_DRAW_STATE; n++) {
+            fprintf(stderr, "%s%08x", n ? "/" : " state=", sgx_draw_state(scene, draw)[n]);
         }
         fprintf(stderr, "\n");
     }
@@ -760,9 +757,9 @@ static bool scene_reject(Psp2Sgx *s, unsigned draw, unsigned vertex, const char 
 }
 
 /* A native record's format word follows its ISP words and, when textured, TC0's UVs. */
-static unsigned sgx_scene_format(Psp2Sgx *s, unsigned draw)
+static unsigned sgx_scene_format(const SgxScene *scene, unsigned draw)
 {
-    return 12 + (sgx_draw_state(s, draw)[19] == 0x06001000 ? 32 : 0);
+    return 12 + (sgx_draw_state(scene, draw)[19] == 0x06001000 ? 32 : 0);
 }
 
 /*
@@ -783,18 +780,18 @@ typedef struct SgxSceneLayout {
     uint32_t *record, *block;               /* each draw's record and primitive block */
 } SgxSceneLayout;
 
-static bool sgx_scene_layout(Psp2Sgx *s, SgxSceneLayout *l)
+static bool sgx_scene_layout(const SgxScene *scene, SgxSceneLayout *l)
 {
-    const unsigned control = sgx_scene_control(s);
+    const unsigned control = sgx_scene_control(scene);
     unsigned record_page = 0, record = 0, record_end = control;
     unsigned stream_page = 0, stream = control + 4;
 
     l->pages = 1;
     l->links = 0;
     memset(l->used, 0, sizeof(l->used));
-    for (unsigned draw = 0; draw < s->ta_draw_count; draw++) {
+    for (unsigned draw = 0; draw < scene->draw_count; draw++) {
         /* The format words, then four positions of x, y and depth. */
-        const unsigned length = sgx_scene_format(s, draw) + 8 + 4 * 8;
+        const unsigned length = sgx_scene_format(scene, draw) + 8 + 4 * 8;
 
         if (record + length > record_end) {
             if (l->pages == SGX_SCENE_PAGES) {
@@ -833,26 +830,27 @@ static uint32_t sgx_scene_address(const uint32_t *pages, unsigned offset)
 
 static bool sgx_scene_allocate(Psp2Sgx *s)
 {
+    SgxScene *scene = &s->scene[s->ta_scene];
     uint32_t status = s->regs[0x700 / 4], tail = status >> 16;
     uint32_t table = s->regs[0x618 / 4] & ~15u;
     uint32_t base = s->regs[0xc90 / 4] & 0xfff00000;
     /* The pages taken, then the new free head and its successor. */
-    uint32_t page[SGX_SCENE_PAGES + 2], link[SGX_SCENE_PAGES + 1];
+    uint32_t page[SGX_SCENE_PAGES + 2], link[SGX_SCENE_PAGES + 1] = { 0 };
     hwaddr pa[SGX_SCENE_PAGES], link_pa[SGX_SCENE_PAGES + 1];
-    const unsigned control = sgx_scene_control(s);
-    bool drawless = !s->ta_draw_count && !s->ta_clip_count;
-    g_autofree uint32_t *record = g_new(uint32_t, s->ta_draw_count);
-    g_autofree uint32_t *block = g_new(uint32_t, s->ta_draw_count);
+    const unsigned control = sgx_scene_control(scene);
+    bool drawless = !scene->draw_count && !s->ta_clip_count;
+    g_autofree uint32_t *record = g_new(uint32_t, scene->draw_count);
+    g_autofree uint32_t *block = g_new(uint32_t, scene->draw_count);
     g_autofree uint8_t *payload = NULL;
     SgxSceneLayout l = { .record = record, .block = block };
     uint8_t word[4];
 
-    if (s->scene_owned || (!drawless && s->ta_clip_count < 3) ||
-        (!drawless && !s->ta_draw_count) ||
-        s->ta_draw_count > SGX_MAX_DRAWS || table > 0xfffc0000) {
+    if (scene->owned || (!drawless && !s->ta_clip_count) ||
+        (!drawless && !scene->draw_count) ||
+        scene->draw_count > SGX_MAX_DRAWS || table > 0xfffc0000) {
         return scene_reject(s, 0, UINT_MAX, "entry state");
     }
-    if (!sgx_scene_layout(s, &l)) {
+    if (!sgx_scene_layout(scene, &l)) {
         return scene_reject(s, 0, UINT_MAX, "scene pages");
     }
     if ((s->regs[0x724 / 4] & 65535) + l.pages > 65535 ||
@@ -862,9 +860,9 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
         return scene_reject(s, 0, UINT_MAX, "entry state");
     }
     payload = g_malloc0(l.pages * 4096);
-    for (unsigned draw = 0; draw < s->ta_draw_count; draw++) {
-        const uint32_t *state = sgx_draw_state(s, draw);
-        unsigned vertices = s->ta_draw_vertices[draw];
+    for (unsigned draw = 0; draw < scene->draw_count; draw++) {
+        const uint32_t *state = sgx_draw_state(scene, draw);
+        unsigned vertices = scene->vertices[draw];
         /* The parameter record carries TC0's UVs for this vertex format only. */
         bool textured = state[19] == 0x06001000;
         SgxVertexLayout layout;
@@ -872,15 +870,19 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
         bool layout_ok = sgx_vertex_layout(state[19], state[22], &layout, &err);
         uint32_t texcoords = 0;
         float wclamp;
-        unsigned offset = record[draw], format = offset + sgx_scene_format(s, draw);
+        unsigned offset = record[draw], format = offset + sgx_scene_format(scene, draw);
         unsigned position_offset = format + 8;
         float viewport[6], common_w;
 
         for (unsigned n = 0; layout_ok && n < SGX_TEXCOORDS; n++) {
             texcoords |= (layout.texcoord[n] >= 0) << n;
         }
-        if (vertices < 3 || vertices > SGX_MAX_VERTICES ||
-            (s->ta_draw_primitive[draw] != 0 && s->ta_draw_primitive[draw] != 3) ||
+        const unsigned primitive = scene->primitive[draw];
+        /* VDM lines and points, which the host raster widens into triangles. */
+        const bool widened = primitive == 1 || primitive == 2;
+
+        if (vertices < (primitive == 2 ? 1 : primitive == 1 ? 2 : 3) ||
+            vertices > SGX_MAX_VERTICES || primitive > 4 ||
             state[0] != 0xdfff ||
             /*
              * The ISPA words. The front word sets BPRES and an opaque or
@@ -932,14 +934,14 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
                 }
                 fprintf(stderr, "SGX scene material rejected draw=%u vertices=%u "
                         "primitive=%u state=%s%s%s\n",
-                        draw, vertices, s->ta_draw_primitive[draw], words->str,
+                        draw, vertices, scene->primitive[draw], words->str,
                         err ? " layout: " : "", err ? error_get_pretty(err) : "");
             }
             error_free(err);
             return false;
         }
         memcpy(viewport, state + 12, sizeof(viewport));
-        memcpy(&common_w, sgx_draw_vertex(s, draw, 0) + 3, 4);
+        memcpy(&common_w, sgx_draw_vertex(scene, draw, 0) + 3, 4);
         memcpy(&wclamp, state + 20, 4);
         if (!(state[21] & 0x8000)) {
             wclamp = 0;
@@ -955,7 +957,7 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
         stl_le_p(payload + format, textured ? 2 : 0);
         if (textured) {
             for (unsigned n = 0; n < MIN(vertices, 4); n++) {
-                const uint32_t *outputs = sgx_draw_vertex(s, draw, n) + 4;
+                const uint32_t *outputs = sgx_draw_vertex(scene, draw, n) + 4;
 
                 for (unsigned k = 0; k < 2; k++) {
                     float uv;
@@ -970,7 +972,7 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
         for (unsigned n = 0; n < vertices; n++) {
             float clip[4], depth;
             uint32_t xy[2];
-            memcpy(clip, sgx_draw_vertex(s, draw, n), sizeof(clip));
+            memcpy(clip, sgx_draw_vertex(scene, draw, n), sizeof(clip));
             if (!isfinite(clip[3])) {
                 return scene_reject(s, draw, n, "clip W");
             }
@@ -1064,8 +1066,9 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
         }
     }
     stl_le_p(payload + control, 0x80000000);
-    for (unsigned draw = 0; draw < s->ta_draw_count; draw++) {
-        const uint32_t format = sgx_scene_address(page, record[draw]) + sgx_scene_format(s, draw);
+    for (unsigned draw = 0; draw < scene->draw_count; draw++) {
+        const uint32_t format = sgx_scene_address(page, record[draw]) +
+                                sgx_scene_format(scene, draw);
 
         stl_le_p(payload + block[draw], 0x4688ffff);
         stl_le_p(payload + block[draw] + 4, 0x0c000000 | (format >> 2));
@@ -1075,42 +1078,34 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
     }
     stl_le_p(payload + l.terminate, 0xc0000000);
     for (unsigned n = 0; n < l.pages; n++) {
-        if (address_space_write(&address_space_memory, pa[n], MEMTXATTRS_UNSPECIFIED,
-                                payload + n * 4096, l.used[n]) != MEMTX_OK) {
+        if (!sgx_phys_write(pa[n], payload + n * 4096, l.used[n])) {
             return scene_reject(s, 0, UINT_MAX, "scene payload write");
         }
     }
     /* Detach the taken pages; the new head has no previous page. */
     for (unsigned n = 0; n <= l.pages; n++) {
         stl_le_p(word, n < l.pages ? 0xffffffff : link[n] | 0xffff0000);
-        if (address_space_write(&address_space_memory, link_pa[n], MEMTXATTRS_UNSPECIFIED,
-                                word, 4) != MEMTX_OK) {
+        if (!sgx_phys_write(link_pa[n], word, 4)) {
             /* Restore the links if a physical transaction failed. */
             for (unsigned k = 0; k <= n; k++) {
                 stl_le_p(word, link[k]);
-                address_space_write(&address_space_memory, link_pa[k], MEMTXATTRS_UNSPECIFIED,
-                                    word, 4);
+                sgx_phys_write(link_pa[k], word, 4);
             }
             return false;
         }
     }
     s->regs[0x700 / 4] = (status & 0xffff0000) | page[l.pages];
-    /* When 3D already has this same global pool latched, TA allocation also
-     * removes its free head. Firmware reuses the pool for subsequent scenes
-     * without issuing another 3D LOAD task. Do not touch a different pool. */
-    if ((s->regs[0x600 / 4] & ~15u) == table && s->regs[0x70c / 4] == status) {
+    /* A 3D list in the same parameter buffer is this list (sgx_dpm_lists_shared). */
+    if (sgx_dpm_lists_shared(s, 0)) {
         s->regs[0x70c / 4] = s->regs[0x700 / 4];
     }
     s->regs[0x724 / 4] += l.pages * 0x10001;
     s->regs[0x72c / 4] += l.pages * 0x10001;
-    s->scene_owned = 1;
-    s->scene_page_count = l.pages;
-    memcpy(s->scene_pages, page, l.pages * sizeof(page[0]));
-    s->scene_context = (s->regs[0x630 / 4] >> 2) & 1;
-    s->scene_directory = s->ta_directory;
-    TRACE(s, "SGX scene owns pages=%u first=%04x context=%u va=%08x free_head=%04x; "
-          "region publication pending\n", l.pages, page[0], s->scene_context,
-          base + page[0] * 4096, page[l.pages]);
+    scene->owned = 1;
+    scene->page_count = l.pages;
+    memcpy(scene->pages, page, l.pages * sizeof(page[0]));
+    scene->context = (s->regs[0x630 / 4] >> 2) & 1;
+    scene->directory = s->ta_directory;
     if (!sgx_scene_regions(s, page[0] * 4096 + control)) {
         return scene_reject(s, 0, UINT_MAX, "region publication");
     }
@@ -1129,6 +1124,7 @@ void sgx_ta_tick(Psp2Sgx *s)
     s->ta_failed = false;
     EVENTLOG(s, "TA tick pc=%08x", s->ta_pc);
     for (unsigned n = 0; n < 256; n++) {
+        sgx_yield(s);
         if (!sgx_vread(s, s->ta_pc, 4, &head, "TA stream")) {
             failure = "stream read";
             break;
@@ -1139,7 +1135,7 @@ void sgx_ta_tick(Psp2Sgx *s)
         }
         if ((head >> 30) == 2) {
             /* Retained draws are bounded; never drop geometry a stream still holds. */
-            if (s->ta_draw_count == SGX_MAX_DRAWS) {
+            if (s->scene[s->ta_scene].draw_count == SGX_MAX_DRAWS) {
                 failure = "draw capacity";
                 break;
             }
@@ -1167,9 +1163,7 @@ void sgx_ta_tick(Psp2Sgx *s)
                 break;
             }
             s->ta_status = 4;
-            TRACE(s, "SGX TA scene ready vertices=%u draws=%u; DPM completion pending\n",
-                  s->ta_clip_count, s->ta_draw_count);
-            if (s->scene_owned &&
+            if (s->scene[s->ta_scene].owned &&
                 (s->regs[0x4a58 / 4] & 0x2000) &&
                 s->pds_count < SGX_MAX_PDS) {
                 /* Geometry, native records and all region references have
@@ -1183,7 +1177,7 @@ void sgx_ta_tick(Psp2Sgx *s)
                 s->regs[(0x4000 + SGX_EVENT_STATUS) / 4] |= 0x2000;
                 sgx_queue_pds(s, s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_EXEC) / 4] & ~15u,
                               s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_DATA) / 4] & 31,
-                              0x10, 0, 1);
+                              0x10, 0, 1, sgx_event_sideband(s, SGX_CORE_BANK(0)));
                 sgx_update_irq(s);
                 TRACE(s, "SGX experimental native scene TA finished; page retained for ISP\n");
             }
@@ -1218,13 +1212,6 @@ void sgx_ta_tick(Psp2Sgx *s)
     s->ta_status = 3;
     /* The stream stopped, so the draws these jobs were filling in go nowhere. */
     sgx_vertex_discard(s);
-    if (s->state_trace) {
-        fprintf(stderr, "SGX TA failed reason=%s pc=%08x head=%08x info=%08x "
-                "directory=%08x draws=%u clips=%u state=%u failed=%u\n",
-                failure, s->ta_pc, head, info, s->ta_directory,
-                s->ta_draw_count, s->ta_clip_count, s->ta_state_count,
-                s->ta_failed);
-    }
 done:
     s->ta_executing = false;
 }
@@ -1244,7 +1231,8 @@ static bool sgx_pixel_event(Psp2Sgx *s, unsigned tx, unsigned ty, bool eor)
      */
     const unsigned owner = (tx & 1) | ((ty & 1) << 1);
     bool ok = sgx_run_pds(s, s->regs[0xa5c / 4] & ~15u, s->regs[0xa60 / 4] & 31,
-                          tx | (ty << 9), 0, 0, 0, !eor, eor, NULL, NULL);
+                          tx | (ty << 9), 0, 0, owner + 1, SGX_PDSSB3_DM_PIXEL,
+                          !eor, eor, NULL, NULL);
     for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
         SgxThread *t = &s->thread[n];
         if (t->id > first) {
@@ -1258,7 +1246,7 @@ static bool sgx_pixel_event(Psp2Sgx *s, unsigned tx, unsigned ty, bool eor)
                             tx, ty, eor, t->id, t->cbase, t->pc, t->lnk,
                             t->active, s->ta_failed, s->pbe_pending);
                 }
-                t->active = 0;
+                sgx_thread_end(s, t);
                 ok = false;
             }
         }
@@ -1363,18 +1351,25 @@ static SgxRenderProgressResult sgx_tile_pass_progress(void *opaque)
     return sgx_tile_pass_tile(p) ? SGX_PROGRESS_WORKED : SGX_PROGRESS_IDLE;
 }
 
-static bool sgx_scene_reclaim(Psp2Sgx *s, const char **failure)
+static bool sgx_scene_reclaim(Psp2Sgx *s, SgxScene *scene, const char **failure)
 {
     uint32_t table = s->regs[0x600 / 4] & ~15u;
     uint32_t status = s->regs[0x70c / 4], head = status & 65535;
-    const uint32_t *pages = s->scene_pages;
-    const uint32_t count = s->scene_page_count;
+    const uint32_t *pages = scene->pages;
+    const uint32_t count = scene->page_count;
     uint32_t link = 0, owned = 0;
     hwaddr pa;
 
+    /*
+     * DPM_STATE_CONTEXT_ID's ALLOC and DALLOC bits select the DPM state slots the TA allocates
+     * from and the 3D deallocates into; they do not name a scene. The microkernel can load a
+     * scene's pool for 3D into the other slot than the TA allocated it from: it wrote 0x4 (ALLOC
+     * 1, DALLOC 0) at A 0x0fc0 and loaded the 3D free list of a scene the TA had allocated with
+     * ALLOC 1. The pool and page link checks below tie the scene
+     * to the loaded list instead.
+     */
     *failure = "3D context";
-    if ((s->regs[0x63c / 4] & 3) != 3 ||
-        ((s->regs[0x630 / 4] >> 1) & 1) != s->scene_context) {
+    if ((s->regs[0x63c / 4] & 3) != 3) {
         return false;
     }
     /*
@@ -1427,18 +1422,15 @@ static bool sgx_scene_reclaim(Psp2Sgx *s, const char **failure)
                     "3D free head")) {
         return false;
     }
-    /*
-     * A TA list that is this pool at the same state follows, as allocation keeps
-     * a shared 3D list in step; another context's TA list is untouched.
-     */
-    if ((s->regs[0x618 / 4] & ~15u) == table && s->regs[0x700 / 4] == status) {
+    /* A TA list in the same parameter buffer is this list (sgx_dpm_lists_shared). */
+    if (sgx_dpm_lists_shared(s, 0)) {
         s->regs[0x700 / 4] = (status & 0xffff0000) | pages[0];
     }
     s->regs[0x70c / 4] = (status & 0xffff0000) | pages[0];
     s->regs[0x724 / 4] -= count * 0x10001;
     s->regs[0x72c / 4] -= count * 0x10001;
     TRACE(s, "SGX experimental 3D released pages=%u free_head=%04x\n", count, pages[0]);
-    s->scene_owned = 0;
+    scene->owned = 0;
     return true;
 }
 
@@ -1470,11 +1462,7 @@ static bool sgx_frame_io(const hwaddr *pages, unsigned origin, unsigned offset,
     while (length) {
         unsigned pos = origin + offset, count = MIN(length, 4096 - (pos & 4095));
         hwaddr pa = pages[pos / 4096] + (pos & 4095);
-        MemTxResult result = write ?
-            address_space_write(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, data, count) :
-            address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, data, count);
-
-        if (result != MEMTX_OK) {
+        if (!(write ? sgx_phys_write(pa, data, count) : sgx_phys_read(pa, data, count))) {
             return false;
         }
         offset += count;
@@ -1511,11 +1499,12 @@ void sgx_isp_tick(Psp2Sgx *s)
      */
     const unsigned partitions = 4;
     unsigned tile = 32, samples = 1, sideband = 4;
-    uint32_t saved_dir = s->ta_directory, saved_sa[SGX_NREG];
-    uint32_t packet[6], scissor[4] = { 0 }, regions[SGX_NCORES], word;
+    SgxTaContext ta;            /* the TA's execution context while the ISP borrows it */
+    uint32_t packet[6], scissor[4] = { 0 }, regions[SGX_NCORES], word = 0;
     g_autofree uint32_t *record = NULL;
     g_autofree uint32_t *block = NULL;
     SgxSceneLayout scene = { 0 };
+    SgxScene *retained = NULL;
     uint32_t directory = (s->regs[SGX_BIF_BANK0 / 4] >> 12) & 15;
     uint32_t base = s->regs[0xcac / 4] & 0xfff00000, framebuffer, format, zls;
     unsigned zloads = 0;
@@ -1527,14 +1516,12 @@ void sgx_isp_tick(Psp2Sgx *s)
     g_autofree hwaddr *frame_pages = NULL;
     Error *err = NULL;
     const char *failure = "entry state";
-    bool saved_executing = s->ta_executing, saved_failed = s->ta_failed;
 
     if (s->isp_status != 1) {
         return;
     }
     s->isp_status = 2;
-    if (!s->renderer || directory > 7 || !s->scene_owned || s->pbe_pending ||
-        s->ta_draw_count > SGX_MAX_DRAWS) {
+    if (!s->renderer || directory > 7 || !sgx_scenes_owned(s) || s->pbe_pending) {
         /*
          * Leaving here keeps isp_status at 2, so every later kick is refused and
          * the GPU goes quiet with no completion. Say which condition did it: the
@@ -1542,12 +1529,12 @@ void sgx_isp_tick(Psp2Sgx *s)
          */
         return;
     }
-    memcpy(saved_sa, s->ta_sa, sizeof(saved_sa));
-    s->ta_executing = true;
-    s->ta_failed = false;
-    s->ta_directory = s->regs[(directory ? SGX_BIF_DIR_LIST_BASE1 + (directory - 1) * 4 :
-                              SGX_BIF_DIR_LIST_BASE0) / 4];
-    memset(s->ta_sa, 0, sizeof(s->ta_sa));
+    ta = (SgxTaContext){
+        .executing = true,
+        .directory = s->regs[(directory ? SGX_BIF_DIR_LIST_BASE1 + (directory - 1) * 4 :
+                              SGX_BIF_DIR_LIST_BASE0) / 4],
+    };
+    sgx_ta_context_swap(s, &ta);
     if (!sgx_pixel_event(s, 0, 0, false)) {
         failure = "first pixel event";
         goto done;
@@ -1566,6 +1553,24 @@ void sgx_isp_tick(Psp2Sgx *s)
     bpp = format == SGX_PBE_F16F16F16F16_RGBA ? 8 : 4;
     if (!sgx_isp_regions(s, &l, regions)) {
         failure = "region layout";
+        goto done;
+    }
+    /*
+     * An on-screen region header's second word points to the control stream
+     * to render (sgx_scene_regions), which names one of the waiting scenes.
+     */
+    failure = "retained scene";
+    if (!sgx_vread(s, regions[0] + sgx_region_index(&l, 0, 0) * 12 + 4, 4, &word,
+                   "ISP control")) {
+        goto done;
+    }
+    for (unsigned n = 0; n < SGX_MAX_SCENES && !retained; n++) {
+        if (s->scene[n].owned &&
+            word == s->scene[n].pages[0] * 4096 + sgx_scene_control(&s->scene[n])) {
+            retained = &s->scene[n];
+        }
+    }
+    if (!retained) {
         goto done;
     }
     if (l.samples_x > 1 || l.samples_y > 1) {
@@ -1651,29 +1656,42 @@ void sgx_isp_tick(Psp2Sgx *s)
         goto done;
     }
     /* The control stream must still hold what the TA wrote for the retained draws. */
-    record = g_new(uint32_t, s->ta_draw_count);
-    block = g_new(uint32_t, s->ta_draw_count);
+    record = g_new(uint32_t, retained->draw_count);
+    block = g_new(uint32_t, retained->draw_count);
     scene.record = record;
     scene.block = block;
-    failure = "control stream";
-    if (!sgx_scene_layout(s, &scene) || scene.pages != s->scene_page_count ||
-        !sgx_vread(s, base + s->scene_pages[0] * 4096 + sgx_scene_control(s), 4, &word,
-                   "ISP PIM") || word != 0x80000000 ||
-        !sgx_vread(s, base + sgx_scene_address(s->scene_pages, scene.terminate), 4, &word,
+    failure = "control stream layout";
+    if (!sgx_scene_layout(retained, &scene)) {
+        goto done;
+    }
+    failure = "control stream page count";
+    if (scene.pages != retained->page_count) {
+        word = scene.pages;
+        goto done;
+    }
+    failure = "control stream PIM";
+    if (!sgx_vread(s, base + retained->pages[0] * 4096 + sgx_scene_control(retained), 4, &word,
+                   "ISP PIM") || word != 0x80000000) {
+        goto done;
+    }
+    failure = "control stream terminate";
+    if (!sgx_vread(s, base + sgx_scene_address(retained->pages, scene.terminate), 4, &word,
                    "ISP terminate") || word != 0xc0000000) {
         goto done;
     }
+    failure = "control stream link";
     for (unsigned n = 0; n < scene.links; n++) {
-        if (!sgx_vread(s, base + sgx_scene_address(s->scene_pages, scene.link[n]), 4, &word,
+        if (!sgx_vread(s, base + sgx_scene_address(retained->pages, scene.link[n]), 4, &word,
                        "ISP stream link") ||
-            word != s->scene_pages[scene.link_page[n]] * 4096) {
+            word != retained->pages[scene.link_page[n]] * 4096) {
             goto done;
         }
     }
-    for (unsigned draw = 0; draw < s->ta_draw_count; draw++) {
-        const uint32_t pb = base + sgx_scene_address(s->scene_pages, block[draw]);
-        const uint32_t vertices = sgx_scene_address(s->scene_pages, record[draw]) +
-                                  sgx_scene_format(s, draw);
+    failure = "control stream block";
+    for (unsigned draw = 0; draw < retained->draw_count; draw++) {
+        const uint32_t pb = base + sgx_scene_address(retained->pages, block[draw]);
+        const uint32_t vertices = sgx_scene_address(retained->pages, record[draw]) +
+                                  sgx_scene_format(retained, draw);
         uint32_t list[2];
 
         if (!sgx_vread(s, pb, 4, &list[0], "ISP PB0") ||
@@ -1691,8 +1709,10 @@ void sgx_isp_tick(Psp2Sgx *s)
     }
     scissor[2] = right;
     scissor[3] = height;
-    for (unsigned draw = 0; draw < s->ta_draw_count; draw++) {
-        if (!sgx_raster_draw(s, draw, base + sgx_scene_address(s->scene_pages, record[draw]),
+    for (unsigned draw = 0; draw < retained->draw_count; draw++) {
+        sgx_isp_service(s, &ta);
+        if (!sgx_raster_draw(s, retained, draw,
+                             base + sgx_scene_address(retained->pages, record[draw]),
                              scissor, bpp == 8)) {
             failure = "host raster draw";
             goto done;
@@ -1704,7 +1724,7 @@ void sgx_isp_tick(Psp2Sgx *s)
 
     memcpy(pass.packet, packet, sizeof(pass.packet));
     /* Paired with "render finished": between them the render is on the host GPU. */
-    if (!psp2_sgx_vulkan_end(s->renderer, pixels, &err)) {
+    if (!sgx_isp_render(s, pixels, &ta, sgx_tile_pass_progress, &pass, &err)) {
         failure = "host raster frame";
         goto done;
     }
@@ -1721,19 +1741,6 @@ void sgx_isp_tick(Psp2Sgx *s)
     /* The tasks above validated each tile; committing its rows is all that needs pixels. */
     for (unsigned ty = 0; ty <= l.ymax; ty++) {
         for (unsigned tx = 0; tx <= l.xmax; tx++) {
-            unsigned core = (tx & 1) | ((ty & 1) << 1);
-            unsigned index = sgx_region_index(&l, tx, ty);
-            uint32_t region = regions[core] + index * 12;
-            uint32_t header, pointer;
-            if (!sgx_vread(s, region, 4, &header, "ISP region") ||
-                !sgx_vread(s, region + 4, 4, &pointer, "ISP control") ||
-                (header & 0x600) ||
-                pointer != s->scene_pages[0] * 4096 + sgx_scene_control(s)) {
-                failure = "region/control record";
-                failure_tx = tx;
-                failure_ty = ty;
-                goto done;
-            }
             for (unsigned partition = 0; partition < 4; partition++) {
                 for (unsigned y = ty * tile + partition * (tile / partitions);
                      y < MIN(height, ty * tile + (partition + 1) * (tile / partitions)); y++) {
@@ -1849,7 +1856,7 @@ void sgx_isp_tick(Psp2Sgx *s)
     }
     failure = s->pds_count == SGX_MAX_PDS ? "PDS queue full" :
               (s->regs[0x4a58 / 4] & 0x40001) != 0x40001 ? "event enable" : NULL;
-    if (!failure && sgx_scene_reclaim(s, &failure)) {
+    if (!failure && sgx_scene_reclaim(s, retained, &failure)) {
         /* Memory-free and pixel-end-render are now results of completed work.
          * The firmware's event handler performs its own fence/host notification. */
         EVENTLOG(s, "render finished");
@@ -1869,42 +1876,15 @@ void sgx_isp_tick(Psp2Sgx *s)
         s->regs[(0x4000 + SGX_EVENT_STATUS) / 4] |= 0x40001;
         sgx_queue_pds(s, s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_EXEC) / 4] & ~15u,
                       s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_DATA) / 4] & 31,
-                      0xc, 0, 1);
+                      0xc, 0, 1, sgx_event_sideband(s, SGX_CORE_BANK(0)));
         sgx_update_irq(s);
-        s->ta_status = s->isp_status = 0;
-        TRACE(s, "SGX experimental native render finished; firmware completion queued\n");
-    } else {
-        /*
-         * Withholding leaves isp_status at 2, so every later kick is refused and
-         * the GPU never speaks again. Name the reason: without this the model
-         * simply goes quiet and the guest's lockup watchdog is the only report.
-         */
-        EVENTLOG(s, "render withheld reason=%s", failure ? failure : "reclaim");
-        TRACE(s, "SGX experimental render reclamation unsupported; completion withheld\n");
-        if (s->state_trace) {
-            fprintf(stderr, "SGX ISP reclaim failed reason=%s pds=%u enable=%08x "
-                    "context=%08x/%08x scene=%u page=%04x pool=%08x/%08x "
-                    "free=%08x/%08x config=%08x/%08x counts=%08x/%08x 3d_counts=%08x/%08x\n",
-                    failure, s->pds_count, s->regs[0x4a58 / 4], s->regs[0x63c / 4],
-                    s->regs[0x630 / 4], s->scene_context, s->scene_pages[0],
-                    s->regs[0x600 / 4], s->regs[0x618 / 4], s->regs[0x70c / 4],
-                    s->regs[0x700 / 4], s->regs[0x604 / 4], s->regs[0x61c / 4],
-                    s->regs[0x724 / 4], s->regs[0x72c / 4], s->regs[0x728 / 4],
-                    s->regs[0x730 / 4]);
-        }
+        s->isp_status = 0;
     }
 done:
     if (err) {
         error_report_err(err);
     }
-    memcpy(s->ta_sa, saved_sa, sizeof(saved_sa));
-    s->ta_directory = saved_dir;
-    s->ta_executing = saved_executing;
-    s->ta_failed = saved_failed;
-    if (!s->ta_status && s->ta_kick_pending) {
-        s->ta_kick_pending = 0;
-        sgx_ta_start(s, s->ta_kick_directory, s->ta_kick_pc);
-    }
+    sgx_ta_context_swap(s, &ta);
     /* Any status left set here means no completion was generated: the ISP is stranded. */
     if (s->isp_status) {
         EVENTLOG(s, "render incomplete status=%u reason=%s", s->isp_status,
@@ -1913,13 +1893,14 @@ done:
     if (s->isp_status == 2) {
         TRACE(s, "SGX experimental ISP rejected unsupported work; no render completion\n");
         if (s->state_trace) {
-            fprintf(stderr, "SGX ISP failed reason=%s tile=%u,%u partition=%u "
+            fprintf(stderr, "SGX ISP failed reason=%s word=%08x tile=%u,%u partition=%u "
                     "directory=%u draws=%u scene_page=%u pbe=%u "
                     "packet=%08x/%08x/%08x/%08x/%08x/%08x sideband=%x flags=%x "
                     "aa=%x/%x isp_ms=%08x/%08x mte_ms=%08x pixelbe=%08x "
                     "isp_mtile=%08x/%08x/%08x\n",
-                    failure, failure_tx, failure_ty, failure_partition, directory,
-                    s->ta_draw_count, s->scene_pages[0], s->pbe_pending,
+                    failure, word, failure_tx, failure_ty, failure_partition, directory,
+                    retained ? retained->draw_count : 0, retained ? retained->pages[0] : 0,
+                    s->pbe_pending,
                     s->pbe_words[0], s->pbe_words[1], s->pbe_words[2],
                     s->pbe_words[3], s->pbe_words[4], s->pbe_words[5],
                     s->pbe_sideband, s->pbe_flags, s->regs[0x42c / 4],

@@ -1,6 +1,7 @@
 /* Private interfaces between the Vita SGX register, PDS, USSE and scene engines. */
 #ifndef PSP2_SGX_INTERNAL_H
 #define PSP2_SGX_INTERNAL_H
+#include "qemu/thread.h"
 #include "qemu/timer.h"
 #include "system/memory.h"
 #include "hw/core/irq.h"
@@ -19,9 +20,29 @@
 #define SGX_EVENT_HOST_CLEAR    0x0134
 #define SGX_TE_RGNHDR_INIT      0x0380
 #define SGX_DPM_TASK_STATE      0x0694
+#define SGX_DPM_CONTEXT_PB_BASE 0x0664
 #define SGX_USE_CODE_BASE0      0x0A0C
 #define SGX_OTHER_PDS_EXEC      0x0A68
 #define SGX_OTHER_PDS_DATA      0x0A6C
+#define SGX_OTHER_PDS_INFO      0x0A70
+#define SGX_OTHER_PDS_INFO_SD       0x00000001
+#define SGX_OTHER_PDS_INFO_TOGGLE   0x00000100
+#define SGX_OTHER_PDS_INFO_MULTIPLE 0x00000400
+
+/*
+ * PDS sideband word 3 on the SGX543: bits 0..1 the USE
+ * data master, bit 5 the emitting thread's pipe, bit 11 PDSSEQDEPENDENCY, bits 12..13 the pipe.
+ */
+#define SGX_PDSSB3_DM_MASK          3
+#define SGX_PDSSB3_DM_VERTEX        0
+#define SGX_PDSSB3_DM_PIXEL         1
+#define SGX_PDSSB3_DM_EVENT         3
+#define SGX_PDSSB3_DM(sb)           ((sb) & SGX_PDSSB3_DM_MASK)
+#define SGX_PDSSB3_CURRENT_PIPE     0x00000020
+#define SGX_PDSSB3_SEQ_DEPENDENCY   0x00000800
+#define SGX_PDSSB3_PIPE_SHIFT       12
+#define SGX_PDSSB3_PIPE_MASK        0x00003000
+#define SGX_PDSSB3_PIPE(sb)         (((sb) & SGX_PDSSB3_PIPE_MASK) >> SGX_PDSSB3_PIPE_SHIFT)
 #define SGX_EVENT_PDS_ENABLE    0x0A58
 #define SGX_EVENT_KICK2         0x0AC0
 #define SGX_EVENT_KICK          0x0AC8
@@ -30,6 +51,21 @@
 #define SGX_USE1_SERV_EVENT     0x0B1C
 #define SGX_USE2_SERV_EVENT     0x0B90
 #define SGX_USE3_SERV_EVENT     0x0B9C
+#define SGX_USE0_SERV_PIXEL     0x0B08      /* the same COUNT and EMPTY fields as SERV_EVENT */
+#define SGX_USE0_SERV_VERTEX    0x0B0C
+#define SGX_USE1_SERV_PIXEL     0x0B14
+#define SGX_USE1_SERV_VERTEX    0x0B18
+#define SGX_USE2_SERV_PIXEL     0x0B88
+#define SGX_USE2_SERV_VERTEX    0x0B8C
+#define SGX_USE3_SERV_PIXEL     0x0B94
+#define SGX_USE3_SERV_VERTEX    0x0B98
+#define SGX_USE0_DM_SLOT        0x0AA4
+#define SGX_USE1_DM_SLOT        0x0AA8
+#define SGX_USE2_DM_SLOT        0x0B80
+#define SGX_USE3_DM_SLOT        0x0B84
+#define SGX_DM_SLOT_FREE        0xaaaaaaaa  /* 2 in every slot */
+#define SGX_MASTER_DPM_IDLE     0x4754
+#define SGX_USE_GLOBAL_SLOTNUMBER 22        /* special register g22 */
 #define SGX_USE_SPRV            0x0BA0
 #define SGX_BIF_DIR_LIST_BASE1  0x0C38
 #define SGX_BIF_BANK0           0x0C78
@@ -83,6 +119,29 @@ typedef struct SgxThread {
 /* Parameter pages holding SGX_MAX_DRAWS draws' records and their control stream. */
 #define SGX_SCENE_PAGES 160
 
+/*
+ * A scene the TA wrote to parameter memory and no render has consumed yet.
+ * The TA and the 3D pipeline are separate, and the microkernel kicks the next
+ * TA while earlier scenes wait for their render: it allocates in the DPM
+ * context the 3D side is not using (STATE_CONTEXT_ID ALLOC = !DALLOC, A
+ * 0x0b91). The ISP renders the control stream its region array points to,
+ * which names the scene. The scene count bounds host storage only.
+ */
+#define SGX_MAX_SCENES 4
+
+typedef struct SgxScene {
+    uint32_t owned, context, directory, page_count;
+    /* The parameter pages in allocation order; the first holds the control stream. */
+    uint32_t pages[SGX_SCENE_PAGES];
+    /*
+     * Retained draws. Draw n's words start at offset[n] in draw; the
+     * capacities are allocation sizes, not guest state.
+     */
+    uint32_t draw_count, draw_words;
+    uint32_t *draw, *offset, *vertices, *primitive;
+    uint32_t draw_capacity, word_capacity;
+} SgxScene;
+
 #define SGX_PIXEL_ITERATORS 4
 #define SGX_PIXEL_TEXTURES 3    /* at most SGX_FRAGMENT_TEXTURES, checked in the raster */
 
@@ -99,9 +158,25 @@ typedef struct SgxPixelInputs {
 
 typedef struct Psp2Sgx {
     MemoryRegion iomem;
+    /*
+     * lock guards everything below (see sgx_lock()). The timers only wake the
+     * worker thread, which runs the GPU's work under the lock.
+     */
+    QemuMutex lock;
+    QemuCond cond;              /* signalled whenever another thread gives the lock back */
+    QemuThread worker;
+    QemuEvent wake;
+    QEMUBH *irq_bh;             /* presents irq_level from the main loop */
+    unsigned waiters;           /* other threads waiting for the lock; atomic */
+    bool busy;                  /* the worker is inside a piece of work */
+    bool tick_due, event_due;   /* timer expiries the worker has yet to run; atomic */
+    bool running;               /* the VM runs, so the worker may */
+    bool irq_changed;           /* irq_level changed while the lock was held */
+    bool kicked;                /* the USSE kicked the TA or ISP during its slice */
+    bool blocked;               /* the thread just stepped waits for a mutex */
     QEMUTimer *timer;
     qemu_irq irq;
-    int irq_level; /* derived from event status and host masks */
+    int irq_level; /* derived from event status and host masks; atomic */
     uint32_t regs[SGX_SIZE / 4];
     uint32_t sa[SGX_NREG];      /* secondary attributes of core 0's pipe */
     SgxThread thread[SGX_MAX_THREADS];
@@ -111,6 +186,7 @@ typedef struct Psp2Sgx {
     uint32_t pds_ir1[SGX_MAX_PDS];
     uint32_t pds_monitor[SGX_MAX_PDS];
     uint32_t pds_core[SGX_MAX_PDS]; /* zero for non-event work, otherwise core + 1 */
+    uint32_t pds_sideband[SGX_MAX_PDS]; /* PDS sideband word 3 (SGX_PDSSB3_*) */
     uint32_t pds_head;
     uint32_t pds_count;
     uint8_t thread_core[SGX_MAX_THREADS];
@@ -123,9 +199,9 @@ typedef struct Psp2Sgx {
     bool timer_pending[SGX_NCORES];
     uint32_t next_id;
     uint32_t rr;
+    uint32_t mutex_owner[16];   /* the thread holding each USE mutex, 0 when free */
     uint32_t ta_pc, ta_directory, ta_status;
-    /* A VDM kick that arrived while the retained scene waits for the ISP. */
-    uint32_t ta_kick_pending, ta_kick_pc, ta_kick_directory;
+    uint32_t ta_scene;          /* the scene the TA writes */
     uint32_t ta_sa[SGX_NREG], ta_state[SGX_NREG], ta_state_count;
     /* Synchronous control-task execution context; never live across a tick. */
     bool ta_executing, ta_failed;
@@ -159,17 +235,8 @@ typedef struct Psp2Sgx {
     GArray *vertex_jobs;
     uint64_t vertex_job_bytes;
     uint32_t pbe_pending, pbe_words[6], pbe_sideband, pbe_flags;
-    uint32_t scene_owned, scene_context, scene_directory, scene_page_count;
-    /* The scene's parameter pages in allocation order; the first holds its control stream. */
-    uint32_t scene_pages[SGX_SCENE_PAGES];
+    SgxScene scene[SGX_MAX_SCENES];
     uint32_t isp_status;
-    /*
-     * Retained draws. Draw n's words start at ta_draw_offset[n] in ta_draw; the
-     * capacities are allocation sizes, not guest state.
-     */
-    uint32_t ta_draw_count, ta_draw_words;
-    uint32_t *ta_draw, *ta_draw_offset, *ta_draw_vertices, *ta_draw_primitive;
-    uint32_t ta_draw_capacity, ta_draw_word_capacity;
     int trace;
     bool state_trace;
     bool event_log;             /* PSP2_SGX_EVENTLOG: one line per microkernel event, guest time */
@@ -177,6 +244,30 @@ typedef struct Psp2Sgx {
     int64_t next_trace_ns;      /* diagnostic only, not guest state */
     GHashTable *traced_interfaces;  /* raster interfaces already traced; diagnostic only */
 } Psp2Sgx;
+
+/*
+ * The context PDS programs run in on the TA's behalf: ta_executing selects it, and its
+ * programs read through ta_directory into ta_sa. The ISP's pixel programs borrow it and
+ * keep the TA's aside meanwhile.
+ */
+typedef struct SgxTaContext {
+    bool executing, failed;
+    uint32_t directory;
+    uint32_t sa[SGX_NREG];
+} SgxTaContext;
+
+/* Exchanges the device's TA execution context with *c. */
+static inline void sgx_ta_context_swap(Psp2Sgx *s, SgxTaContext *c)
+{
+    SgxTaContext t = { s->ta_executing, s->ta_failed, s->ta_directory };
+
+    memcpy(t.sa, s->ta_sa, sizeof(t.sa));
+    s->ta_executing = c->executing;
+    s->ta_failed = c->failed;
+    s->ta_directory = c->directory;
+    memcpy(s->ta_sa, c->sa, sizeof(s->ta_sa));
+    *c = t;
+}
 
 /* Level 1: events, register and memory writes, stopped threads. Level 2: every instruction too. */
 #define TRACE(s, ...) do { if ((s)->trace) { fprintf(stderr, __VA_ARGS__); } } while (0)
@@ -186,6 +277,38 @@ void sgx_event_log(Psp2Sgx *s, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
 #define EVENTLOG(s, ...) do { if ((s)->event_log) { sgx_event_log((s), __VA_ARGS__); } } while (0)
 
 void sgx_schedule(Psp2Sgx *s);
+/*
+ * For the worker, between steps of its work: threads waiting for the lock, such as
+ * register writes, go first. Reset, VM stop and loadvm wait for the whole work.
+ */
+void sgx_yield(Psp2Sgx *s);
+bool sgx_dpm_lists_shared(Psp2Sgx *s, uint32_t bank);
+/*
+ * For the ISP, between steps of a render: the event timers and USSE work that have
+ * fallen due run in the TA's execution context, which ta holds while the ISP borrows it.
+ */
+void sgx_isp_service(Psp2Sgx *s, SgxTaContext *ta);
+/* Finishes the renderer's frame into pixels, servicing the USSE as above meanwhile. */
+/*
+ * Work the caller runs while a render is in flight, called with the lock held. Returns
+ * true when it did some, so the wait loop sleeps only once there is none left.
+ */
+/* What a render's progress callback did: nothing, some work, or nothing yet because it is
+ * spreading its work over the raster and wants calling again shortly. */
+typedef enum SgxRenderProgressResult {
+    SGX_PROGRESS_IDLE,
+    SGX_PROGRESS_WORKED,
+    SGX_PROGRESS_PACING,
+} SgxRenderProgressResult;
+typedef SgxRenderProgressResult (*SgxRenderProgress)(void *opaque);
+bool sgx_isp_render(Psp2Sgx *s, uint8_t *pixels, SgxTaContext *ta,
+                    SgxRenderProgress progress, void *opaque, Error **errp);
+/*
+ * Physical memory as the GPU reaches it. Only RAM is modelled: other addresses
+ * read as zero and ignore writes, and the call returns false.
+ */
+bool sgx_phys_read(hwaddr pa, uint8_t *data, unsigned length);
+bool sgx_phys_write(hwaddr pa, const uint8_t *data, unsigned length);
 bool sgx_xlate(Psp2Sgx *s, uint32_t va, hwaddr *pa, const char *what);
 bool sgx_vread(Psp2Sgx *s, uint32_t va, unsigned n, uint32_t *val, const char *what);
 bool sgx_vwrite(Psp2Sgx *s, uint32_t va, unsigned n, uint32_t val, const char *what);
@@ -206,13 +329,16 @@ void sgx_vertex_cache_clear(Psp2Sgx *s);
 bool sgx_vertex_flush(Psp2Sgx *s);
 void sgx_vertex_discard(Psp2Sgx *s);
 void sgx_queue_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0,
-                   uint32_t ir1, unsigned core);
+                   uint32_t ir1, unsigned core, uint32_t sideband);
+uint32_t sgx_event_sideband(Psp2Sgx *s, uint32_t bank);
 void sgx_update_irq(Psp2Sgx *s);
 void sgx_reg_write(Psp2Sgx *s, uint32_t off, uint32_t val, bool host);
 void sgx_service_end(Psp2Sgx *s, SgxThread *t);
+void sgx_thread_end(Psp2Sgx *s, SgxThread *t);
+void sgx_dm_slot_update(Psp2Sgx *s);
 void sgx_step(Psp2Sgx *s, SgxThread *t);
 bool sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0, uint32_t ir1,
-                 uint32_t monitor, unsigned core, bool if0, bool if1,
+                 uint32_t monitor, unsigned core, uint32_t sideband, bool if0, bool if1,
                  uint32_t *task, SgxPixelInputs *pixel);
 /* Runs a TA state or vertex PDS program; a vertex's IR0 is its index and IR1 its wrap count. */
 bool sgx_ta_state(Psp2Sgx *s, uint32_t exec, uint32_t info, bool vertex, uint32_t vertex_index,
@@ -234,8 +360,8 @@ void sgx_isp_tick(Psp2Sgx *s);
  * renderer's current frame, limited to the x, y, width and height scissor. The
  * caller selects the 3D MMU, validates the control stream and preserves TA
  * registers. */
-bool sgx_raster_draw(Psp2Sgx *s, unsigned draw, uint32_t record, const uint32_t scissor[4],
-                     bool f16_target);
+bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t record,
+                     const uint32_t scissor[4], bool f16_target);
 
 /*
  * Reads the texture that four texture state words describe through the current
@@ -244,20 +370,31 @@ bool sgx_raster_draw(Psp2Sgx *s, unsigned draw, uint32_t record, const uint32_t 
 uint8_t *sgx_texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayout *layout,
                           Error **errp);
 
-static inline uint32_t *sgx_draw_state(Psp2Sgx *s, unsigned draw)
+static inline uint32_t *sgx_draw_state(const SgxScene *scene, unsigned draw)
 {
-    return s->ta_draw + s->ta_draw_offset[draw];
+    return scene->draw + scene->offset[draw];
 }
 
 /* A retained vertex: its clip position, then its output words. */
-static inline uint32_t *sgx_draw_vertex(Psp2Sgx *s, unsigned draw, unsigned vertex)
+static inline uint32_t *sgx_draw_vertex(const SgxScene *scene, unsigned draw, unsigned vertex)
 {
-    return sgx_draw_state(s, draw) + SGX_DRAW_STATE + vertex * SGX_DRAW_VERTEX;
+    return sgx_draw_state(scene, draw) + SGX_DRAW_STATE + vertex * SGX_DRAW_VERTEX;
 }
 
-static inline unsigned sgx_scene_control(Psp2Sgx *s)
+static inline unsigned sgx_scene_control(const SgxScene *scene)
 {
-    return s->ta_draw_count == 1 && sgx_draw_state(s, 0)[19] == 0x04001000 ? 64 :
+    return scene->draw_count == 1 && sgx_draw_state(scene, 0)[19] == 0x04001000 ? 64 :
            SGX_MULTI_CONTROL;
+}
+
+/* The scenes waiting for a render. */
+static inline unsigned sgx_scenes_owned(const Psp2Sgx *s)
+{
+    unsigned owned = 0;
+
+    for (unsigned n = 0; n < SGX_MAX_SCENES; n++) {
+        owned += s->scene[n].owned != 0;
+    }
+    return owned;
 }
 #endif

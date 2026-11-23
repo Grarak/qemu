@@ -18,7 +18,15 @@ static const uint16_t sgx_service_pixel_reg[4] = {
     SGX_USE2_SERV_PIXEL, SGX_USE3_SERV_PIXEL,
 };
 
-static SgxThread *sgx_new_thread(Psp2Sgx *s, unsigned core)
+/*
+ * A task takes a free thread slot. It runs on the pipe its PDS sideband names
+ * (sgx_event_sideband, the emitpds sideband) and counts in that pipe's service register for
+ * its data master: an event task in USE<n>_SERV_EVENT, a pixel task in USE<n>_SERV_PIXEL.
+ * The microkernel builds its 3D lockup signature out of the pixel counts of every pipe of
+ * every core (program A 0x3d7), so a render's end-of-tile tasks
+ * have to reach them.
+ */
+static SgxThread *sgx_new_thread(Psp2Sgx *s, unsigned core, unsigned pipe, unsigned dm)
 {
     for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
         if (!s->thread[n].active) {
@@ -28,33 +36,28 @@ static SgxThread *sgx_new_thread(Psp2Sgx *s, unsigned core)
             t->active = 1;
             t->next_phase = -1;
             t->id = ++s->next_id;
+            s->thread_core[n] = 0;
+            s->thread_pipe[n] = 0;
             s->thread_dm[n] = dm;
             if (core && core <= SGX_NCORES) {
-                unsigned selected = 0;
                 uint32_t bank = SGX_CORE_BANK(core - 1);
                 const uint16_t *reg = dm == SGX_PDSSB3_DM_PIXEL ?
                                       sgx_service_pixel_reg : sgx_service_event_reg;
 
-                for (unsigned pipe = 0; pipe < ARRAY_SIZE(sgx_service_event_reg); pipe++) {
-                    if (s->regs[(bank + sgx_service_event_reg[pipe]) / 4] &
-                        SGX_SERV_EVENT_EMPTY) {
-                        selected = pipe;
-                        break;
-                    }
-                }
                 s->thread_core[n] = core;
-                s->thread_pipe[n] = selected;
-                uint32_t *service = &s->regs[(bank + sgx_service_event_reg[selected]) / 4];
+                s->thread_pipe[n] = pipe;
+                uint32_t *service = &s->regs[(bank + reg[pipe]) / 4];
                 /* COUNT is a wrapping dispatch counter.  The host recovery
                  * timer reads it to prove that EDM timer tasks are being
                  * scheduled; EMPTY independently describes live occupancy. */
                 *service = ((*service + 1) & SGX_SERV_EVENT_COUNT);
                 if (core == 1) {
-                    s->regs[sgx_service_event_reg[selected] / 4] = *service;
+                    s->regs[reg[pipe] / 4] = *service;
                 }
                 TRACE(s, "SGX      %s service core %u pipe %u busy count=%u\n",
                       dm == SGX_PDSSB3_DM_PIXEL ? "pixel" : "event",
-                      core - 1, selected, *service & SGX_SERV_EVENT_COUNT);
+                      core - 1, pipe, *service & SGX_SERV_EVENT_COUNT);
+                sgx_dm_slot_update(s);
             }
             return t;
         }
@@ -70,7 +73,7 @@ static SgxThread *sgx_new_thread(Psp2Sgx *s, unsigned core)
  * attributes), mov32, the tests, branches, call/return, the logic and shift operations.
  */
 bool sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0, uint32_t ir1,
-                 uint32_t monitor, unsigned core, bool if0, bool if1,
+                 uint32_t monitor, unsigned core, uint32_t sideband, bool if0, bool if1,
                  uint32_t *task, SgxPixelInputs *pixel)
 {
     uint32_t ds[2][64] = { { 0 } }, pa[SGX_NREG] = { 0 }, stack[8];
@@ -157,7 +160,8 @@ bool sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0, uint32
                     memcpy(task, out, 3 * sizeof(uint32_t));
                     continue;
                 }
-                SgxThread *t = sgx_new_thread(s, core);
+                SgxThread *t = sgx_new_thread(s, core, SGX_PDSSB3_PIPE(sideband),
+                                              SGX_PDSSB3_DM(sideband));
 
                 if (!t) {
                     return false;

@@ -64,7 +64,7 @@ static bool sgx_stop(Psp2Sgx *s, SgxThread *t, const char *why, uint64_t insn)
 {
     qemu_log_mask(LOG_UNIMP, "psp2.sgx: thread %u stopped at %u:0x%05x (%016" PRIx64 "): %s\n",
                   t->id, t->cbase, t->pc - 1, insn, why);
-    t->active = 0;
+    sgx_thread_end(s, t);
     sgx_service_end(s, t);
     if (s->ta_executing) {
         s->ta_failed = true;
@@ -97,6 +97,16 @@ static bool sgx_get(Psp2Sgx *s, SgxThread *t, unsigned bank, unsigned num, uint3
          * boot use its exact powers-of-two entries. */
         float value;
 
+        if (num & 0x40) {
+            /* This bit selects the global registers;
+             * of those only SLOTNUMBER is modelled (sgx_dm_slot_update). */
+            if ((num & 0x3f) == SGX_USE_GLOBAL_SLOTNUMBER && t >= s->thread &&
+                t < s->thread + SGX_MAX_THREADS) {
+                *v = t - s->thread;
+                return true;
+            }
+            return false;
+        }
         if (num <= 2 || (num >= 48 && num <= 51)) {
             value = 0.0f;
         } else if (num == 3 || (num >= 52 && num <= 55)) {
@@ -226,7 +236,7 @@ static void sgx_end_phase(Psp2Sgx *s, SgxThread *t)
         t->next_phase = -1;
         return;
     }
-    t->active = 0;
+    sgx_thread_end(s, t);
     sgx_service_end(s, t);
     if (t->monitor) {
         uint32_t *count = &s->regs[(SGX_CORE_BANK(0) + 0x0B40 + t->monitor * 4) / 4];
@@ -315,11 +325,14 @@ static bool sgx_vbw(Psp2Sgx *s, SgxThread *t, uint64_t i)
 }
 
 /*
- * A test: an ALU operation on the two sources, then a zero test (0 none, 1 zero, 2 non-zero) and a
- * sign test (0 none, 1 negative, 2 positive) combined as Vita3K's translator does. A subtraction
- * compares the sources; other operations test their result. A non-subtract sign test 2 is "sign
- * bit clear", zero included - the microkernel's polls rely on it (SHL by 26, then wait while the
- * sign is clear, at A 0x219).
+ * A test: an ALU operation on the two sources, then a sign test (0 none, 1 negative, 2 positive)
+ * and a zero test (0 none, 1 zero, 2 non-zero) of its result, combined by TEST_CRCOMB_AND (hi bit 7)
+ * or else OR. Comparisons are built from these (GTEZERO is positive OR zero, GT is
+ * positive AND non-zero, LE is negative OR zero), so
+ * the sign test reads the result's sign flag - positive means clear, zero included - and a test
+ * that is none is true. The microkernel relies on zero being positive: its data master drain
+ * counts cores down with r19 - 1 (A 0x0d71) and must see 0 as positive. A subtraction's flags come
+ * from the exact difference of the sources.
  */
 static bool sgx_vtst(Psp2Sgx *s, SgxThread *t, uint64_t i)
 {
@@ -373,25 +386,20 @@ static bool sgx_vtst(Psp2Sgx *s, SgxThread *t, uint64_t i)
     default:
         return sgx_stop(s, t, "vtst operation", i);
     }
+    if (sign == 3 || zero == 3) {
+        return sgx_stop(s, t, "vtst reserved sign or zero test", i);
+    }
     if (sub) {
         x = sgn ? sext32(a, bits) : (int64_t)a;
         y = sgn ? sext32(b, bits) : (int64_t)b;
     } else {
         x = sext32(res, bits);
         y = 0;
-        if (sign == 2 && zero != 1) {
-            zero = 1;
-        }
     }
-    if (zero == 0 && sign == 0) {
-        cond = true;
-    } else if (sign == 0) {
-        cond = zero == 1 ? x == y : x != y;
-    } else if (sign == 1) {
-        cond = zero == 1 ? x <= y : x < y;
-    } else {
-        cond = zero == 1 ? x >= y : x > y;
-    }
+    bool sign_ok = sign == 0 || (sign == 1) == (x < y);
+    bool zero_ok = zero == 0 || (zero == 1) == (x == y);
+
+    cond = F(i, 39, 39) ? sign_ok && zero_ok : sign_ok || zero_ok;
     t->p[F(i, 35, 34)] = cond;
     if (F(i, 20, 20) &&
         !sgx_put(s, t, dest_banks[F(i, 51, 51)][F(i, 33, 32)], F(i, 27, 21), res)) {
@@ -547,6 +555,37 @@ static bool sgx_imad(Psp2Sgx *s, SgxThread *t, uint64_t i, unsigned op1)
     return true;
 }
 
+/*
+ * lock #n and release #n enter and leave a critical section, n in its mutex number
+ * field. A thread locking a
+ * mutex another thread holds waits at the instruction until it is released; that the
+ * wait is a USSE thread waiting state, like its hazards (GPU User's Guide), is inferred
+ * from the name. Locking is not recursive: the firmware's fault paths (A 0x0000 after
+ * MKTC_ZEROPC, 0x047f and 0x066b) branch without a link to lock #0, nop, lock #0 (A
+ * 0x0f12, B 0x229a), which only makes sense as the thread stopping itself for good.
+ */
+static bool sgx_mutex(Psp2Sgx *s, SgxThread *t, uint32_t lo, uint32_t here)
+{
+    uint32_t *owner = &s->mutex_owner[F(lo, 7, 4)];
+
+    if (lo & 1) {
+        if (*owner == t->id) {
+            *owner = 0;
+        } else {
+            qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: thread %u releases mutex %u held by %u\n",
+                          t->id, F(lo, 7, 4), *owner);
+        }
+        return true;
+    }
+    if (*owner) {
+        t->pc = here;
+        s->blocked = true;
+        return true;
+    }
+    *owner = t->id;
+    return true;
+}
+
 /* The special class, op1 = 0x1F. */
 static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
 {
@@ -626,9 +665,10 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
     switch (sub) {
     case 0:                             /* idf: memory access here is immediate */
     case 1:                             /* wdf */
-    case 5:                             /* lock / release: one thread runs at a time */
     case 7:                             /* wop */
         return true;
+    case 5:                             /* lock / release */
+        return sgx_mutex(s, t, lo, here);
     case 2:                             /* setm: attach a monitor to the task just emitted */
         if (s->pds_count) {
             s->pds_monitor[(s->pds_head + s->pds_count - 1) % SGX_MAX_PDS] = F(lo, 3, 0);
@@ -703,13 +743,21 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
             !sgx_get(s, t, b2, F(lo, 6, 0) * (b2 == B_IMM ? 1 : 2), &s2)) {
             return sgx_stop(s, t, "emit source", i);
         }
-        TRACE(s, "SGX      EMITPDS exec 0x%x data %u IR0 0x%x (task word 0x%x)\n",
-              s1 << 4, (s0 >> 23) & 0x1f, s2, s0);
+        /*
+         * The emit sideband is bits 0..13 of the task's PDS sideband word 3:
+         * the USE data master, the pipe and the sequential dependency, or the emitting
+         * thread's own pipe.
+         */
+        uint32_t sideband = F(hi, 23, 22) << 12 | F(hi, 8, 3) << 6 | F(lo, 27, 22);
         unsigned thread = t >= s->thread && t < s->thread + SGX_MAX_THREADS ?
                           t - s->thread : SGX_MAX_THREADS;
         unsigned core = thread < SGX_MAX_THREADS ? s->thread_core[thread] : 0;
 
-        sgx_queue_pds(s, s1 << 4, (s0 >> 23) & 0x1f, s2, 0, core);
+        if (sideband & SGX_PDSSB3_CURRENT_PIPE) {
+            sideband = (sideband & ~SGX_PDSSB3_PIPE_MASK) |
+                       (thread < SGX_MAX_THREADS ? s->thread_pipe[thread] : 0) << SGX_PDSSB3_PIPE_SHIFT;
+        }
+        sgx_queue_pds(s, s1 << 4, (s0 >> 23) & 0x1f, s2, 0, core, sideband);
         return true;
     case 4:                             /* limm */
         take = sgx_pred(t, F(hi, 11, 9), true);

@@ -14,20 +14,27 @@
     return false;                                                            \
 } while (0)
 
+/*
+ * Guest bytes through the SGX MMU, translated once per 4 KiB page: every data page size
+ * the PDE selects is a multiple of it. As with sgx_vread(), memory that is not RAM
+ * reads as zero.
+ */
 static bool raster_read(Psp2Sgx *s, uint32_t va, uint8_t *data, unsigned size)
 {
     if ((uint64_t)va + size > (1ULL << 32)) {
         return false;
     }
-    for (unsigned off = 0; off < size; off += 4) {
-        uint32_t word;
-        unsigned count = MIN(4, size - off);
-        if (!sgx_vread(s, va + off, count, &word, "ISP input")) {
+    while (size) {
+        const unsigned count = MIN(size, 4096 - (va & 4095));
+        hwaddr pa;
+
+        if (!sgx_xlate(s, va, &pa, "ISP input")) {
             return false;
         }
-        for (unsigned n = 0; n < count; n++) {
-            data[off + n] = word >> (n * 8);
-        }
+        sgx_phys_read(pa, data, count);
+        va += count;
+        data += count;
+        size -= count;
     }
     return true;
 }
@@ -367,13 +374,13 @@ static void raster_log_interface(unsigned draw, const SgxPixelInputs *pixel)
     }
 }
 
-bool sgx_raster_draw(Psp2Sgx *s, unsigned draw, uint32_t record, const uint32_t scissor[4],
-                     bool f16_target)
+bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t record,
+                     const uint32_t scissor[4], bool f16_target)
 {
-    const uint32_t *state = sgx_draw_state(s, draw);
+    const uint32_t *state = sgx_draw_state(scene, draw);
     bool textured = state[19] == 0x06001000, ok;
-    unsigned vertices = s->ta_draw_vertices[draw];
-    unsigned primitive = s->ta_draw_primitive[draw];
+    unsigned vertices = scene->vertices[draw];
+    unsigned primitive = scene->primitive[draw];
     unsigned format = 12 + (textured ? 32 : 0), indices = 0, sets;
     uint32_t native[32], task[4] = { 0 }, secondary_task[4] = { 0 }, used = 0;
     uint64_t fragment[SGX_USSE_WINDOW] = { 0 };
@@ -405,9 +412,9 @@ bool sgx_raster_draw(Psp2Sgx *s, unsigned draw, uint32_t record, const uint32_t 
     memset(s->ta_sa, 0, sizeof(s->ta_sa));
     uint32_t secondary = state[7], primary = state[9];
     if (!sgx_run_pds(s, (secondary & 0x7ffffff) << 4, secondary >> 27,
-                     0, 0, 0, 0, false, false, secondary_task, NULL) ||
+                     0, 0, 0, 0, 0, false, false, secondary_task, NULL) ||
         !sgx_run_pds(s, (primary & 0x7ffffff) << 4, primary >> 27,
-                     0, 0, 0, 0, false, false, task, &pixel) ||
+                     0, 0, 0, 0, 0, false, false, task, &pixel) ||
         secondary_task[3] > 1 || task[3] != 1 || s->ta_failed) {
         qemu_log_mask(LOG_GUEST_ERROR,
                       "psp2.sgx: raster draw %u PDS rejected: secondary=%08x "
@@ -509,7 +516,7 @@ bool sgx_raster_draw(Psp2Sgx *s, unsigned draw, uint32_t record, const uint32_t 
     }
     for (unsigned n = 0; n < vertices; n++) {
         const float *p = positions + n * 4;
-        const uint32_t *vertex = sgx_draw_vertex(s, draw, n), *outputs = vertex + 4;
+        const uint32_t *vertex = sgx_draw_vertex(scene, draw, n), *outputs = vertex + 4;
 
         for (unsigned k = 0; k < 4; k++) {
             memcpy(&positions[n * 4 + k], &vertex[k], 4);
