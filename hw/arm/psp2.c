@@ -50,6 +50,7 @@
 #include "hw/core/cpu.h"
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
+#include "target/arm/cpregs.h"
 #include "psp2.h"
 
 /*
@@ -67,6 +68,16 @@ static const struct { const char *name; uint16_t dtype; } psp2_kits[] = {
     { "test",    0x0001 },      /* ksceSblAimgrIsTest                        */
 };
 static uint16_t psp2_dtype = 0x0101;    /* the firmware booted is the DevKit build */
+/*
+ * Optional full ARM secure boot.  This names the common prefix of the four
+ * files produced when kernel_boot_loader.self is decrypted, for example
+ * "/dump/SLB2_dec/kernel_boot_loader.self".  The normal path starts at the
+ * already-decoded non-secure loader while this path starts at the reset vector
+ * installed by Second Loader and lets Sony's SKBL build the TrustZone world.
+ */
+static char *skbl_prefix;
+static char *skbl_auth_self;
+static char *skbl_prog_rvk;
 
 /* --------------------------------------------------------------------------------------
  * kbl_param: SceBootArgs as SBL leaves it (layout: vitasdk psp2kern/kernel/kbl/kbl.h, enso_ex
@@ -139,6 +150,14 @@ static void psp2_cpu_reset(void *opaque)
 
     cpu_reset(CPU(cpu));
 
+    if (skbl_prefix) {
+        /* Real ARM reset enters Secure SVC with the MMU off through the vector
+         * copied into scratch RAM by Second Loader.  cpu_reset() already
+         * supplies that architectural state. */
+        cpu_set_pc(CPU(cpu), 0);
+        return;
+    }
+
     /* SBL hands NSKBL a non-secure CPU with VFP/NEON usable and a monitor behind SMC. */
     /* non-secure, FIQs to monitor mode as SKBL leaves it (NSKBL never sets up an FIQ stack) */
     env->cp15.scr_el3 |= SCR_NS | SCR_FIQ | SCR_AW | SCR_FW;
@@ -172,10 +191,50 @@ static void psp2_add_sdhci(hwaddr base, qemu_irq irq, DriveInfo *dinfo, bool emm
 }
 
 static char *cmep_firmware;
+static char *cmep_auth_firmware;
+
+/* Cortex-A9 Preload Engine User Accessibility Register.  SKBL clears it on
+ * every core before enabling caches.  The preload engine is only a cache
+ * performance hint, so a timing-independent emulator may implement it as
+ * read-as-zero/write-ignore. */
+static const ARMCPRegInfo psp2_cp_reginfo[] = {
+    { .name = "PLEUAR", .cp = 15, .opc1 = 0, .crn = 11, .crm = 1,
+      .opc2 = 0, .access = PL1_RW, .type = ARM_CP_NOP },
+    { .name = "PLECNR", .cp = 15, .opc1 = 0, .crn = 11, .crm = 2,
+      .opc2 = 1, .access = PL1_RW, .type = ARM_CP_NOP },
+    { .name = "PLECR", .cp = 15, .opc1 = 0, .crn = 11, .crm = 3,
+      .opc2 = 2, .access = PL1_RW, .type = ARM_CP_NOP },
+    { .name = "PLEIDR", .cp = 15, .opc1 = 0, .crn = 11, .crm = 0,
+      .opc2 = 2, .access = PL1_R, .type = ARM_CP_CONST,
+      .resetvalue = 0 },
+};
+
+static void psp2_load_skbl_piece(const char *suffix, hwaddr pa, hwaddr max)
+{
+    g_autofree char *path = g_strdup_printf("%s.%s", skbl_prefix, suffix);
+
+    if (load_image_targphys(path, pa, max, NULL) < 0) {
+        error_report("psp2: cannot load SKBL segment '%s'", path);
+        exit(1);
+    }
+}
+
+static ssize_t psp2_load_secure_blob(const char *what, const char *path,
+                                     hwaddr pa, hwaddr max)
+{
+    ssize_t size = load_image_targphys(path, pa, max, NULL);
+
+    if (size < 0) {
+        error_report("psp2: cannot load %s '%s'", what, path);
+        exit(1);
+    }
+    return size;
+}
 
 static void psp2_init(MachineState *machine)
 {
     DeviceState *cmep;
+    Psp2Maika *maika;
     MemoryRegion *sysmem = get_system_memory();
     MemoryRegion *lowram = g_new(MemoryRegion, 1);
     MemoryRegion *sram = g_new(MemoryRegion, 1);
@@ -190,8 +249,8 @@ static void psp2_init(MachineState *machine)
         error_report("psp2: this machine has exactly %d CPUs (use -smp %d)", PSP2_NCPUS, PSP2_NCPUS);
         exit(1);
     }
-    if (!machine->firmware) {
-        error_report("psp2: -bios nsbl.bin (the decrypted kernel_boot_loader) is required");
+    if (!machine->firmware && !skbl_prefix) {
+        error_report("psp2: -bios nsbl.bin or -M psp2,skbl=<kernel_boot_loader.self prefix> is required");
         exit(1);
     }
 
@@ -223,6 +282,7 @@ static void psp2_init(MachineState *machine)
 
         object_property_set_int(cpuobj, "reset-cbar", PSP2_MPCORE_BASE, &error_abort);
         qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
+        define_arm_cp_regs(ARM_CPU(cpuobj), psp2_cp_reginfo);
         qemu_register_reset(psp2_cpu_reset, ARM_CPU(cpuobj));
     }
 
@@ -261,8 +321,16 @@ static void psp2_init(MachineState *machine)
      * in no dump - so that Sony's own secure kernel runs.  Without it the core
      * stays in reset and psp2-secmon's HLE answers the ARM as before.
      */
-    cmep = psp2_add_cmep(cmep_firmware);
-    psp2_add_maika(sysmem, pic, cmep);
+    cmep = psp2_add_cmep(cmep_firmware, cmep_auth_firmware);
+    maika = psp2_add_maika(sysmem, pic, cmep);
+    if (cmep_firmware) {
+        /* HLE the state left by the unavailable on-chip MeP boot ROM before
+         * entering the injected plaintext secure kernel. */
+        psp2_maika_apply_first_loader_handoff(maika, psp2_dtype);
+    }
+    if (!skbl_prefix) {
+        psp2_secmon_connect_maika(maika);
+    }
 
     /*
      * Venezia stays in reset until ScePervasive releases it; without a firmware
@@ -289,12 +357,85 @@ static void psp2_init(MachineState *machine)
     psp2_add_sdhci(0xE0C20000, PSP2_IRQ(pic, PSP2_IRQ_SDIF3), NULL, false);
 
     /* Boot state */
-    if (load_image_targphys(machine->firmware, PSP2_NSBL_BASE, PSP2_NSBL_MAX, NULL) < 0) {
-        error_report("psp2: cannot load '%s'", machine->firmware);
-        exit(1);
-    }
     psp2_build_kbl_param(kbl_param);
-    rom_add_blob_fixed("psp2.kbl_param", kbl_param, sizeof(kbl_param), PSP2_KBL_PARAM);
+    if (skbl_prefix) {
+        const hwaddr auth_pa = 0x40000500;
+        hwaddr rvk_pa;
+        ssize_t auth_size, rvk_size;
+
+        if (!skbl_auth_self || !skbl_prog_rvk) {
+            error_report("psp2: skbl-auth-self and skbl-prog-rvk are required "
+                         "with skbl");
+            exit(1);
+        }
+        /* Second Loader places the SLB2 payloads consecutively in secure
+         * DRAM, rounding each file up to an eMMC sector.  SceSblSmsched turns
+         * these addresses into the page list consumed by secure_kernel. */
+        auth_size = psp2_load_secure_blob("kprx_auth SELF", skbl_auth_self,
+                                          auth_pa, 0x4001fd00 - auth_pa);
+        rvk_pa = QEMU_ALIGN_UP(auth_pa + auth_size, 0x200);
+        rvk_size = psp2_load_secure_blob("program revoke list", skbl_prog_rvk,
+                                         rvk_pa, 0x4001fd00 - rvk_pa);
+        stl_le_p(kbl_param + 0x90, auth_pa);
+        stl_le_p(kbl_param + 0x94, auth_size);
+        stl_le_p(kbl_param + 0x98, rvk_pa);
+        stl_le_p(kbl_param + 0x9c, rvk_size);
+
+        psp2_load_skbl_piece("seg00", 0x00000000, 0x00000100);
+        psp2_load_skbl_piece("seg01", 0x40020000, 0x00037400);
+        psp2_load_skbl_piece("seg02", 0x40057400, 0x00000100);
+        psp2_load_skbl_piece("seg03", 0x50000000, PSP2_NSBL_MAX);
+        /* Second Loader writes the handoff copy into SPAD32K at 0x1f000100,
+         * visible through the ARM boot alias at 0x00000100.  SKBL consumes
+         * that copy while constructing its private working block. */
+        rom_add_blob_fixed("psp2.skbl_spad_param", kbl_param,
+                           sizeof(kbl_param), 0x00000100);
+        /* Preserve the canonical secure-DRAM copy left by Second Loader.
+         * SKBL creates the non-secure copy while handing off to NSKBL. */
+        rom_add_blob_fixed("psp2.skbl_param", kbl_param, sizeof(kbl_param),
+                           0x40073570);
+    } else {
+        if (load_image_targphys(machine->firmware, PSP2_NSBL_BASE,
+                                PSP2_NSBL_MAX, NULL) < 0) {
+            error_report("psp2: cannot load '%s'", machine->firmware);
+            exit(1);
+        }
+        rom_add_blob_fixed("psp2.kbl_param", kbl_param, sizeof(kbl_param),
+                           PSP2_KBL_PARAM);
+    }
+}
+
+static char *psp2_get_skbl(Object *obj, Error **errp)
+{
+    return g_strdup(skbl_prefix);
+}
+
+static void psp2_set_skbl(Object *obj, const char *value, Error **errp)
+{
+    g_free(skbl_prefix);
+    skbl_prefix = g_strdup(value);
+}
+
+static char *psp2_get_skbl_auth_self(Object *obj, Error **errp)
+{
+    return g_strdup(skbl_auth_self);
+}
+
+static void psp2_set_skbl_auth_self(Object *obj, const char *value, Error **errp)
+{
+    g_free(skbl_auth_self);
+    skbl_auth_self = g_strdup(value);
+}
+
+static char *psp2_get_skbl_prog_rvk(Object *obj, Error **errp)
+{
+    return g_strdup(skbl_prog_rvk);
+}
+
+static void psp2_set_skbl_prog_rvk(Object *obj, const char *value, Error **errp)
+{
+    g_free(skbl_prog_rvk);
+    skbl_prog_rvk = g_strdup(value);
 }
 
 static char *psp2_get_cmep(Object *obj, Error **errp)
@@ -306,6 +447,17 @@ static void psp2_set_cmep(Object *obj, const char *value, Error **errp)
 {
     g_free(cmep_firmware);
     cmep_firmware = g_strdup(value);
+}
+
+static char *psp2_get_cmep_auth(Object *obj, Error **errp)
+{
+    return g_strdup(cmep_auth_firmware);
+}
+
+static void psp2_set_cmep_auth(Object *obj, const char *value, Error **errp)
+{
+    g_free(cmep_auth_firmware);
+    cmep_auth_firmware = g_strdup(value);
 }
 
 static char *psp2_get_kit(Object *obj, Error **errp)
@@ -403,6 +555,25 @@ static void psp2_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "cmep",
         "flat Cmep image to load at 0x00800000 and start, "
         "normally slb2/secure_kernel.bin");
+    object_class_property_add_str(oc, "cmep-auth", psp2_get_cmep_auth,
+                                  psp2_set_cmep_auth);
+    object_class_property_set_description(oc, "cmep-auth",
+        "MeP ELF left resident at 0x0080b000 by Second Loader, normally "
+        "slb2/kprx_auth_sm.elf");
+    object_class_property_add_str(oc, "skbl", psp2_get_skbl, psp2_set_skbl);
+    object_class_property_set_description(oc, "skbl",
+        "common prefix of decrypted kernel_boot_loader.self.seg00..seg03; "
+        "boot Sony's ARM Secure Kernel Boot Loader from its reset vector");
+    object_class_property_add_str(oc, "skbl-auth-self",
+                                  psp2_get_skbl_auth_self,
+                                  psp2_set_skbl_auth_self);
+    object_class_property_set_description(oc, "skbl-auth-self",
+        "original SLB2 kprx_auth_sm.self placed in secure DRAM by Second Loader");
+    object_class_property_add_str(oc, "skbl-prog-rvk",
+                                  psp2_get_skbl_prog_rvk,
+                                  psp2_set_skbl_prog_rvk);
+    object_class_property_set_description(oc, "skbl-prog-rvk",
+        "original SLB2 prog_rvk.srvk placed after kprx_auth_sm.self");
 }
 
 static const TypeInfo psp2_machine_type = {

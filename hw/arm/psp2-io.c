@@ -922,6 +922,29 @@ static void psp2_pervasive_write(void *opaque, hwaddr addr, uint64_t value, unsi
 {
     Psp2Pervasive *p = opaque;
 
+    /*
+     * Sony's secure ARM firmware writes bit 0 to +0x54/+0x58/+0x5c/+0x60,
+     * waits for it to clear, then acknowledges +0xc0 bits 1/2/3/4 respectively.
+     * In particular, the +0x58 poll blocks CPU2 while Pamgr waits to migrate
+     * its startup thread to CPU1.
+     * Complete these observed commands synchronously; physical operation
+     * details and latency are not known. They are not ARM core resets.
+     */
+    if (addr >= 0x0054 && addr <= 0x0060 && !(addr & 3)) {
+        unsigned done_bit = (addr - 0x0050) / 4;
+
+        p->regs[addr / 4] = 0;
+        if (value & 1) {
+            p->regs[0x00c0 / 4] |= 1u << done_bit;
+        }
+        return;
+    }
+    if (addr == 0x00c0) {
+        /* Completion status is acknowledged by writing its asserted bit. */
+        p->regs[addr / 4] &= ~(uint32_t)value;
+        return;
+    }
+
     /* The mailbox words have their own write semantics; nothing plain-stores them. */
     if (addr >= PSP2_MAILBOX_STATUS
         && addr < PSP2_MAILBOX_STATUS + PSP2_MAILBOX_SLOTS * 4) {

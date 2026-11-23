@@ -320,6 +320,14 @@ void mep_raise_irq(MepCpu *cpu, uint32_t num)
     __atomic_fetch_or(&cpu->irq_raise, 1u << (num & 31), __ATOMIC_RELEASE);
 }
 
+void mep_clear_irq(MepCpu *cpu, uint32_t num)
+{
+    uint32_t mask = ~(1u << (num & 31));
+
+    __atomic_fetch_and(&cpu->irq_raise, mask, __ATOMIC_RELEASE);
+    __atomic_fetch_and(&cpu->cbus[MEP_CBUS_ISR], mask, __ATOMIC_RELEASE);
+}
+
 void mep_set_irq_level(MepCpu *cpu, uint32_t num, bool asserted)
 {
     if (asserted) {
@@ -372,10 +380,14 @@ void mep_step(MepCpu *cpu)
     }
 
     if (__atomic_load_n(&cpu->irq_raise, __ATOMIC_ACQUIRE)) {
-        cpu->cbus[MEP_CBUS_ISR] |=
-            __atomic_exchange_n(&cpu->irq_raise, 0, __ATOMIC_ACQUIRE);
+        __atomic_fetch_or(&cpu->cbus[MEP_CBUS_ISR],
+                          __atomic_exchange_n(&cpu->irq_raise, 0,
+                                              __ATOMIC_ACQUIRE),
+                          __ATOMIC_ACQ_REL);
     }
-    cpu->cbus[MEP_CBUS_ISR] |= __atomic_load_n(&cpu->irq_level, __ATOMIC_ACQUIRE);
+    __atomic_fetch_or(&cpu->cbus[MEP_CBUS_ISR],
+                      __atomic_load_n(&cpu->irq_level, __ATOMIC_ACQUIRE),
+                      __ATOMIC_ACQ_REL);
 
     /* SWI requests remain pending while masked, just like the MeP SID model.
      * PSW bits 4..7 enable EXC's corresponding software interrupt sources;
@@ -391,7 +403,9 @@ void mep_step(MepCpu *cpu)
     }
 
     if (cpu->rpb_in <= 0 && (CRN(psw) & MEP_PSW_IEC)) {
-        uint32_t pending = cpu->cbus[MEP_CBUS_ISR] & cpu->cbus[MEP_CBUS_IER];
+        uint32_t pending =
+            __atomic_load_n(&cpu->cbus[MEP_CBUS_ISR], __ATOMIC_ACQUIRE) &
+            cpu->cbus[MEP_CBUS_IER] & mep_irq_accepts(cpu);
         if (pending) {
             unsigned num = 0;
             while (!(pending & (1u << num))) {
@@ -401,7 +415,8 @@ void mep_step(MepCpu *cpu)
             cpu->cbus[MEP_CBUS_IVR] =
                 (cpu->cbus[MEP_CBUS_IVR] & ~0xf0f8u) | (num << 3) |
                 (mep_irq_level(cpu, num) << 12);
-            cpu->cbus[MEP_CBUS_ISR] &= ~(1u << num);
+            __atomic_fetch_and(&cpu->cbus[MEP_CBUS_ISR], ~(1u << num),
+                               __ATOMIC_ACQ_REL);
             mep_take(cpu, MEP_VEC_IRQ + 4 * num, CRN(pc));
         }
     }

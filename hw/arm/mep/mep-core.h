@@ -186,6 +186,7 @@ bool mep_ivc2_slot(MepCpu *cpu, MepSlot slot, uint32_t insn);
 void mep_reset(MepCpu *cpu, uint32_t vector_base);
 void mep_step(MepCpu *cpu);
 void mep_raise_irq(MepCpu *cpu, uint32_t num);
+void mep_clear_irq(MepCpu *cpu, uint32_t num);
 void mep_set_irq_level(MepCpu *cpu, uint32_t num, bool asserted);
 void mep_dump_regs(MepCpu *cpu, void (*out)(void *, const char *), void *arg);
 const char *mep_creg_name(unsigned n);

@@ -81,10 +81,26 @@ void psp2_add_dmacs(MemoryRegion *sysmem, qemu_irq *pic);
  * the secure world is answered by the psp2-secmon HLE until the MAIKA mailbox
  * and key ring are modelled well enough to run Sony's secure_kernel for real.
  */
-DeviceState *psp2_add_cmep(const char *firmware);
+DeviceState *psp2_add_cmep(const char *firmware, const char *auth_firmware);
 MemoryRegion *psp2_cmep_container(DeviceState *dev);
+bool psp2_cmep_dma_read(DeviceState *dev, uint32_t addr, void *buf,
+                        size_t len);
+bool psp2_cmep_dma_write(DeviceState *dev, uint32_t addr, const void *buf,
+                         size_t len);
 /* The MAIKA register file at 0xE0000000 that the ARM and the Cmep share. */
-void psp2_add_maika(MemoryRegion *sysmem, qemu_irq *pic, DeviceState *cmep);
+typedef struct Psp2Maika Psp2Maika;
+typedef void (*Psp2MaikaCry2ArmNotify)(void *opaque, unsigned channel,
+                                      uint32_t value);
+Psp2Maika *psp2_add_maika(MemoryRegion *sysmem, qemu_irq *pic,
+                          DeviceState *cmep);
+void psp2_maika_set_arm_notify(Psp2Maika *s,
+                               Psp2MaikaCry2ArmNotify notify,
+                               void *opaque);
+void psp2_maika_arm_write(Psp2Maika *s, hwaddr mailbox_offset,
+                          uint32_t value);
+void psp2_maika_apply_first_loader_handoff(Psp2Maika *s,
+                                            uint16_t device_type);
+void psp2_secmon_connect_maika(Psp2Maika *maika);
 void psp2_cmep_set_reset(DeviceState *dev, bool assert_reset);
 
 /* Venezia, the MeP media processor (psp2-venezia.c). */
@@ -99,6 +115,7 @@ void psp2_io_set_venezia(DeviceState *dev);
 /* The SGX543MP4+ GPU and its microkernel (psp2-sgx.c). */
 void psp2_add_sgx(MemoryRegion *sysmem, qemu_irq *pic);
 bool psp2_cmep_is_running(DeviceState *dev);
+uint32_t psp2_cmep_pc(DeviceState *dev);
 
 /* One MeP core (hw/arm/mep/mep-core.h), migrated by both the Cmep and Venezia. */
 extern const VMStateDescription vmstate_psp2_mep_cpu;
