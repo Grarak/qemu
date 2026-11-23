@@ -93,6 +93,12 @@ void psp2_syscon_boot_state(uint32_t *context_pa, uint32_t *wakeup_factor);
 bool psp2_gpu_in_reset(void);
 /* The GPU domain entered reset: the SGX model resets (psp2-sgx.c). */
 void psp2_sgx_domain_reset(void);
+/*
+ * The PA's GPU trace (psp2.c) counts the SGX's busy time: the TA or the 3D unit starting
+ * (busy) or finishing work. Callable from any thread.
+ */
+enum { PSP2_PA_GPU_TA, PSP2_PA_GPU_3D };
+void psp2_pa_gpu_busy(unsigned unit, bool busy);
 
 /* Legacy direct-NSKBL fallback: an SMC trampoline into the C stand-in device.
  * Full SKBL installs and owns its own MVBAR table. */
@@ -323,5 +329,7 @@ bool psp2_oled_visible(void);
 bool psp2_pervasive_dsi_clocked(int head);
 bool psp2_pervasive_csi_clocked(unsigned port);
 bool psp2_pervasive_csi_in_reset(unsigned port);
+/* The SGX core clock BaseClk +0x10 selects, in Hz. */
+uint32_t psp2_pervasive_gpu_hz(void);
 
 #endif /* HW_ARM_PSP2_H */

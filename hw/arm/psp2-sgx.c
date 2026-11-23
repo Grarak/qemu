@@ -1027,6 +1027,7 @@ static const struct {
 /* The end of a TA and of a render in every bank's EVENT_STATUS (psp2-sgx-internal.h). */
 void sgx_event_ta_end(Psp2Sgx *s)
 {
+    psp2_pa_gpu_busy(PSP2_PA_GPU_TA, false);
     s->regs[SGX_EVENT_STATUS / 4] |= SGX_TA_FINISHED;
     s->regs[(0x4000 + SGX_EVENT_STATUS) / 4] |= SGX_TA_FINISHED;
     for (unsigned core = 0; core < SGX_NCORES; core++) {
@@ -1038,6 +1039,8 @@ void sgx_event_render_end(Psp2Sgx *s)
 {
     const uint32_t bits = SGX_PIXELBE_END_RENDER |
                           (s->regs[SGX_DPM_3D_DEALLOCATE / 4] ? SGX_DPM_3D_MEM_FREE : 0);
+
+    psp2_pa_gpu_busy(PSP2_PA_GPU_3D, false);
 
     s->regs[SGX_EVENT_STATUS / 4] |= bits;
     s->regs[(0x4000 + SGX_EVENT_STATUS) / 4] |= bits;
@@ -1158,6 +1161,7 @@ bool sgx_ta_claim_scene(Psp2Sgx *s)
 
 void sgx_ta_start(Psp2Sgx *s, uint32_t directory, uint32_t pc)
 {
+    psp2_pa_gpu_busy(PSP2_PA_GPU_TA, true);
     sgx_vertex_partial_clear(s);
     sgx_texture_memo_clear(s);
     /* Vertex tasks sample memory as it is when the TA starts. */
@@ -1293,6 +1297,7 @@ void sgx_reg_write(Psp2Sgx *s, uint32_t off, uint32_t val, bool host)
     if (base == 0x0428 && (val & 1)) {
         /* The render finds its scene through its region array (sgx_isp_tick). */
         if (!s->isp_status) {
+            psp2_pa_gpu_busy(PSP2_PA_GPU_3D, true);
             s->isp_status = 1;
             s->kicked = true;
             sgx_schedule(s);
@@ -1896,6 +1901,8 @@ static void sgx_reset(Psp2Sgx *s, bool full)
     qatomic_set(&s->tick_due, false);
     qatomic_set(&s->event_due, false);
     s->isp_status = 0;
+    psp2_pa_gpu_busy(PSP2_PA_GPU_TA, false);
+    psp2_pa_gpu_busy(PSP2_PA_GPU_3D, false);
     s->pds_fetch_valid = false;
     /* The draws these were filling in are being dropped with the scenes. */
     sgx_vertex_drop(s);

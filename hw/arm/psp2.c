@@ -48,6 +48,7 @@
 #include "system/system.h"
 #include "system/tcg.h"
 #include "qemu/timer.h"
+#include "qemu/lockable.h"
 #include "qemu/guest-random.h"
 #include "system/memory.h"
 #include "system/address-spaces.h"
@@ -435,6 +436,338 @@ static void psp2_cpu_reset(void *opaque)
     cpu_set_pc(CPU(cpu), PSP2_NSBL_BASE);
 }
 
+/*
+ * The Cortex-A9 CoreSight debug blocks, one per core 0x2000 apart from 0xE3310000 (the PMU in
+ * the page after each, not modelled). Only the external view a sampler needs: DBGPCSR, the
+ * identification registers and DBGAUTHSTATUS. DBGPCSR is "a recent PC" of its core, the
+ * instruction's address plus 8 in ARM state and plus 4 with bit 0 set in Thumb state, and
+ * 0xFFFFFFFF while the core is in the secure world (secure non-invasive debug disabled).
+ *
+ * A running vCPU's env->regs[15] is only written on unchained TB exits, so another thread
+ * reading it can see a PC from long ago. A read instead returns the PC the core had at the
+ * previous read and queues work on it: the work runs after the core leaves its TB with an
+ * exact PC, a sampling period behind, which is what a sampler polling at a fixed rate sees.
+ */
+#define PSP2_DBG_BASE        0xE3310000
+#define PSP2_DBG_STRIDE      0x2000
+#define PSP2_DBGPCSR_IDLE    0xFFFFFFFFu
+/* Non-secure invasive and non-invasive debug enabled, secure both implemented but disabled. */
+#define PSP2_DBGAUTHSTATUS   0xAF
+
+static uint32_t psp2_dbg_pcsr[PSP2_NCPUS];
+static bool psp2_dbg_pending[PSP2_NCPUS];
+
+static void psp2_dbg_sample(CPUState *cs, run_on_cpu_data data)
+{
+    CPUARMState *env = &ARM_CPU(cs)->env;
+    uint32_t pc = env->regs[15];
+
+    qatomic_set(&psp2_dbg_pcsr[cs->cpu_index],
+                arm_is_secure(env) ? PSP2_DBGPCSR_IDLE : env->thumb ? (pc + 4) | 1 : pc + 8);
+    qatomic_set(&psp2_dbg_pending[cs->cpu_index], false);
+}
+
+static uint64_t psp2_dbg_read(void *opaque, hwaddr addr, unsigned size)
+{
+    unsigned n = addr / PSP2_DBG_STRIDE;
+    hwaddr offset = addr % PSP2_DBG_STRIDE;
+    CPUState *cs = qemu_get_cpu(n);
+    static const uint8_t cidr[4] = { 0x0d, 0x90, 0x05, 0xb1 };  /* a CoreSight component */
+
+    if (!cs || offset >= 0x1000) {
+        return 0;
+    }
+    switch (offset) {
+    case 0x000:     /* DBGDIDR */
+        return ARM_CPU(cs)->isar.dbgdidr;
+    case 0x084: {   /* DBGPCSR */
+        uint32_t value = qatomic_read(&psp2_dbg_pcsr[n]);
+
+        if (!qatomic_xchg(&psp2_dbg_pending[n], true)) {
+            async_run_on_cpu(cs, psp2_dbg_sample, RUN_ON_CPU_NULL);
+        }
+        return value;
+    }
+    case 0xfb4:     /* DBGLSR: lock implemented, locked */
+        return 3;
+    case 0xfb8:
+        return PSP2_DBGAUTHSTATUS;
+    case 0xff0 ... 0xffc:
+        return cidr[(offset - 0xff0) / 4];
+    default:
+        return 0;
+    }
+}
+
+static void psp2_dbg_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+}
+
+static const MemoryRegionOps psp2_dbg_ops = {
+    .read = psp2_dbg_read,
+    .write = psp2_dbg_write,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+static void psp2_add_coresight(MemoryRegion *sysmem)
+{
+    MemoryRegion *mr = g_new(MemoryRegion, 1);
+
+    for (unsigned n = 0; n < PSP2_NCPUS; n++) {
+        psp2_dbg_pcsr[n] = PSP2_DBGPCSR_IDLE;
+    }
+    memory_region_init_io(mr, NULL, &psp2_dbg_ops, NULL, "psp2.coresight-debug",
+                          PSP2_NCPUS * PSP2_DBG_STRIDE);
+    memory_region_add_subregion(sysmem, PSP2_DBG_BASE, mr);
+}
+
+/*
+ * The Performance Analyzer (ScePfmReg, 0xE50D0000, interrupt 0xF4), driven
+ * by ScePamgr. Modelled from pamgr's use of it and from what SceRazorHud's decoder reads out of
+ * the trace (0x81008ffc, 0x81008680), nothing from hardware:
+ *   +0x80       1 starts and 0 stops collection (+0x1100 does the same for a capture)
+ *   +0x84       status: bit 0 running, bit 1 the buffer holds trace data, bit 2 it filled up;
+ *               pamgr's start and stop poll it and sceKernelPaGetTraceBufferStatus returns it
+ *   +0x88/+0x8c 64-bit timebase, sceKernelPaGetTimebaseFrequency's 333 MHz; every pamgr
+ *               timeout counts on it
+ *   +0x1080     trace selection, bit 3 the GPU trace
+ *   +0x1084     trace buffer (physical), +0x1088 write pointer, +0x108c size
+ *   +0x1140+4n / +0x1150+4n  GPU core n's counter selects (_sceKernelPaAddGpuTraceByKey)
+ *   +0x1194     low half: the GPU sample period in timebase ticks
+ *   +0x10bc     bit 0 "claimed", set by pamgr's init
+ *
+ * With the GPU trace selected, collection writes one sample per period into the buffer in
+ * 128-byte blocks: a u16 sequence number, seven u16 entry tags (high byte the type, 0x61 a GPU
+ * sample, low byte the entry's index within its sample) and seven 16-byte entries. A sample's
+ * first entry holds the 48-bit timebase at the start of its period and the first five
+ * counters, each further entry eight more: every core's counters in turn, the +0x1140
+ * selects' bits from low to high, then the +0x1150 selects'. A counter counts GPU clocks (at the
+ * rate BaseClk +0x10 selects, psp2_pervasive_gpu_hz) in the
+ * period. The selects Razor uses for job intervals are modelled: +0x1150 bit 24 counts the TA
+ * (vertex) busy, bit 25 the 3D (fragment) busy, bit 26 the firmware busy, which stays 0. The
+ * TA runs on core 0 and a render on every core; the others count 0. A full buffer stops the
+ * writes; the write pointer stays at its end.
+ */
+#define PSP2_PA_BASE         0xE50D0000
+#define PSP2_PA_SIZE         0x2000
+#define PSP2_PA_TIMEBASE_MHZ 333
+#define PSP2_PA_STATUS_RUNNING 1
+#define PSP2_PA_STATUS_DATA    2
+#define PSP2_PA_STATUS_FULL    4
+#define PSP2_PA_GPU_TRACE    8
+#define PSP2_PA_ENTRY_GPU    0x61
+#define PSP2_PA_GPU_CORES    4
+
+static uint32_t psp2_pa_regs[PSP2_PA_SIZE / 4];
+static QEMUTimer *psp2_pa_timer;
+static QemuMutex psp2_pa_lock;
+/* What the SGX is busy with (psp2_pa_gpu_busy), and the busy time in the current period. */
+static bool psp2_pa_busy[2];
+static int64_t psp2_pa_busy_since[2], psp2_pa_busy_ns[2], psp2_pa_period_start;
+static uint8_t psp2_pa_block[128];
+static unsigned psp2_pa_entries;
+static uint16_t psp2_pa_sequence;
+
+static uint64_t psp2_pa_timebase(void)
+{
+    return muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), PSP2_PA_TIMEBASE_MHZ, 1000);
+}
+
+static bool psp2_pa_gpu_tracing(void)
+{
+    return (psp2_pa_regs[0x80 / 4] & 1) && (psp2_pa_regs[0x1080 / 4] & PSP2_PA_GPU_TRACE);
+}
+
+static int64_t psp2_pa_period_ns(void)
+{
+    return MAX(psp2_pa_regs[0x1194 / 4] & 0xffff, 0x20) * 1000 / PSP2_PA_TIMEBASE_MHZ;
+}
+
+void psp2_pa_gpu_busy(unsigned unit, bool busy)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    QEMU_LOCK_GUARD(&psp2_pa_lock);
+    if (psp2_pa_busy[unit] == busy) {
+        return;
+    }
+    if (busy) {
+        psp2_pa_busy_since[unit] = now;
+    } else {
+        psp2_pa_busy_ns[unit] += now - MAX(psp2_pa_busy_since[unit], psp2_pa_period_start);
+    }
+    psp2_pa_busy[unit] = busy;
+}
+
+/* Write the block out once its seven entries are used, or at the end with what it holds. */
+static void psp2_pa_flush(bool partial)
+{
+    uint32_t base = psp2_pa_regs[0x1084 / 4], *wp = &psp2_pa_regs[0x1088 / 4];
+
+    if (!psp2_pa_entries || (psp2_pa_entries < 7 && !partial)) {
+        return;
+    }
+    if (*wp - base + sizeof(psp2_pa_block) > psp2_pa_regs[0x108c / 4]) {
+        psp2_pa_regs[0x84 / 4] |= PSP2_PA_STATUS_FULL;
+    } else {
+        stw_le_p(psp2_pa_block, psp2_pa_sequence++);
+        address_space_write(&address_space_memory, *wp, MEMTXATTRS_UNSPECIFIED, psp2_pa_block,
+                            sizeof(psp2_pa_block));
+        *wp += sizeof(psp2_pa_block);
+        psp2_pa_regs[0x84 / 4] |= PSP2_PA_STATUS_DATA;
+    }
+    memset(psp2_pa_block, 0, sizeof(psp2_pa_block));
+    psp2_pa_entries = 0;
+}
+
+static void psp2_pa_entry(uint8_t index, const uint8_t *entry)
+{
+    stw_le_p(psp2_pa_block + 2 + psp2_pa_entries * 2, PSP2_PA_ENTRY_GPU << 8 | index);
+    memcpy(psp2_pa_block + 16 + psp2_pa_entries * 16, entry, 16);
+    psp2_pa_entries++;
+    psp2_pa_flush(false);
+}
+
+/* One GPU sample: the counters of the period that started at @start (timebase ticks). */
+static void psp2_pa_sample(uint64_t start, const int64_t *busy_ns)
+{
+    uint16_t counters[PSP2_PA_GPU_CORES * 64];
+    uint32_t gpu_hz = psp2_pervasive_gpu_hz();
+    unsigned n = 0;
+    uint8_t entry[16] = { 0 };
+
+    for (unsigned core = 0; core < PSP2_PA_GPU_CORES; core++) {
+        uint64_t selects = psp2_pa_regs[0x1140 / 4 + core] |
+                           (uint64_t)psp2_pa_regs[0x1150 / 4 + core] << 32;
+
+        for (unsigned bit = 0; bit < 64; bit++) {
+            int64_t ns = 0;
+
+            if (!(selects >> bit & 1)) {
+                continue;
+            }
+            if (bit == 32 + 24 && core == 0) {
+                ns = busy_ns[PSP2_PA_GPU_TA];
+            } else if (bit == 32 + 25) {
+                ns = busy_ns[PSP2_PA_GPU_3D];
+            }
+            counters[n++] = MIN(muldiv64(ns, gpu_hz, NANOSECONDS_PER_SECOND), 0xffff);
+        }
+    }
+    stl_le_p(entry, start);
+    stw_le_p(entry + 4, start >> 32);
+    for (unsigned i = 0; i < 5; i++) {
+        stw_le_p(entry + 6 + i * 2, i < n ? counters[i] : 0);
+    }
+    psp2_pa_entry(0, entry);
+    for (unsigned i = 5, index = 1; i < n; i += 8, index++) {
+        memset(entry, 0, sizeof(entry));
+        for (unsigned j = 0; j < 8 && i + j < n; j++) {
+            stw_le_p(entry + j * 2, counters[i + j]);
+        }
+        psp2_pa_entry(index, entry);
+    }
+}
+
+/* The end of a sample period: sample it and start the next. */
+static void psp2_pa_tick(void *opaque)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), busy_ns[2];
+    uint64_t start;
+
+    if (!psp2_pa_gpu_tracing()) {
+        return;
+    }
+    WITH_QEMU_LOCK_GUARD(&psp2_pa_lock) {
+        for (unsigned unit = 0; unit < 2; unit++) {
+            busy_ns[unit] = psp2_pa_busy_ns[unit];
+            if (psp2_pa_busy[unit]) {
+                busy_ns[unit] += now - MAX(psp2_pa_busy_since[unit], psp2_pa_period_start);
+            }
+            psp2_pa_busy_ns[unit] = 0;
+        }
+        start = muldiv64(psp2_pa_period_start, PSP2_PA_TIMEBASE_MHZ, 1000);
+        psp2_pa_period_start = now;
+    }
+    if (!(psp2_pa_regs[0x84 / 4] & PSP2_PA_STATUS_FULL)) {
+        psp2_pa_sample(start, busy_ns);
+    }
+    timer_mod(psp2_pa_timer, now + psp2_pa_period_ns());
+}
+
+static uint64_t psp2_pa_read(void *opaque, hwaddr addr, unsigned size)
+{
+    switch (addr) {
+    case 0x84:
+        return psp2_pa_regs[0x84 / 4] |
+               ((psp2_pa_regs[0x80 / 4] | psp2_pa_regs[0x1100 / 4]) & PSP2_PA_STATUS_RUNNING);
+    case 0x88:
+        return (uint32_t)psp2_pa_timebase();
+    case 0x8c:
+        return psp2_pa_timebase() >> 32;
+    default:
+        return psp2_pa_regs[addr / 4];
+    }
+}
+
+static void psp2_pa_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    bool was_tracing = psp2_pa_gpu_tracing();
+
+    qemu_log_mask(LOG_UNIMP, "psp2.pa: write +0x%04" HWADDR_PRIx " = 0x%08" PRIx64 "\n",
+                  addr, value);
+    switch (addr) {
+    case 0x84:
+        return;
+    case 0x1084:
+        /* A new trace buffer starts out empty. */
+        psp2_pa_regs[0x84 / 4] &= ~(PSP2_PA_STATUS_DATA | PSP2_PA_STATUS_FULL);
+        psp2_pa_entries = 0;
+        memset(psp2_pa_block, 0, sizeof(psp2_pa_block));
+        break;
+    }
+    psp2_pa_regs[addr / 4] = value;
+    if (!was_tracing && psp2_pa_gpu_tracing()) {
+        WITH_QEMU_LOCK_GUARD(&psp2_pa_lock) {
+            psp2_pa_period_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            psp2_pa_busy_ns[0] = psp2_pa_busy_ns[1] = 0;
+        }
+        timer_mod(psp2_pa_timer, psp2_pa_period_start + psp2_pa_period_ns());
+    } else if (was_tracing && !psp2_pa_gpu_tracing()) {
+        timer_del(psp2_pa_timer);
+        psp2_pa_flush(true);
+    }
+}
+
+static const MemoryRegionOps psp2_pa_ops = {
+    .read = psp2_pa_read,
+    .write = psp2_pa_write,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+/* A reset clears the block: pamgr's init refuses a PA that still reads claimed (+0x10bc). */
+static void psp2_pa_reset(void *opaque)
+{
+    timer_del(psp2_pa_timer);
+    memset(psp2_pa_regs, 0, sizeof(psp2_pa_regs));
+    memset(psp2_pa_block, 0, sizeof(psp2_pa_block));
+    psp2_pa_entries = 0;
+    psp2_pa_sequence = 0;
+}
+
+static void psp2_add_pa(MemoryRegion *sysmem)
+{
+    MemoryRegion *mr = g_new(MemoryRegion, 1);
+
+    qemu_mutex_init(&psp2_pa_lock);
+    psp2_pa_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, psp2_pa_tick, NULL);
+    qemu_register_reset(psp2_pa_reset, NULL);
+    memory_region_init_io(mr, NULL, &psp2_pa_ops, NULL, "psp2.pa", PSP2_PA_SIZE);
+    memory_region_add_subregion(sysmem, PSP2_PA_BASE, mr);
+}
+
 static void psp2_add_sdhci(hwaddr base, qemu_irq irq, DriveInfo *dinfo,
                            bool emmc, bool robin)
 {
@@ -652,6 +985,8 @@ static void psp2_init(MachineState *machine)
 
     psp2_add_secmon(sysmem);
     psp2_add_vfpint(pic);
+    psp2_add_coresight(sysmem);
+    psp2_add_pa(sysmem);
     psp2_add_io(sysmem, pic, syscon_nvs_path, syscon_input, syscon_touch,
                 psp2_dtype == 0x0101, !psp2_pch1000);
     psp2_add_udcs(sysmem, pic);

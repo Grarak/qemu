@@ -1240,16 +1240,6 @@ static void psp2_syscon_resume(void *opaque)
 static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
                              const uint8_t *req, int req_len, uint8_t *data)
 {
-    if ((cmd == 0x0887 || (cmd == 0x088f && req_len >= 2 && req[1] == 2)) &&
-        PSP2_ENV_SET("PSP2_MOTION_SPI_TRACE")) {
-        fprintf(stderr, "MOTION_SYSCON cmd=%04x length=%d value=%02x ns=%" PRId64 "\n",
-                cmd, req_len, req_len > 0 ? req[0] : 0,
-                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
-    }
-    if (PSP2_ENV_SET("PSP2_SYSCON_TRACE")) {
-        fprintf(stderr, "SYSCON cmd=%04x len=%d sub=%02x\n", cmd, req_len,
-                req_len ? req[0] : 0);
-    }
     qemu_log_mask(LOG_UNIMP, "psp2.syscon: cmd 0x%04x len %d\n", cmd, req_len);
     switch (cmd) {
     case 0x00d2:
@@ -2661,6 +2651,20 @@ static void psp2_pervasive_baseclk_write(void *opaque, hwaddr addr, uint64_t val
     Psp2Pervasive *p = opaque;
 
     qatomic_set(&p->regs[(PSP2_PERVASIVE_BASECLK + addr) / 4], value);
+}
+
+/*
+ * The SGX core clock, from BaseClk +0x10's core selector (bits 31:16). The wiki's 0: 42,
+ * 1: 55, 2: 83, 3: 111, 5: 166 and 7: 222 MHz are 1332 MHz / 32, 24, 16, 12, 8 and 6;
+ * the unmeasured 4 and 6 are taken as /10 and /7.
+ */
+uint32_t psp2_pervasive_gpu_hz(void)
+{
+    static const uint8_t divisor[8] = { 32, 24, 16, 12, 10, 8, 7, 6 };
+    Psp2Pervasive *p = psp2_pervasive;
+    uint32_t selector = p ? qatomic_read(&p->regs[(PSP2_PERVASIVE_BASECLK + 0x10) / 4]) >> 16 : 3;
+
+    return 1332000000u / divisor[MIN(selector, 7)];
 }
 
 static const MemoryRegionOps psp2_pervasive_baseclk_ops = {
