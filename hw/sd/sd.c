@@ -198,6 +198,10 @@ struct SDState {
     uint32_t data_offset;
     size_t data_size;
     uint8_t data[512];
+    /* Host-side read-ahead for READ_MULTIPLE_BLOCK, keyed by backend offset */
+    uint8_t *read_ahead;
+    uint64_t read_ahead_start;
+    uint64_t read_ahead_len;
     struct {
         uint32_t write_counter;
         uint8_t key[RPMB_KEY_MAC_LEN];
@@ -211,6 +215,7 @@ struct SDState {
 };
 
 static void sd_realize(DeviceState *dev, Error **errp);
+static void sd_read_ahead_drop(SDState *sd);
 
 static const SDProto sd_proto_spi;
 static const SDProto sd_proto_emmc;
@@ -961,6 +966,7 @@ static void sd_reset(DeviceState *dev)
     sd->dat_lines = 0xf;
     sd->cmd_line = true;
     sd->multi_blk_cnt = 0;
+    sd_read_ahead_drop(sd);
 }
 
 static bool sd_get_inserted(SDState *sd)
@@ -1074,6 +1080,7 @@ static int sd_vmstate_pre_load(void *opaque)
      * is included, this will be replaced by the state restore.
      */
     sd_ocr_powerup(sd);
+    sd_read_ahead_drop(sd);
 
     return 0;
 }
@@ -1127,10 +1134,55 @@ static void sd_blk_read(SDState *sd, uint64_t addr, uint32_t len)
     }
 }
 
+/*
+ * Each backend request costs far more than copying a block, so a multiple
+ * block read fetches the blocks CMD23 announced, or SD_READ_AHEAD_BLOCKS for
+ * an open-ended read, in one request. The window is keyed by backend offset,
+ * so a partition switch needs no flush; every write drops it.
+ */
+#define SD_READ_AHEAD_BLOCKS 256
+
+static void sd_read_ahead_drop(SDState *sd)
+{
+    sd->read_ahead_len = 0;
+}
+
+static void sd_blk_read_multiple(SDState *sd, uint64_t addr, uint32_t len)
+{
+    uint64_t offset = addr + sd_part_offset(sd);
+    uint32_t blocks = sd->multi_blk_cnt ? sd->multi_blk_cnt
+                                        : SD_READ_AHEAD_BLOCKS;
+    uint64_t window = (uint64_t)len * MIN(blocks, SD_READ_AHEAD_BLOCKS);
+
+    if (sd->read_ahead_len && offset >= sd->read_ahead_start &&
+        offset - sd->read_ahead_start + len <= sd->read_ahead_len) {
+        trace_sdcard_read_block(addr, len);
+        memcpy(sd->data, sd->read_ahead + (offset - sd->read_ahead_start), len);
+        return;
+    }
+
+    sd_read_ahead_drop(sd);
+    if (sd->blk && window > len) {
+        if (!sd->read_ahead) {
+            sd->read_ahead = g_malloc(SD_READ_AHEAD_BLOCKS * sizeof(sd->data));
+        }
+        /* A window past the end of the image fails; read the block alone. */
+        if (blk_pread(sd->blk, offset, window, sd->read_ahead, 0) >= 0) {
+            trace_sdcard_read_block(addr, len);
+            sd->read_ahead_start = offset;
+            sd->read_ahead_len = window;
+            memcpy(sd->data, sd->read_ahead, len);
+            return;
+        }
+    }
+    sd_blk_read(sd, addr, len);
+}
+
 static void sd_blk_write(SDState *sd, uint64_t addr, uint32_t len)
 {
     trace_sdcard_write_block(addr, len);
     addr += sd_part_offset(sd);
+    sd_read_ahead_drop(sd);
     if (!sd->blk || blk_pwrite(sd->blk, addr, len, sd->data, 0) < 0) {
         fprintf(stderr, "sd_blk_write: write error on host side\n");
     }
@@ -1297,6 +1349,7 @@ static void emmc_rpmb_blk_write(SDState *sd, uint64_t addr, uint32_t len)
         }
         sd->rpmb.result.address = frame->address;
         addr = lduw_be_p(&frame->address) * RPMB_DATA_LEN + sd_part_offset(sd);
+        sd_read_ahead_drop(sd);
         if (blk_pwrite(sd->blk, addr, RPMB_DATA_LEN, frame->data, 0) < 0) {
             error_report("sd_blk_write: write error on host side");
             stw_be_p(&sd->rpmb.result.result, RPMB_RESULT_WRITE_FAILURE);
@@ -2856,27 +2909,28 @@ static size_t sd_read_data(SDState *sd, void *buf, size_t length)
         break;
 
     case 18:  /* CMD18:  READ_MULTIPLE_BLOCK */
-        /*
-         * We will only read one byte at a time. We will be called again with
-         * the remaining buffer.
-         */
-        length = 1;
-
         if (sd->data_offset == 0) {
             if (!address_in_range(sd, "READ_MULTIPLE_BLOCK",
                                   sd->data_start, io_len)) {
                 *value = dummy_byte;
-                return length;
+                return 1;
             }
             partition_access = sd->ext_csd[EXT_CSD_PART_CONFIG]
                     & EXT_CSD_PART_CONFIG_ACC_MASK;
             if (partition_access == EXT_CSD_PART_CONFIG_ACC_RPMB) {
                 emmc_rpmb_blk_read(sd, sd->data_start, io_len);
             } else {
-                sd_blk_read(sd, sd->data_start, io_len);
+                sd_blk_read_multiple(sd, sd->data_start, io_len);
             }
         }
-        *value = sd->data[sd->data_offset++];
+        /*
+         * Hand out at most the rest of the current block. We will be called
+         * again with the remaining buffer.
+         */
+        length = sd->data_offset < io_len ?
+                 MIN(length, io_len - sd->data_offset) : 1;
+        memcpy(value, sd->data + sd->data_offset, length);
+        sd->data_offset += length;
 
         if (sd->data_offset >= io_len) {
             sd->data_start += io_len;
@@ -3078,6 +3132,7 @@ static void sd_instance_finalize(Object *obj)
     SDState *sd = SDMMC_COMMON(obj);
 
     timer_free(sd->ocr_power_timer);
+    g_free(sd->read_ahead);
 }
 
 static void sd_blk_size_error(SDState *sd, int64_t blk_size,
