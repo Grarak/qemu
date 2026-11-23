@@ -195,6 +195,11 @@ bool psp2_hle_update_service(hwaddr ctx);
  */
 extern bool psp2_npdrm_rsa_root_set;
 extern uint8_t psp2_npdrm_rsa_root[0x100];
+/* Emulator-owned AES-XTS data/tweak keys provisioned as keyring 0x502/0x503. */
+#define PSP2_SECURE_NVS_KEY_SIZE 16
+extern bool psp2_secure_nvs_keys_set;
+extern uint8_t psp2_secure_nvs_keys[2][PSP2_SECURE_NVS_KEY_SIZE];
+extern uint8_t psp2_ernie_session_key[16];
 void psp2_npdrm_patch_moduli(uint32_t text_va);
 /*
  * Encrypted SceMsif ECDSA table produced by tools/mkmsif.py.  The table keeps

@@ -9,6 +9,7 @@
 
 #include "qemu/osdep.h"
 #include "system/tcg.h"
+#include "psp2-syscon-secure.h"
 #include "qemu/cutils.h"
 #include "qemu/units.h"
 #include "qemu/error-report.h"
@@ -1103,6 +1104,12 @@ static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
     }
     qemu_log_mask(LOG_UNIMP, "psp2.syscon: cmd 0x%04x len %d\n", cmd, req_len);
     switch (cmd) {
+    case 0x00d2:
+        if (!psp2_secure_nvs_keys_set) {
+            return -1;
+        }
+        return psp2_syscon_secure_read(psp2_ernie_session_key, sc->nvs, 0x400,
+                                      req, req_len, data);
     case 0x0001:    /* Ernie firmware version */
         stl_le_p(data, 0x0100060d);
         return 4;

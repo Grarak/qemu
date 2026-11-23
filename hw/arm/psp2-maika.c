@@ -569,8 +569,7 @@ static bool psp2_maika_bigmac_transfer(Psp2Maika *s, unsigned channel)
                                      MEMTXATTRS_UNSPECIFIED, NULL);
             }
         }
-        psp2_hle_update_service(output);
-        psp2_hle_npdrm(output);
+        /* Secure-module replies are copied without post-processing. */
     }
     return true;
 }
@@ -1156,6 +1155,11 @@ void psp2_maika_apply_first_loader_handoff(Psp2Maika *s,
     /* Slot 0x50A: the QA flags Second Loader derives from the Qaf token (psp2-qaf.c). */
     memcpy(&s->keyring[0x50a][0], qa_flags, PSP2_QA_FLAGS_SIZE);
     s->allow_fake_kernel_self = (qa_flags[0xd] & 1) != 0;
+    if (psp2_secure_nvs_keys_set) {
+        memcpy(s->keyring[0x502], psp2_secure_nvs_keys[0], PSP2_SECURE_NVS_KEY_SIZE);
+        memcpy(s->keyring[0x503], psp2_secure_nvs_keys[1], PSP2_SECURE_NVS_KEY_SIZE);
+        memcpy(s->keyring[0x511], psp2_ernie_session_key, sizeof(psp2_ernie_session_key));
+    }
     for (unsigned bit = 0; bit < 21; bit++) {
         s->keyring_prot[0x501 + bit] =
             high_security_slots & (1u << bit) ? 0x18000003 : 0x10000007;

@@ -91,6 +91,10 @@ static char *qaf_root_path;
 static char *npdrm_rsa_root_path;
 bool psp2_npdrm_rsa_root_set;
 uint8_t psp2_npdrm_rsa_root[0x100];
+static char *secure_nvs_keys_path;
+bool psp2_secure_nvs_keys_set;
+uint8_t psp2_secure_nvs_keys[2][PSP2_SECURE_NVS_KEY_SIZE];
+uint8_t psp2_ernie_session_key[16];
 static char *msif_ecdsa_root_path;
 bool psp2_msif_ecdsa_root_set;
 uint8_t psp2_msif_ecdsa_root[PSP2_MSIF_ECDSA_TABLE_SIZE];
@@ -876,6 +880,41 @@ static void psp2_set_npdrm_rsa_root(Object *obj, const char *value, Error **errp
     psp2_npdrm_rsa_root_set = true;
 }
 
+static char *psp2_get_secure_nvs_keys(Object *obj, Error **errp)
+{
+    return g_strdup(secure_nvs_keys_path);
+}
+
+static void psp2_set_secure_nvs_keys(Object *obj, const char *value,
+                                     Error **errp)
+{
+    g_autofree char *keys = NULL;
+    gsize len = 0;
+
+    g_free(secure_nvs_keys_path);
+    psp2_secure_nvs_keys_set = false;
+    secure_nvs_keys_path = g_strdup(value);
+    if (!secure_nvs_keys_path) {
+        return;
+    }
+    if (!g_file_get_contents(secure_nvs_keys_path, &keys, &len, NULL) ||
+        len != sizeof(psp2_secure_nvs_keys)) {
+        error_setg(errp, "psp2: secure-nvs-keys needs a 32-byte file");
+        return;
+    }
+    memcpy(psp2_secure_nvs_keys, keys, sizeof(psp2_secure_nvs_keys));
+    GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
+    uint8_t digest[32];
+    gsize digest_size = sizeof(digest);
+    const char purpose[] = "psp2 Ernie session";
+    g_checksum_update(checksum, (const guchar *)keys, len);
+    g_checksum_update(checksum, (const guchar *)purpose, sizeof(purpose) - 1);
+    g_checksum_get_digest(checksum, digest, &digest_size);
+    g_checksum_free(checksum);
+    memcpy(psp2_ernie_session_key, digest, sizeof(psp2_ernie_session_key));
+    psp2_secure_nvs_keys_set = true;
+}
+
 static char *psp2_get_msif_ecdsa_root(Object *obj, Error **errp)
 {
     return g_strdup(msif_ecdsa_root_path);
@@ -1241,6 +1280,12 @@ static void psp2_machine_class_init(ObjectClass *oc, const void *data)
         "0x100-byte RSA modulus standing in for Sony's rif signing key: the four rif "
         "moduli in SceNpDrm's text are replaced with it as the module loads, so the "
         "genuine rif verify accepts licences signed by tools/mkrif.py's private key");
+    object_class_property_add_str(oc, "secure-nvs-keys",
+                                  psp2_get_secure_nvs_keys,
+                                  psp2_set_secure_nvs_keys);
+    object_class_property_set_description(oc, "secure-nvs-keys",
+        "32-byte AES-XTS data/tweak key pair provisioned in CMeP keyrings 0x502/0x503; "
+        "tools/mkqaf.py encrypts the matching secure Syscon NVS records");
     object_class_property_add_str(oc, "msif-ecdsa-root",
                                   psp2_get_msif_ecdsa_root,
                                   psp2_set_msif_ecdsa_root);

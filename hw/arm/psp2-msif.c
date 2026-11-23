@@ -292,6 +292,54 @@ static void psp2_msif_attribute(Psp2MsifState *s, uint8_t *a)
  * physical address in its port-1 request at +0x90. This moves data through
  * the controller DMA path, instead of confusing the TPC FIFO with storage.
  */
+static bool psp2_msif_dma(Psp2MsifState *s, uint8_t *buffer, size_t bytes,
+                         bool to_card)
+{
+    uint32_t address = ldl_le_p(s->regs + 0x90);
+    uint32_t next = ldl_le_p(s->regs + 0x94);
+    uint32_t flags = ldl_le_p(s->regs + 0x98);
+    size_t transferred = 0;
+
+    for (unsigned descriptor = 0; descriptor < 0x2000; descriptor++) {
+        size_t length = (flags & 0xffff) * 4;
+        MemTxResult result;
+
+        if (!length) {
+            length = 0x40000;
+        }
+        length = MIN(length, bytes - transferred);
+        if (to_card) {
+            result = address_space_read(&address_space_memory, address,
+                                        MEMTXATTRS_UNSPECIFIED,
+                                        buffer + transferred, length);
+        } else {
+            result = address_space_write(&address_space_memory, address,
+                                         MEMTXATTRS_UNSPECIFIED,
+                                         buffer + transferred, length);
+        }
+        if (result != MEMTX_OK) {
+            return false;
+        }
+        transferred += length;
+        if (transferred == bytes) {
+            return true;
+        }
+        if (!(flags & 0x40000000) || !next) {
+            return false;
+        }
+        uint8_t request[12];
+        if (address_space_read(&address_space_memory, next,
+                               MEMTXATTRS_UNSPECIFIED, request,
+                               sizeof(request)) != MEMTX_OK) {
+            return false;
+        }
+        address = ldl_le_p(request);
+        next = ldl_le_p(request + 4);
+        flags = ldl_le_p(request + 8);
+    }
+    return false;
+}
+
 static bool psp2_msif_memory_command(Psp2MsifState *s)
 {
     uint8_t command;
@@ -318,7 +366,7 @@ static bool psp2_msif_memory_command(Psp2MsifState *s)
              ((uint32_t)s->command_fifo[5] << 8) |
              s->command_fifo[6];
     dma_pa = ldl_le_p(s->regs + 0x90);
-    if (!count || count > 0xc0 || !dma_pa) {
+    if (!count || !dma_pa) {
         return false;
     }
     bytes = (size_t)count * 0x200;
@@ -330,8 +378,7 @@ static bool psp2_msif_memory_command(Psp2MsifState *s)
             return false;
         }
         psp2_msif_attribute(s, attribute);
-        return address_space_write(&address_space_memory, dma_pa, MEMTXATTRS_UNSPECIFIED,
-                                   attribute + offset, bytes) == MEMTX_OK;
+        return psp2_msif_dma(s, attribute + offset, bytes, false);
     }
     card_size = blk_getlength(s->blk);
     if (offset > card_size || bytes > card_size - offset) {
@@ -339,16 +386,13 @@ static bool psp2_msif_memory_command(Psp2MsifState *s)
     }
     buffer = g_malloc(bytes);
     if (command == 0x21) {
-        if (address_space_read(&address_space_memory, dma_pa,
-                               MEMTXATTRS_UNSPECIFIED, buffer, bytes) != MEMTX_OK) {
+        if (!psp2_msif_dma(s, buffer, bytes, true)) {
             return false;
         }
         ret = blk_pwrite(s->blk, offset, bytes, buffer, 0);
     } else {
         ret = blk_pread(s->blk, offset, bytes, buffer, 0);
-        if (ret >= 0 && address_space_write(&address_space_memory, dma_pa,
-                                            MEMTXATTRS_UNSPECIFIED, buffer,
-                                            bytes) != MEMTX_OK) {
+        if (ret >= 0 && !psp2_msif_dma(s, buffer, bytes, false)) {
             return false;
         }
     }
@@ -663,6 +707,9 @@ static bool psp2_msif_seq_tpc(Psp2MsifState *s, uint16_t tpc,
     if (code == MS_TPC_READ_LONG_DATA || code == MS_TPC_WRITE_LONG_DATA) {
         bool ok = psp2_msif_memory_command(s);
 
+        if (ok) {
+            stw_le_p(s->regs + 0x10, 0);
+        }
         psp2_msif_card_int(s, ok ? MS_INT_CED : MS_INT_CED | MS_INT_ERR);
         return ok;
     }
@@ -681,7 +728,14 @@ static bool psp2_msif_run_program(Psp2MsifState *s, uint8_t *result)
         uint16_t instruction = s->program[pc++ & 0xff];
         uint8_t high = instruction >> 8;
 
-        if (instruction == 0x0301) {
+        if (instruction == 0x0301 || instruction == 0x0005 ||
+            instruction == 0xe000) {
+            *result = reg[7] & 0xf;
+            return true;
+        }
+        if ((instruction == 0x0308 || instruction == 0x030b) &&
+            lduw_le_p(s->regs + 0x10) == 0 &&
+            s->card_regs[MS_REG_INT] == MS_INT_CED) {
             *result = reg[7] & 0xf;
             return true;
         }
@@ -704,7 +758,12 @@ static bool psp2_msif_run_program(Psp2MsifState *s, uint8_t *result)
             bool take = high == 0xa2 || (high == 0xa0 && condition) ||
                         (high == 0xa1 && !condition);
             if (take) {
-                pc = (instruction_pc + (int8_t)instruction) & 0xff;
+                int displacement = instruction & 0x7f;
+
+                if (displacement & 0x40) {
+                    displacement -= 0x80;
+                }
+                pc = (instruction_pc + displacement) & 0xff;
             }
             continue;
         }
@@ -727,22 +786,22 @@ static bool psp2_msif_run_program(Psp2MsifState *s, uint8_t *result)
             continue;
         }
         if (instruction == 0x62a9) {
-            pc = (pc + 1) & 0xff;
             stw_le_p(s->regs + 0x28, bswap16(reg[6]));
             continue;
         }
         switch (instruction) {
         case 0x0000:
-        case 0x0005:
         case 0x0204:
         case 0x0308:
         case 0x030b:
         case 0x0803:
         case 0x0b03:
-        case 0xe000:
             continue;
         case 0x6084:
+            pc = (pc + 1) & 0xff;
+            continue;
         case 0x8460:
+            condition = lduw_le_p(s->regs + 0x10) == 0;
             pc = (pc + 1) & 0xff;
             continue;
         default:
@@ -759,6 +818,7 @@ static void psp2_msif_reset_state(Psp2MsifState *s)
     /* A Memory Stick PRO with the serial interface, category and class 0 (0x81000700). */
     memset(s->card_regs, 0, sizeof(s->card_regs));
     s->card_regs[MS_REG_TYPE] = MS_TYPE_PRO;
+    s->card_regs[MS_REG_INT] = MS_INT_CED;
     s->read_addr = s->read_len = s->write_addr = s->write_len = 0;
     s->tpc_active = false;
     s->pio_command = 0;

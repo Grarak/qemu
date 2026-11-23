@@ -170,6 +170,7 @@ if have_system
     tests += {
       'test-psp2-sgx-shader': [qom, meson.project_source_root() / 'hw/arm/psp2-sgx-shader.c'],
       'test-psp2-sgx-region': [],
+      'test-psp2-syscon-secure': [crypto],
     }
   endif
 endif
