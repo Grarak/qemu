@@ -3385,6 +3385,21 @@ static void emmc_class_init(ObjectClass *klass, const void *data)
 #define ROBIN_PKT_DATA           0
 #define ROBIN_PKT_COMMAND        1
 #define ROBIN_PKT_EVENT          3
+#define ROBIN_BT_EVENT_DEPTH     8
+#define ROBIN_TX_DEPTH           16
+#define ROBIN_FRAME_MAX          1536
+/* Card-to-host data: a four-byte header, the RxPD and then the frame. */
+#define ROBIN_RXPD_SIZE          0x14
+#define ROBIN_BT_EVENT_SIZE      0x1fe
+/* Bluetooth SDIO packet types (Linux btmrvl): the four-byte header is a 24-bit
+ * length including the header and the type; 1 = HCI command, 2 = ACL,
+ * 3 = SCO, 4 = HCI event, 0xfe = Marvell vendor command or event. */
+#define ROBIN_BT_PKT_COMMAND     1
+#define ROBIN_BT_PKT_ACL         2
+#define ROBIN_BT_PKT_EVENT       4
+#define ROBIN_BT_PKT_VENDOR      0xfe
+#define ROBIN_BT_REG_CFG         0x00    /* bit 1: host power up (wake) */
+#define ROBIN_BT_REG_RX_LEN      0x62    /* packet length >> rx unit (0x63) */
 
 /* A host transfer is copied into one of these queues before it is serviced.
  * The queues are deliberately per SDIO function: WLAN and Bluetooth can be
@@ -3478,6 +3493,13 @@ typedef struct Psp2RobinState {
     char *ssid;
     uint8_t channel;
     uint8_t upload[ROBIN_NUM_FUNCS + 1][ROBIN_WORK_CHUNK];
+    /* Bluetooth function: card-to-host packets waiting behind the one on the port. */
+    uint8_t bt_events[ROBIN_BT_EVENT_DEPTH][ROBIN_BT_EVENT_SIZE];
+    unsigned bt_event_len[ROBIN_BT_EVENT_DEPTH];
+    unsigned bt_event_head, bt_event_count;
+    /* Bluetooth function: the host packet being assembled from 0x80-byte blocks. */
+    uint8_t bt_host[ROBIN_WORK_CHUNK];
+    unsigned bt_host_len;
     uint16_t upload_len[ROBIN_NUM_FUNCS + 1];
     bool wlan_hs_event_pending;
     bool wlan_scan_event_pending;   /* an extended scan's report is due */
@@ -4089,6 +4111,310 @@ static void robin_wlan_command_locked(Psp2RobinState *s, const uint8_t *packet,
     robin_wlan_next_upload_locked(s);
 }
 
+/*
+ * Bluetooth function (SDIO 02df:911a).  DevKit 3.65 SceBt
+ * drives it the way Linux btmrvl drives an SD8787: firmware status 0xfedc
+ * at 0x60, I/O port at 0x78..0x7a, rx unit at 0x63, RSR and mask 3, block
+ * size 0x80.  Host packets carry the four-byte header above; card packets
+ * are announced with the length in 0x62 and the upload interrupt, read from
+ * the port in 0x80-byte blocks (SceBt's receive worker at 0x8101b130).
+ * SceBt's bring-up (0x81002c88 and the event dispatcher 0x8100c848) is
+ * the standard HCI sequence: the Marvell module bring-up vendor command
+ * 0xfc5b answered by vendor event 0x5b, then Read BD_ADDR, Read Local
+ * Supported Features, Read Buffer Size and the controller configuration
+ * commands, each completed with a Command Complete event.  The controller
+ * here reports a Marvell BR/EDR 2.1 controller with no radio behind it: an
+ * inquiry completes with no results and a page times out.
+ */
+static void robin_bt_upload_locked(Psp2RobinState *s)
+{
+    unsigned len;
+
+    if (s->upload_len[ROBIN_BT_FUNC] || !s->bt_event_count) {
+        return;
+    }
+    len = s->bt_event_len[s->bt_event_head];
+    memcpy(s->upload[ROBIN_BT_FUNC], s->bt_events[s->bt_event_head], len);
+    s->bt_event_head = (s->bt_event_head + 1) % ROBIN_BT_EVENT_DEPTH;
+    s->bt_event_count--;
+    s->upload_len[ROBIN_BT_FUNC] = len;
+    /* rx unit register 0x63 reads 1: the length is in two-byte units */
+    s->regs[ROBIN_BT_FUNC][ROBIN_BT_REG_RX_LEN] = (len + 1) / 2;
+    s->regs[ROBIN_BT_FUNC][ROBIN_REG_INT_STATUS] |= ROBIN_INT_UPLOAD;
+    qemu_bh_schedule(s->irq_bh);
+}
+
+static void robin_bt_queue_locked(Psp2RobinState *s, uint8_t type,
+                                  const uint8_t *hci, unsigned len)
+{
+    unsigned slot;
+    uint8_t *frame;
+
+    if (len + 4 > ROBIN_BT_EVENT_SIZE || s->bt_event_count >= ROBIN_BT_EVENT_DEPTH) {
+        qemu_log_mask(LOG_GUEST_ERROR, "psp2.robin: bt event dropped\n");
+        return;
+    }
+    slot = (s->bt_event_head + s->bt_event_count) % ROBIN_BT_EVENT_DEPTH;
+    frame = s->bt_events[slot];
+    frame[0] = len + 4;
+    frame[1] = (len + 4) >> 8;
+    frame[2] = 0;
+    frame[3] = type;
+    memcpy(frame + 4, hci, len);
+    s->bt_event_len[slot] = len + 4;
+    s->bt_event_count++;
+    robin_bt_upload_locked(s);
+}
+
+static void robin_bt_vendor_event_locked(Psp2RobinState *s, const uint8_t *data,
+                                         unsigned len)
+{
+    uint8_t ev[0x40];
+
+    len = MIN(len, sizeof(ev) - 2);
+    ev[0] = 0xff;
+    ev[1] = len;
+    memcpy(ev + 2, data, len);
+    robin_bt_queue_locked(s, ROBIN_BT_PKT_VENDOR, ev, len + 2);
+}
+
+static void robin_bt_inquiry_done(void *opaque)
+{
+    Psp2RobinState *s = opaque;
+    static const uint8_t complete[] = { 0x01, 1, 0 };   /* Inquiry Complete: success */
+
+    qemu_mutex_lock(&s->chip_lock);
+    robin_bt_queue_locked(s, ROBIN_BT_PKT_EVENT, complete, sizeof(complete));
+    qemu_mutex_unlock(&s->chip_lock);
+}
+
+static void robin_bt_command_locked(Psp2RobinState *s, const uint8_t *packet,
+                                    unsigned length)
+{
+    uint8_t ev[0x110];
+    unsigned hdr_len, opcode, plen, n;
+    const uint8_t *params;
+
+    if (length < 7) {
+        return;
+    }
+    hdr_len = packet[0] | packet[1] << 8 | packet[2] << 16;
+    if (packet[3] == ROBIN_BT_PKT_ACL) {
+        return;                         /* no connection can exist: dropped */
+    }
+    if (hdr_len < 7 || hdr_len > length ||
+        (packet[3] != ROBIN_BT_PKT_COMMAND && packet[3] != ROBIN_BT_PKT_VENDOR)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "psp2.robin: bt host packet type %u length %u ignored\n",
+                      packet[3], hdr_len);
+        return;
+    }
+    opcode = lduw_le_p(packet + 4);
+    plen = MIN(packet[6], hdr_len - 7);
+    params = packet + 7;
+
+    /*
+     * Commands that start a procedure get Command Status and, when the
+     * procedure ends, its own event.  With no radio an inquiry finds nobody
+     * and a page times out (status 0x04) at once.
+     */
+    switch (opcode) {
+    case 0x0402:                        /* Inquiry Cancel: no Inquiry Complete */
+        timer_del(s->bt_inquiry_timer);
+        break;
+    case 0x0401:                        /* Inquiry */
+    case 0x0405:                        /* Create Connection */
+    case 0x0419:                        /* Remote Name Request */
+        memset(ev, 0, sizeof(ev));
+        ev[0] = 0x0f;
+        ev[1] = 4;
+        ev[2] = 0;                      /* status: pending */
+        ev[3] = 1;
+        stw_le_p(ev + 4, opcode);
+        robin_bt_queue_locked(s, ROBIN_BT_PKT_EVENT, ev, 6);
+        memset(ev, 0, sizeof(ev));
+        if (opcode == 0x0401) {
+            /* Nobody answers; the inquiry ends after its length in units of
+             * 1.28 s (SceBt asks for 0x30), as a radio's would.  Completing
+             * at once makes SceBt restart it in a tight loop. */
+            unsigned units = plen >= 4 && params[3] ? params[3] : 1;
+
+            timer_mod(s->bt_inquiry_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      units * 1280 * SCALE_MS);
+            return;
+        } else if (opcode == 0x0405) {
+            ev[0] = 0x03;               /* Connection Complete */
+            ev[1] = 11;
+            ev[2] = 0x04;
+            if (plen >= 6) {
+                memcpy(ev + 5, params, 6);
+            }
+            ev[11] = 1;                 /* ACL */
+            n = 13;
+        } else {
+            ev[0] = 0x07;               /* Remote Name Request Complete */
+            ev[1] = 255;
+            ev[2] = 0x04;
+            if (plen >= 6) {
+                memcpy(ev + 3, params, 6);
+            }
+            n = 257;
+        }
+        robin_bt_queue_locked(s, ROBIN_BT_PKT_EVENT, ev, n);
+        return;
+    default:
+        break;
+    }
+
+    /* Command Complete: number of HCI command packets, opcode, status */
+    memset(ev, 0, sizeof(ev));
+    ev[0] = 0x0e;
+    ev[2] = 1;
+    stw_le_p(ev + 3, opcode);
+    ev[5] = 0;
+    n = 6;
+    switch (opcode) {
+    case 0x1001:                        /* Read Local Version Information */
+        ev[n] = 6;                      /* HCI 4.0 */
+        ev[n + 3] = 6;
+        stw_le_p(ev + n + 4, 0x0048);   /* Marvell */
+        n += 8;
+        break;
+    case 0x1002:                        /* Read Local Supported Commands */
+        memset(ev + n, 0xff, 64);
+        n += 64;
+        break;
+    case 0x1003:                        /* Read Local Supported Features */
+        memcpy(ev + n, "\xff\xff\x8f\xfe\xdb\xff\x5b\x87", 8);
+        n += 8;
+        break;
+    case 0x1004:                        /* Read Local Extended Features */
+        ev[n] = plen ? params[0] : 0;
+        ev[n + 1] = 1;
+        if (ev[n] == 0) {
+            memcpy(ev + n + 2, "\xff\xff\x8f\xfe\xdb\xff\x5b\x87", 8);
+        } else {
+            ev[n + 2] = 0x03;           /* secure simple pairing, no LE */
+        }
+        n += 10;
+        break;
+    case 0x1005:                        /* Read Buffer Size */
+        stw_le_p(ev + n, 1021);         /* ACL data packet length */
+        ev[n + 2] = 64;                 /* SCO data packet length */
+        stw_le_p(ev + n + 3, 8);        /* ACL packets */
+        stw_le_p(ev + n + 5, 8);        /* SCO packets */
+        n += 7;
+        break;
+    case 0x1009:                        /* Read BD_ADDR: the WLAN MAC plus one */
+        memcpy(ev + n, s->conf.macaddr.a, 6);
+        ev[n + 5] += 1;
+        n += 6;
+        break;
+    case 0x0c14:                        /* Read Local Name */
+        n += 248;
+        break;
+    case 0x0c23:                        /* Read Class of Device */
+        n += 3;
+        break;
+    case 0x0c25:                        /* Read Voice Setting */
+        stw_le_p(ev + n, 0x0060);
+        n += 2;
+        break;
+    case 0x0c15:                        /* Read Connection Accept Timeout */
+    case 0x0c17:                        /* Read Page Timeout */
+    case 0x0c1b:                        /* Read Page Scan Activity */
+    case 0x0c1d:                        /* Read Inquiry Scan Activity */
+        n += 4;
+        break;
+    /*
+     * LE reads, which the features above (LE supported) invite.  Values
+     * of a plain LE 4.0 controller: nothing optional, a 27-byte ACL
+     * buffer, eight white list entries.
+     */
+    case 0x2002:                        /* LE Read Buffer Size */
+        stw_le_p(ev + n, 27);
+        ev[n + 2] = 8;
+        n += 3;
+        break;
+    case 0x2003:                        /* LE Read Local Supported Features */
+        n += 8;
+        break;
+    case 0x201c:                        /* LE Read Supported States */
+        memset(ev + n, 0xff, 3);        /* the 4.0 states, bits 0-28 */
+        ev[n + 3] = 0x1f;
+        n += 8;
+        break;
+    case 0x200f:                        /* LE Read White List Size */
+        ev[n++] = 8;
+        break;
+    case 0x2007:                        /* LE Read Advertising Channel TX Power */
+        ev[n++] = 0;
+        break;
+    case 0x0c38:                        /* Read Number of Supported IAC: one */
+        ev[n++] = 1;
+        break;
+    case 0x0c39:                        /* Read Current IAC LAP: the GIAC */
+        ev[n++] = 1;
+        ev[n++] = 0x33;
+        ev[n++] = 0x8b;
+        ev[n++] = 0x9e;
+        break;
+    case 0x0c19:                        /* Read Scan Enable */
+    case 0x0c55:                        /* Read Simple Pairing Mode */
+    case 0x0c58:                        /* Read Inquiry Response TX Power */
+    case 0x0c5a:                        /* Read Default Erroneous Data Reporting */
+        n += 1;
+        break;
+    case 0x0c57:                        /* Read Local OOB Data */
+        n += 32;
+        break;
+    case 0x0c0d:                        /* Read Stored Link Key: none of none */
+        n += 4;
+        break;
+    default:
+        /*
+         * Read Local Supported Commands claims everything, so Linux asks
+         * for optional values too and fails the controller's setup when a
+         * reply is shorter than it expects.  Zeros after the status: a
+         * longer reply is accepted, and nothing here has a value to give.
+         */
+        n += 16;
+        break;
+    }
+    ev[1] = n - 2;
+    robin_bt_queue_locked(s, ROBIN_BT_PKT_EVENT, ev, n);
+
+    switch (opcode) {
+    case 0xfc5b: {                      /* module config: bring-up or shutdown */
+        uint8_t v[3] = { 0x5b, plen ? params[0] : 0xf1, 0x00 };
+
+        robin_bt_vendor_event_locked(s, v, sizeof(v));
+        break;
+    }
+    case 0xfc5a: {                      /* host sleep enable: activated */
+        uint8_t v[2] = { 0x5a, 0x00 };
+
+        robin_bt_vendor_event_locked(s, v, sizeof(v));
+        break;
+    }
+    case 0xfc59: {                      /* host sleep config: gpio, gap */
+        uint8_t v[4] = { 0x59, plen ? params[0] : 0, plen > 1 ? params[1] : 0, 0 };
+
+        robin_bt_vendor_event_locked(s, v, sizeof(v));
+        break;
+    }
+    case 0xfc23: {                      /* auto sleep mode */
+        uint8_t v[3] = { 0x23, plen ? params[0] : 0, 0 };
+
+        robin_bt_vendor_event_locked(s, v, sizeof(v));
+        break;
+    }
+    default:
+        break;
+    }
+}
+
 static void robin_service_work_locked(Psp2RobinState *s, unsigned func,
                                       const RobinWorkItem *item)
 {
@@ -4129,6 +4455,27 @@ static void robin_service_work_locked(Psp2RobinState *s, unsigned func,
                 } else if (s->wlan_host_len >= hdr_len) {
                     robin_wlan_command_locked(s, s->wlan_host, hdr_len);
                     s->wlan_host_len = 0;
+                }
+            }
+        } else if (func == ROBIN_BT_FUNC && qatomic_read(&s->fw_ready)) {
+            /* SceBt writes a packet padded to 0x80-byte blocks and SDIF
+             * hands the blocks over one at a time: assemble the packet up
+             * to the length in its header, then drop the padding. */
+            unsigned take = MIN(item->length,
+                                (unsigned)sizeof(s->bt_host) - s->bt_host_len);
+            unsigned hdr_len;
+
+            memcpy(s->bt_host + s->bt_host_len, item->data, take);
+            s->bt_host_len += take;
+            if (s->bt_host_len >= 4) {
+                hdr_len = s->bt_host[0] | s->bt_host[1] << 8 | s->bt_host[2] << 16;
+                if (hdr_len < 4 || hdr_len > sizeof(s->bt_host)) {
+                    qemu_log_mask(LOG_GUEST_ERROR,
+                                  "psp2.robin: bt host packet length %u\n", hdr_len);
+                    s->bt_host_len = 0;
+                } else if (s->bt_host_len >= hdr_len) {
+                    robin_bt_command_locked(s, s->bt_host, hdr_len);
+                    s->bt_host_len = 0;
                 }
             }
         }
@@ -4333,6 +4680,14 @@ static void robin_write_reg(Psp2RobinState *s, unsigned func,
         }
         return;
     }
+    if (func == ROBIN_BT_FUNC && addr == ROBIN_BT_REG_CFG && (value & 2) &&
+        qatomic_read(&s->fw_ready)) {
+        /* Host power-up request (btmrvl HOST_POWER_UP): the firmware wakes
+         * and reports its power state; SceBt takes any packet as the wake. */
+        uint8_t v[2] = { 0x20, 0x00 };
+
+        robin_bt_vendor_event_locked(s, v, sizeof(v));
+    }
     if (func <= ROBIN_NUM_FUNCS && addr < ROBIN_FUNC_REGS) {
         if (addr == ROBIN_REG_INT_STATUS) {
             /* Written zeroes clear; the driver acknowledges this way when the
@@ -4518,6 +4873,10 @@ static size_t robin_read_data(SDState *sd, void *buf, size_t len)
                 robin_wlan_next_upload_locked(s);
                 qemu_bh_schedule(s->irq_bh);
             }
+            if (func == ROBIN_BT_FUNC) {
+                s->regs[func][ROBIN_BT_REG_RX_LEN] = 0;
+                robin_bt_upload_locked(s);
+            }
         }
     } else {
         /*
@@ -4589,6 +4948,11 @@ static void robin_reset(DeviceState *dev)
     s->wlan_host_len = 0;
     s->wlan_reply_len = 0;
     s->tx_count = 0;
+    s->bt_event_head = 0;
+    s->bt_event_count = 0;
+    s->bt_host_len = 0;
+    timer_del(s->bt_inquiry_timer);
+    s->regs[ROBIN_BT_FUNC][0x63] = 1;   /* rx unit: two-byte lengths in 0x62 */
     s->xfer_remaining = 0;
     memset(s->mailbox_bytes, 0, sizeof(s->mailbox_bytes));
     for (func = ROBIN_WLAN_FUNC; func <= ROBIN_BT_FUNC; func++) {

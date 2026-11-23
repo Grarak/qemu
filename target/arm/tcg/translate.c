@@ -1976,6 +1976,25 @@ static void do_coproc_insn(DisasContext *s, int cpnum, int is64,
          * (usually only necessary to work around guest bugs).
          */
         need_exit_tb = true;
+        /*
+         * psp2: a Cortex-A9 keeps executing the instructions it has already
+         * fetched after an SCTLR write until an ISB or a branch; the DevKit
+         * 3.65 SKBL resume trampoline enables the MMU from the unmapped low
+         * alias of SPAD32K and relies on this for the five instructions that
+         * take it to its mapped restore routine.  Defer the TB end instead of
+         * refetching through the new translation regime.
+         */
+        if (psp2_sctlr_prefetch_insns > 0 && cpnum == 15 && !is64 &&
+            crn == 1 && crm == 0 && opc1 == 0 && opc2 == 0) {
+            s->sctlr_prefetch = psp2_sctlr_prefetch_insns + 1;
+            need_exit_tb = false;
+            /*
+             * A single-stepped TB (the serialized turns of the PSP2 MTTCG
+             * scheduler) holds the fetched instructions too.
+             */
+            s->base.max_insns = MAX(s->base.max_insns,
+                                    s->base.num_insns + psp2_sctlr_prefetch_insns);
+        }
     }
     if (need_exit_tb) {
         gen_lookup_tb(s);
@@ -6570,8 +6589,14 @@ static bool arm_check_ss_active(DisasContext *dc)
     return false;
 }
 
+int psp2_sctlr_prefetch_insns;
+
 static void arm_post_translate_insn(DisasContext *dc)
 {
+    if (dc->sctlr_prefetch > 0 && dc->base.is_jmp == DISAS_NEXT &&
+        --dc->sctlr_prefetch == 0) {
+        gen_lookup_tb(dc);
+    }
     if (dc->condjmp &&
         (dc->base.is_jmp == DISAS_NEXT || dc->base.is_jmp == DISAS_TOO_MANY)) {
         if (dc->pc_save != dc->condlabel.pc_save) {

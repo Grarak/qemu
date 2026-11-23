@@ -207,6 +207,11 @@ typedef struct DisasContext {
     uint8_t fpmr_el;
     /* Offset from VNCR_EL2 when FEAT_NV2 redirects this reg to memory */
     uint32_t nv2_redirect_offset;
+    /*
+     * psp2: instructions still to run from the fetch pipeline after an SCTLR
+     * write, as a Cortex-A9 does without an ISB (psp2_sctlr_prefetch_insns).
+     */
+    int sctlr_prefetch;
 } DisasContext;
 
 typedef struct DisasCompare {

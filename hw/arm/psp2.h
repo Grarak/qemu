@@ -76,6 +76,17 @@ typedef struct DriveInfo DriveInfo;
 
 /* The machine's syscon-rtc-lost property: leave the scratch pad's stored date unset. */
 extern bool psp2_syscon_rtc_lost;
+/* The machine's hdmi property: a TV on the HDMI port, where the ADV7533 bridge answers. */
+extern bool psp2_hdmi_connected;
+/* The machine's audio-stream property: the file the speaker output is recorded to. */
+extern char *psp2_audio_stream_path;
+/* The machine's camera-back and camera-front properties: framed sensor input files. */
+extern char *psp2_camera_input[2];
+/* Full SKBL boot: Syscon reset commands restart the machine through Second Loader's
+ * handoff and SKBL instead of the direct resume callback of the NSKBL fallback. */
+extern bool psp2_genuine_boot_chain;
+/* What Second Loader copies out of Syscon at each boot: scratch word 0x0c and the wakeup factor. */
+void psp2_syscon_boot_state(uint32_t *context_pa, uint32_t *wakeup_factor);
 bool psp2_gpu_in_reset(void);
 
 /* Legacy direct-NSKBL fallback: an SMC trampoline into the C stand-in device.
@@ -220,6 +231,9 @@ void psp2_msif_patch_ecdsa_root(uint32_t text_va);
 bool psp2_probe_add(uint32_t va, uint8_t id, uint16_t orig);
 bool psp2_probe_arm_va(CPUState *cs, uint32_t va);
 void psp2_appmgr_probe_install(uint32_t text_va);
+void psp2_env_probe_install(void);
+void psp2_module_loaded(const char *name, uint32_t text, uint32_t data);
+void psp2_env_probes_pause(void);
 void psp2_pfsmgr_probe_install(uint32_t text_va);
 /* The MAIKA register file at 0xE0000000 that the ARM and the Cmep share. */
 typedef struct Psp2Maika Psp2Maika;

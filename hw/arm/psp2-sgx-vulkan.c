@@ -133,7 +133,31 @@ struct Psp2SgxVulkan {
     unsigned frame_samples;
     GByteArray *target, *geometry;
     GArray *draws;                      /* VulkanDraw */
+    GArray *textures;                   /* VulkanFrameTexture: this frame's uploads */
 };
+
+/*
+ * A texture already copied into this frame's geometry.  SceShell draws one
+ * atlas or one glyph sheet from dozens of draws, and the frame budget is
+ * per frame, so a repeat of the same texels is bound to the earlier copy.
+ */
+typedef struct VulkanFrameTexture {
+    VkDeviceSize offset;
+    size_t size;
+    uint64_t hash;
+    uint32_t width, height, levels;
+    Psp2SgxTargetFormat format;
+} VulkanFrameTexture;
+
+static uint64_t vulkan_texel_hash(const uint8_t *data, size_t size)
+{
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+
+    for (size_t n = 0; n < size; n++) {
+        hash = (hash ^ data[n]) * UINT64_C(0x100000001b3);
+    }
+    return hash;
+}
 
 static bool vulkan_ok(VkResult result, const char *operation, Error **errp)
 {
@@ -859,6 +883,7 @@ Psp2SgxVulkan *psp2_sgx_vulkan_new(void)
     vk->target = g_byte_array_new();
     vk->geometry = g_byte_array_new();
     vk->draws = g_array_new(FALSE, FALSE, sizeof(VulkanDraw));
+    vk->textures = g_array_new(FALSE, FALSE, sizeof(VulkanFrameTexture));
     return vk;
 }
 
@@ -869,6 +894,7 @@ void psp2_sgx_vulkan_free(Psp2SgxVulkan *vk)
     g_byte_array_unref(vk->target);
     g_byte_array_unref(vk->geometry);
     g_array_unref(vk->draws);
+    g_array_unref(vk->textures);
     g_free(vk);
 }
 
@@ -895,6 +921,7 @@ bool psp2_sgx_vulkan_begin(Psp2SgxVulkan *vk, const uint8_t *pixels, unsigned wi
     g_byte_array_append(vk->target, pixels, width * height * vulkan_target_bytes[format]);
     g_byte_array_set_size(vk->geometry, 0);
     g_array_set_size(vk->draws, 0);
+    g_array_set_size(vk->textures, 0);
     vk->frame_width = width;
     vk->frame_height = height;
     vk->frame_format = format;
@@ -1042,10 +1069,33 @@ bool psp2_sgx_vulkan_draw(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **er
         for (unsigned n = 0; n < texture->levels; n++) {
             size += (size_t)MAX(texture->width >> n, 1u) * MAX(texture->height >> n, 1u) * bytes;
         }
-        /* An image copy's buffer offset is a multiple of the texel size. */
-        g_byte_array_set_size(vk->geometry, ROUND_UP(vk->geometry->len, bytes));
+        VulkanFrameTexture frame = {
+            .size = size, .hash = vulkan_texel_hash(texture->texels, size),
+            .width = texture->width, .height = texture->height,
+            .levels = texture->levels, .format = texture->format,
+        };
+        const VulkanFrameTexture *earlier = NULL;
+
+        for (unsigned n = 0; n < vk->textures->len && !earlier; n++) {
+            const VulkanFrameTexture *e = &g_array_index(vk->textures, VulkanFrameTexture, n);
+
+            if (e->hash == frame.hash && e->size == size && e->width == frame.width &&
+                e->height == frame.height && e->levels == frame.levels &&
+                e->format == frame.format &&
+                !memcmp(vk->geometry->data + e->offset, texture->texels, size)) {
+                earlier = e;
+            }
+        }
+        if (earlier) {
+            frame.offset = earlier->offset;
+        } else {
+            /* An image copy's buffer offset is a multiple of the texel size. */
+            g_byte_array_set_size(vk->geometry, ROUND_UP(vk->geometry->len, bytes));
+            frame.offset = vulkan_geometry(vk, texture->texels, size);
+            g_array_append_val(vk->textures, frame);
+        }
         queued.texture[t] = (VulkanTexture){
-            .offset = vulkan_geometry(vk, texture->texels, size),
+            .offset = frame.offset,
             .width = texture->width,
             .height = texture->height,
             .levels = texture->levels,

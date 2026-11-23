@@ -50,11 +50,12 @@ static SgxThread *sgx_new_thread(Psp2Sgx *s, unsigned core, unsigned pipe, unsig
                 /* COUNT is a wrapping dispatch counter.  The host recovery
                  * timer reads it to prove that EDM timer tasks are being
                  * scheduled; EMPTY independently describes live occupancy. */
-                *service = ((*service + 1) & SGX_SERV_EVENT_COUNT);
+                *service = ((*service + 1) & SGX_SERV_EVENT_COUNT) |
+                           (*service & SGX_SERV_EVENT_EMPTY);
                 if (core == 1) {
                     s->regs[reg[pipe] / 4] = *service;
                 }
-                TRACE(s, "SGX      %s service core %u pipe %u busy count=%u\n",
+                TRACE(s, "SGX      %s service core %u pipe %u dispatched count=%u\n",
                       dm == SGX_PDSSB3_DM_PIXEL ? "pixel" : "event",
                       core - 1, pipe, *service & SGX_SERV_EVENT_COUNT);
                 sgx_dm_slot_update(s);
@@ -188,6 +189,8 @@ bool sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0, uint32
                         s->ta_failed = s->ta_executing;
                         return false;
                     }
+                    TRACE2(s, "SGX      DOUTD sa[%u] <- 0x%08x = 0x%x\n", ao + n, out[0] + 4 * n,
+                           sa[ao + n]);
                 }
             } else {
                 qemu_log_mask(LOG_UNIMP, "psp2.sgx: PDS movs to output %u\n", dest);

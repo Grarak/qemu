@@ -316,6 +316,7 @@ void sgx_queue_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0,
     s->pds_monitor[slot] = 0;
     s->pds_core[slot] = core;
     s->pds_sideband[slot] = sideband;
+    sgx_service_refresh(s);
     sgx_schedule(s);
 }
 
@@ -421,6 +422,41 @@ void sgx_thread_end(Psp2Sgx *s, SgxThread *t)
     sgx_dm_slot_update(s);
 }
 
+/*
+ * EMPTY in USE<n>_SERV_EVENT/PIXEL: no task for that pipe and data master waits in the
+ * event queue.  Tasks that have been dispatched do not count, the one reading the register
+ * least of all: the microkernel's power-off handler (A 0x610) polls its own pipe's EMPTY
+ * from a running event task and defers the power-off until it is set, which counting the
+ * reader made unsatisfiable, so the suspend never saved the microkernel's queue state.
+ */
+void sgx_service_refresh(Psp2Sgx *s)
+{
+    for (unsigned core = 1; core <= SGX_NCORES; core++) {
+        uint32_t bank = SGX_CORE_BANK(core - 1);
+
+        for (unsigned pipe = 0; pipe < 4; pipe++) {
+            for (unsigned dm = 0; dm < 2; dm++) {
+                const uint16_t *reg = dm ? sgx_service_pixel_reg : sgx_service_event_reg;
+                unsigned want = dm ? SGX_PDSSB3_DM_PIXEL : SGX_PDSSB3_DM_EVENT;
+                uint32_t *service = &s->regs[(bank + reg[pipe]) / 4];
+                bool queued = false;
+
+                for (unsigned k = 0; k < s->pds_count && !queued; k++) {
+                    unsigned slot = (s->pds_head + k) % SGX_MAX_PDS;
+                    uint32_t sb = s->pds_sideband[slot];
+
+                    queued = s->pds_core[slot] == core && SGX_PDSSB3_PIPE(sb) == pipe &&
+                             SGX_PDSSB3_DM(sb) == want;
+                }
+                *service = (*service & SGX_SERV_EVENT_COUNT) | (queued ? 0 : SGX_SERV_EVENT_EMPTY);
+                if (core == 1) {
+                    s->regs[reg[pipe] / 4] = *service;
+                }
+            }
+        }
+    }
+}
+
 void sgx_service_end(Psp2Sgx *s, SgxThread *t)
 {
     if (t < s->thread || t >= s->thread + SGX_MAX_THREADS) {
@@ -434,25 +470,10 @@ void sgx_service_end(Psp2Sgx *s, SgxThread *t)
     }
     unsigned pipe = s->thread_pipe[thread];
     unsigned dm = s->thread_dm[thread];
-    bool occupied = false;
 
-    for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
-        if (&s->thread[n] != t && s->thread[n].active &&
-            s->thread_core[n] == core && s->thread_pipe[n] == pipe &&
-            s->thread_dm[n] == dm) {
-            occupied = true;
-            break;
-        }
-    }
-    *service = count | (occupied ? 0 : SGX_SERV_EVENT_EMPTY);
-    if (core == 1) {
-        s->regs[reg[pipe] / 4] = *service;
-    }
-    TRACE(s, "SGX      %s service core %u pipe %u %s count=%u\n",
-          dm == SGX_PDSSB3_DM_PIXEL ? "pixel" : "event",
-          core - 1, pipe, occupied ? "busy" : "empty", count);
     s->thread_core[thread] = 0;
     s->thread_pipe[thread] = 0;
+    sgx_service_refresh(s);
     sgx_dm_slot_update(s);
 }
 
@@ -999,6 +1020,7 @@ static unsigned sgx_run_queued_pds(Psp2Sgx *s)
                     s->pds_monitor[slot], core, sideband, false, false, NULL, NULL);
     }
     s->pds_count = kept;
+    sgx_service_refresh(s);
     return kept;
 }
 
@@ -1686,6 +1708,8 @@ void psp2_add_sgx(MemoryRegion *sysmem, qemu_irq *pic)
 
     s->irq = pic[0x34 - 32];
     s->trace = getenv("PSP2_SGX_TRACE") ? atoi(getenv("PSP2_SGX_TRACE")) : 0;
+    s->trace_after_ns = getenv("PSP2_SGX_TRACE_AFTER") ?
+        strtoll(getenv("PSP2_SGX_TRACE_AFTER"), NULL, 0) * NANOSECONDS_PER_SECOND : 0;
     s->state_trace = getenv("PSP2_SGX_STATE_TRACE") != NULL;
     s->event_log = getenv("PSP2_SGX_EVENTLOG") != NULL;
     sgx_vertex_cache_init(s);

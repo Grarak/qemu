@@ -238,6 +238,7 @@ typedef struct Psp2Sgx {
     SgxScene scene[SGX_MAX_SCENES];
     uint32_t isp_status;
     int trace;
+    int64_t trace_after_ns;
     bool state_trace;
     bool event_log;             /* PSP2_SGX_EVENTLOG: one line per microkernel event, guest time */
     Psp2SgxVulkan *renderer;    /* host rendering, NULL when disabled; not guest state */
@@ -270,8 +271,10 @@ static inline void sgx_ta_context_swap(Psp2Sgx *s, SgxTaContext *c)
 }
 
 /* Level 1: events, register and memory writes, stopped threads. Level 2: every instruction too. */
-#define TRACE(s, ...) do { if ((s)->trace) { fprintf(stderr, __VA_ARGS__); } } while (0)
-#define TRACE2(s, ...) do { if ((s)->trace >= 2) { fprintf(stderr, __VA_ARGS__); } } while (0)
+/* PSP2_SGX_TRACE_AFTER=<seconds>: the trace starts at that guest time. */
+#define TRACE_ON(s) ((s)->trace && qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= (s)->trace_after_ns)
+#define TRACE(s, ...) do { if (TRACE_ON(s)) { fprintf(stderr, __VA_ARGS__); } } while (0)
+#define TRACE2(s, ...) do { if (TRACE_ON(s) && (s)->trace >= 2) { fprintf(stderr, __VA_ARGS__); } } while (0)
 /* Debugging only, with PSP2_SGX_EVENTLOG set: the events between a kick and a render, timed. */
 void sgx_event_log(Psp2Sgx *s, const char *fmt, ...) G_GNUC_PRINTF(2, 3);
 #define EVENTLOG(s, ...) do { if ((s)->event_log) { sgx_event_log((s), __VA_ARGS__); } } while (0)
@@ -334,6 +337,7 @@ uint32_t sgx_event_sideband(Psp2Sgx *s, uint32_t bank);
 void sgx_update_irq(Psp2Sgx *s);
 void sgx_reg_write(Psp2Sgx *s, uint32_t off, uint32_t val, bool host);
 void sgx_service_end(Psp2Sgx *s, SgxThread *t);
+void sgx_service_refresh(Psp2Sgx *s);
 void sgx_thread_end(Psp2Sgx *s, SgxThread *t);
 void sgx_dm_slot_update(Psp2Sgx *s);
 void sgx_step(Psp2Sgx *s, SgxThread *t);

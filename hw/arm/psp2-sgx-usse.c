@@ -409,6 +409,7 @@ static bool sgx_vtst(Psp2Sgx *s, SgxThread *t, uint64_t i)
 }
 
 /*
+ * IMODE (bits 40..41): 0 addresses base + offset,
  * 1 (pre) and 2 (post) add the offset to the base register before or after the access and write
  * the base back; INCSGN (bit 35) subtracts the offset instead. Fetch post-increment differs:
  * access base + offset and advance the base by the bytes fetched, keeping the offset fixed.
@@ -444,6 +445,8 @@ static bool sgx_vldst(Psp2Sgx *s, SgxThread *t, uint64_t i)
         step = s1n * size;
     } else if (!sgx_get(s, t, s1bank, s1n, &step)) {
         return sgx_stop(s, t, "vldst offset", i);
+    } else {
+        step = (step & 0x3ffff) * size;
     }
     if (F(i, 35, 35)) {
         step = -step;

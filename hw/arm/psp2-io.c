@@ -29,10 +29,13 @@
 #include "hw/sd/sdhci.h"
 #include "system/blockdev.h"
 #include "system/reset.h"
+#include "system/runstate.h"
+#include "system/address-spaces.h"
 #include "system/system.h"
 #include "qemu/timer.h"
 #include "qemu/guest-random.h"
 #include "system/memory.h"
+#include "exec/cputlb.h"
 #include "hw/core/cpu.h"
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
@@ -101,12 +104,26 @@ static void psp2_uart_module_watch(Psp2UartState *s, uint8_t ch)
                 }
             }
         }
+        if (s->line[0] == '[' && strstr((const char *)s->line, "]:text=0x")) {
+            const char *l = (const char *)s->line;
+            const char *text = strstr(l, "text=0x"), *data = strstr(l, "data=0x");
+            char name[32];
+            size_t len = strcspn(l + 1, " ]");
+
+            if (len < sizeof(name)) {
+                memcpy(name, l + 1, len);
+                name[len] = 0;
+                psp2_module_loaded(name, (uint32_t)strtoul(text + 7, NULL, 16),
+                                   data ? (uint32_t)strtoul(data + 7, NULL, 16) : 0);
+            }
+        }
         if (strstr((const char *)s->line, "[SceAppMgr")) {
             const char *text = strstr((const char *)s->line, "text=0x");
             if (text) {
                 uint32_t base = (uint32_t)strtoul(text + 7, NULL, 16);
                 if (base) {
                     psp2_appmgr_probe_install(base);
+                    psp2_env_probe_install();
                 }
             }
         }
@@ -677,6 +694,20 @@ static uint32_t psp2_gpio0_usb2_levels(bool cable)
     return cable ? 1u << PSP2_GPIO0_USB2_PRESENT : 1u << PSP2_GPIO0_USB2_ATTACH_N;
 }
 
+/* A SoC reset clears the GPIO block; the Syscon line is re-enabled by the boot chain. */
+static void psp2_gpio_reset(void *opaque)
+{
+    Psp2Gpio *g = opaque;
+
+    g->dir = 0;
+    g->out = 0;
+    g->in = g == psp2_gpio0 ? psp2_gpio0_usb2_levels(psp2_gpio0_usb2_cable) : 0;
+    memset(g->cfg, 0, sizeof(g->cfg));
+    memset(g->mask, 0, sizeof(g->mask));
+    memset(g->status, 0, sizeof(g->status));
+    psp2_gpio_update_irq(g);
+}
+
 static Psp2Gpio *psp2_add_gpio(MemoryRegion *sysmem, int bus, hwaddr base, qemu_irq *pic, const int *irqs)
 {
     Psp2Gpio *g = g_new0(Psp2Gpio, 1);
@@ -692,6 +723,7 @@ static Psp2Gpio *psp2_add_gpio(MemoryRegion *sysmem, int bus, hwaddr base, qemu_
     memory_region_init_io(&g->iomem, NULL, &psp2_gpio_ops, g, name, 0x1000);
     memory_region_add_subregion_overlap(sysmem, base, &g->iomem, 1);
     vmstate_register(NULL, bus, &vmstate_psp2_gpio, g);
+    qemu_register_reset(psp2_gpio_reset, g);
     return g;
 }
 
@@ -748,6 +780,21 @@ typedef struct Psp2Syscon {
     int cursor_x;
     int cursor_y;
     bool cursor_defined;
+    uint32_t resume_context_pa;
+    uint32_t resume_attempts;
+    QEMUTimer *resume_timer;
+    uint32_t wakeup_factor;     /* command 0x0010: 0xff14 cold boot, 0xff80 resume */
+    QEMUTimer *reset_timer;     /* the Ernie reset edge after command 0x089e */
+    int64_t reset_deadline_ns;
+    uint32_t reset_context_pa;
+    /*
+     * SoC power is off: the SKBL power-off routine sent command 0x00c0 and the
+     * ARM cores sit in their final spin.  Ernie restarts the SoC on the next
+     * power button press, answering that boot's command 0x0010 with the
+     * wakeup factor it recorded at power-off.
+     */
+    bool soc_off;
+    bool power_held;
     /*
      * The DevKit's CP board (psp2_syscon_cp_link): the power sense it reads on
      * GIO50, which only follows the SoC once dfcpm has sent its first command
@@ -760,6 +807,25 @@ typedef struct Psp2Syscon {
     bool cp_reset_high;
     bool cp_reset_asserted;
 } Psp2Syscon;
+
+static void psp2_syscon_power_button(Psp2Syscon *sc, bool held);
+static void psp2_syscon_cp_sense(Psp2Syscon *sc);
+
+
+typedef struct Psp2SysconResumeContext {
+    uint32_t resume_func;
+    uint32_t sctlr;
+    uint32_t cpacr;
+    uint32_t ttbr0;
+    uint32_t ttbr1;
+    uint32_t ttbcr;
+    uint32_t dacr;
+    uint32_t vbar;
+    uint32_t contextidr;
+    uint32_t tpidrurw;
+    uint32_t tpidruro;
+    uint32_t tpidrprw;
+} Psp2SysconResumeContext;
 
 typedef struct Psp2SysconInput {
     int64_t ns;                 /* guest virtual time */
@@ -785,6 +851,7 @@ typedef struct Psp2SysconTouch {
 
 /* The SceCtrl button bits a controls reply can carry. */
 #define PSP2_SYSCON_BUTTONS 0x603ffcf9u
+#define PSP2_SYSCON_BUTTON_POWER 0x40000000u    /* SceCtrl bit 30 */
 
 /*
  * SceCtrl's CtrlSysconPollDone maps the four button bytes of a
@@ -817,6 +884,8 @@ static void psp2_syscon_input_step(void *opaque)
         }
         sc->buttons = step->buttons;
         sc->input_next++;
+        psp2_syscon_power_button(sc, ((sc->buttons | sc->live_buttons) &
+                                      PSP2_SYSCON_BUTTON_POWER) != 0);
     }
 }
 
@@ -879,6 +948,14 @@ static void psp2_syscon_encode_touch(const Psp2Syscon *sc, uint8_t *out)
  */
 static Psp2Syscon *psp2_syscon_live;  /* the handlers below get no opaque pointer */
 
+void psp2_syscon_boot_state(uint32_t *context_pa, uint32_t *wakeup_factor)
+{
+    Psp2Syscon *sc = psp2_syscon_live;
+
+    *context_pa = sc ? ldl_le_p(sc->scratch + 0x0c) : 0;
+    *wakeup_factor = sc ? sc->wakeup_factor : 0xff14;
+}
+
 static const struct {
     QKeyCode key;
     uint32_t button;
@@ -907,6 +984,8 @@ static void psp2_syscon_key_event(DeviceState *dev, QemuConsole *src, QemuInputE
             }
         }
     }
+    psp2_syscon_power_button(sc, ((sc->buttons | sc->live_buttons) &
+                                  PSP2_SYSCON_BUTTON_POWER) != 0);
 }
 
 static void psp2_syscon_pointer_event(DeviceState *dev, QemuConsole *src, QemuInputEvent *evt)
@@ -1091,6 +1170,96 @@ static uint32_t psp2_syscon_clock(const Psp2Syscon *sc)
     return sc->clock_ticks + (uint32_t)(elapsed / (NANOSECONDS_PER_SECOND / 2));
 }
 
+static void psp2_syscon_resume_cpu(CPUState *cs, run_on_cpu_data data)
+{
+    Psp2SysconResumeContext *ctx = data.host_ptr;
+    CPUARMState *env = &ARM_CPU(cs)->env;
+
+
+    arm_emulate_firmware_reset(cs, 1);
+    cpsr_write(env, ARM_CPU_MODE_SVC | CPSR_AIF, 0xffffffff, CPSRWriteRaw);
+    env->cp15.sctlr_ns = ctx->sctlr;
+    env->cp15.cpacr_el1 = ctx->cpacr;
+    env->cp15.ttbr0_ns = ctx->ttbr0;
+    env->cp15.tcr_el[1] = ctx->ttbcr;
+    env->cp15.dacr_ns = 0x55555555;
+    env->cp15.vbar_ns = ctx->vbar;
+    env->cp15.contextidr_ns = ctx->contextidr;
+    env->cp15.tpidrurw_ns = ctx->tpidrurw;
+    env->cp15.tpidruro_ns = ctx->tpidruro;
+    env->cp15.tpidrprw_ns = ctx->tpidrprw;
+    env->regs[0] = ctx->ttbr1;
+    env->regs[1] = ctx->contextidr;
+    env->regs[2] = ctx->dacr;
+    tlb_flush(cs);
+    arm_rebuild_hflags(env);
+    cpu_set_pc(cs, ctx->resume_func);
+    cs->halted = 0;
+    g_free(ctx);
+}
+
+static void psp2_syscon_resume(void *opaque)
+{
+    Psp2Syscon *sc = opaque;
+    Psp2SysconResumeContext *ctx;
+    uint8_t raw[0x68];
+    MemTxResult result;
+
+    result = address_space_read(&address_space_memory, sc->resume_context_pa,
+                                MEMTXATTRS_UNSPECIFIED, raw, sizeof(raw));
+    if (result != MEMTX_OK || ldl_le_p(raw) != sizeof(raw)) {
+        if (sc->resume_attempts++ < 500) {
+            timer_mod(sc->resume_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_REALTIME) +
+                      NANOSECONDS_PER_SECOND / 100);
+            return;
+        }
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "psp2.syscon: invalid resume context at %08x\n",
+                      sc->resume_context_pa);
+        sc->resume_context_pa = 0;
+        sc->resume_attempts = 0;
+        return;
+    }
+    ctx = g_new0(Psp2SysconResumeContext, 1);
+    ctx->resume_func = ldl_le_p(raw + 0x0c);
+    ctx->sctlr = ldl_le_p(raw + 0x10);
+    ctx->cpacr = ldl_le_p(raw + 0x18);
+    ctx->ttbr0 = ldl_le_p(raw + 0x1c);
+    ctx->ttbr1 = ldl_le_p(raw + 0x20);
+    ctx->ttbcr = ldl_le_p(raw + 0x24);
+    ctx->dacr = ldl_le_p(raw + 0x28);
+    ctx->vbar = ldl_le_p(raw + 0x34);
+    ctx->contextidr = ldl_le_p(raw + 0x38);
+    ctx->tpidrurw = ldl_le_p(raw + 0x3c);
+    ctx->tpidruro = ldl_le_p(raw + 0x40);
+    ctx->tpidrprw = ldl_le_p(raw + 0x44);
+    qemu_log_mask(LOG_UNIMP,
+                  "psp2.syscon: resume context %08x entry %08x\n",
+                  sc->resume_context_pa, ctx->resume_func);
+    sc->resume_context_pa = 0;
+    sc->resume_attempts = 0;
+    sc->spi->rx_head = 0;
+    sc->spi->rx_count = 0;
+    sc->spi->tx_count = 0;
+    sc->spi->bitpos = 0;
+    sc->gpio->dir = 0;
+    sc->gpio->out = 0;
+    sc->gpio->in = 0;
+    memset(sc->gpio->cfg, 0, sizeof(sc->gpio->cfg));
+    memset(sc->gpio->mask, 0, sizeof(sc->gpio->mask));
+    memset(sc->gpio->status, 0, sizeof(sc->gpio->status));
+    psp2_gpio_update_irq(sc->gpio);
+    for (unsigned cpu = 0; cpu < PSP2_NCPUS; cpu++) {
+        Psp2SysconResumeContext *cpu_ctx = g_memdup2(ctx, sizeof(*ctx));
+
+        async_run_on_cpu(qemu_get_cpu(cpu), psp2_syscon_resume_cpu,
+                         RUN_ON_CPU_HOST_PTR(cpu_ctx));
+        cpu_resume(qemu_get_cpu(cpu));
+    }
+    g_free(ctx);
+}
+
 static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
                              const uint8_t *req, int req_len, uint8_t *data)
 {
@@ -1125,7 +1294,7 @@ static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
         stl_le_p(data, PSP2_HARDWARE_INFO);
         return 4;
     case 0x0010:    /* wakeup factor: 0xff14 cold boot, 0xff80 resume */
-        stw_le_p(data, 0xff14);
+        stw_le_p(data, sc->wakeup_factor);
         return 2;
     case 0x0011:    /* sceSysconGetClockForDriver: power-on time in half seconds */
         stl_le_p(data, psp2_syscon_clock(sc));
@@ -1154,6 +1323,116 @@ static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
     case 0x0091:    /* write scratch pad: offset, length, data */
         return psp2_syscon_write_store(sc->scratch, sizeof(sc->scratch),
                                        req, req_len);
+    case 0x089e:    /* power reset: resume context address is scratch word 0x0c */
+        if (req_len != 1) {
+            return -1;
+        }
+        sc->resume_context_pa = ldl_le_p(sc->scratch + 0x0c);
+        if (psp2_genuine_boot_chain) {
+            /*
+             * The reset edge: Ernie restarts the SoC, First Loader and Second
+             * Loader run again (psp2.c psp2_second_loader_reset) and SKBL takes
+             * the resume path from the scratch word itself.  A suspend request
+             * with a published context wakes with the resume factor.
+             */
+            if (req[0] == 0) {
+                /* ScePower sends this at startup; it is not a reset edge. */
+                return 0;
+            }
+            sc->wakeup_factor = (req[0] == 1 && sc->resume_context_pa) ?
+                                0xff80 : 0xff14;
+            sc->reset_context_pa = sc->resume_context_pa;
+            sc->resume_context_pa = 0;
+            if (req[0] == 1) {
+                /*
+                 * Suspend: Ernie only takes note.  The kernel saves its CP15
+                 * state into the context block after this command, then the
+                 * SKBL power-off routine (SMC, scratchpad 0x1f000000) puts
+                 * the DRAM into self refresh and sends command 0x00c0, which
+                 * is the real power-off edge (see below).
+                 */
+                return 0;
+            }
+            /*
+             * Other reset requests: the ARM side keeps running for a while.
+             * Hold the reset edge until every CPU has halted, with a bound
+             * in guest time in case one never does.
+             */
+            sc->reset_deadline_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                    500 * (NANOSECONDS_PER_SECOND / 1000);
+            timer_mod(sc->reset_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      NANOSECONDS_PER_SECOND / 1000);
+            return 0;
+        }
+        if (req[0] == 1 && sc->resume_context_pa &&
+            !(sc->resume_context_pa & 3)) {
+            sc->resume_attempts = 0;
+            timer_mod(sc->resume_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_REALTIME) +
+                      NANOSECONDS_PER_SECOND / 100);
+        }
+        return 0;
+    case 0x00c0:
+        /*
+         * SKBL power-off (the SMC routine copied to scratchpad 0x1f000000,
+         * DevKit 3.65): `c0 00 05 <mode> <mask lo> <mask mid> <mask hi> <ck>`
+         * sent raw over SPI0 after the EMC power-down ack and the LPDDR self
+         * refresh entry, with interrupts off; the sender then spins forever.
+         * Mode 1 is the suspend ScePower requested with ksceSysconSetPowerMode;
+         * the three bytes after it are its wakeup-source mask.  Ernie cuts SoC
+         * power and restarts it on the next power button press, when First and
+         * Second Loader run again (psp2.c psp2_second_loader_reset) and SKBL
+         * resumes from the context recorded at command 0x089e.
+         */
+        if (req_len < 1) {
+            return -1;
+        }
+        trace_psp2_syscon_power_request(req[0],
+            (req_len > 1 ? req[1] : 0) | ((req_len > 2 ? req[2] : 0) << 8) |
+            ((req_len > 3 ? req[3] : 0) << 16),
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        timer_del(sc->reset_timer);
+        if (req[0] == 0) {
+            /*
+             * Power off (wiki sceSysconSetPowerModeForDriver type 0; ScePower's
+             * shutdown).  The SoC stays off; the next power button press is a
+             * cold boot, so no resume factor survives.
+             */
+            sc->wakeup_factor = 0xff14;
+            sc->soc_off = true;
+            sc->power_held = ((sc->buttons | sc->live_buttons) &
+                              PSP2_SYSCON_BUTTON_POWER) != 0;
+            psp2_syscon_cp_sense(sc);
+            return 0;
+        }
+        if (req[0] != 1) {
+            /*
+             * Not a suspend.  Mode 0x11 is ksceSysconResetDevice type 17,
+             * documented in the wiki (SceSyscon, sceSysconResetDeviceForDriver)
+             * as "Resume (soft reset: suspend and immediately resume)"; the
+             * firmware's scePowerRequestSuspendTouchAndGo and xerpi's
+             * bare-metal loader use it.  Ernie restarts the SoC by itself, no
+             * power button involved.  The wakeup factor it reports afterwards
+             * is not documented; we keep the one decided at 0x089e from the
+             * published context (0xff80), so Second Loader takes the plain
+             * resume path.
+             */
+            if (req[0] != 0x11) {
+                /*
+                 * Mode 0x10 (ScePower's shutdown with a non-zero argument, wiki
+                 * "?Resume?") publishes no context: restart it as a cold boot
+                 * rather than with a resume factor left from an earlier suspend.
+                 */
+                sc->wakeup_factor = 0xff14;
+            }
+            sc->soc_off = false;
+            psp2_vita_power(true);
+            return 0;
+        }
+        sc->soc_off = true;
+        sc->power_held = ((sc->buttons | sc->live_buttons) & PSP2_SYSCON_BUTTON_POWER) != 0;
+        psp2_syscon_cp_sense(sc);
+        return 0;
     case 0x0801:
         /*
          * Cold reset (wiki sceSysconSetPowerModeForDriver type 2, sent without
@@ -1312,13 +1591,16 @@ static const VMStateDescription vmstate_psp2_syscon_input = {
 
 static const VMStateDescription vmstate_psp2_syscon = {
     .name = "psp2.syscon",
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_ARRAY(scratch, Psp2Syscon, 0x100),
         VMSTATE_UINT8_ARRAY(nvs, Psp2Syscon, 0xb60),
         VMSTATE_UINT32_V(clock_ticks, Psp2Syscon, 2),
         VMSTATE_INT64_V(clock_ns, Psp2Syscon, 2),
+        VMSTATE_UINT32_V(resume_context_pa, Psp2Syscon, 3),
+        VMSTATE_UINT32_V(resume_attempts, Psp2Syscon, 3),
+        VMSTATE_TIMER_PTR_V(resume_timer, Psp2Syscon, 3),
         VMSTATE_END_OF_LIST()
     },
     .subsections = (const VMStateDescription * const []) {
@@ -1667,6 +1949,55 @@ void psp2_syscon_cp_wire(DeviceState *cp)
     qemu_register_reset(psp2_syscon_cp_reset, sc);
 }
 
+static void psp2_syscon_dump_context(Psp2Syscon *sc, const char *when)
+{
+    uint32_t ctx[0x68 / 4];
+
+    if (!sc->reset_context_pa) {
+        return;
+    }
+    address_space_read(&address_space_memory, sc->reset_context_pa,
+                       MEMTXATTRS_UNSPECIFIED, ctx, sizeof(ctx));
+    fprintf(stderr, "SYSCON context %s @%08x:", when, sc->reset_context_pa);
+    for (unsigned i = 0; i < ARRAY_SIZE(ctx); i++) {
+        fprintf(stderr, " %08x", ldl_le_p(&ctx[i]));
+    }
+    fprintf(stderr, "\n");
+}
+
+static void psp2_syscon_power_button(Psp2Syscon *sc, bool held)
+{
+    bool pressed = held && !sc->power_held;
+
+    sc->power_held = held;
+    if (!sc->soc_off || !pressed) {
+        return;
+    }
+    sc->soc_off = false;
+    psp2_vita_power(true);
+    psp2_syscon_cp_sense(sc);
+}
+
+static void psp2_syscon_reset_edge(void *opaque)
+{
+    Psp2Syscon *sc = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    CPUState *cs;
+    bool halted = true;
+
+    CPU_FOREACH(cs) {
+        if (cs->cpu_index < PSP2_NCPUS && !cs->halted) {
+            halted = false;
+            break;
+        }
+    }
+    if (!halted && now < sc->reset_deadline_ns) {
+        timer_mod(sc->reset_timer, now + NANOSECONDS_PER_SECOND / 1000);
+        return;
+    }
+    psp2_vita_power(true);
+}
+
 static void psp2_add_syscon(Psp2Spi *spi, Psp2Gpio *gpio, const char *nvs_path,
                             const char *input, const char *touch, bool has_cp)
 {
@@ -1676,6 +2007,11 @@ static void psp2_add_syscon(Psp2Spi *spi, Psp2Gpio *gpio, const char *nvs_path,
 
     sc->spi = spi;
     sc->gpio = gpio;
+    sc->wakeup_factor = 0xff14;
+    sc->alarm_ticks = 0xffffffff;
+    sc->reset_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, psp2_syscon_reset_edge, sc);
+    sc->resume_timer = timer_new_ns(QEMU_CLOCK_REALTIME,
+                                    psp2_syscon_resume, sc);
     gpio->mask[0] &= ~(1u << PSP2_GPIO_SYSCON_IN);
 
     /*
@@ -2650,6 +2986,80 @@ static void psp2_add_i2c(MemoryRegion *sysmem, int unit, qemu_irq *pic)
     memory_region_add_subregion_overlap(sysmem, PSP2_I2C_BASE + unit * 0x10000, &b->iomem, 1);
 }
 
+/* --------------------------------------------------------------------------------------
+ * SceEmcTop (0xE8200000, secure; wiki Memory Mapping).  Only the control word at +0x24
+ * is modeled, from two SKBL users (DevKit 3.65):
+ *   - the SMC service at secure VA 0x5f17e8 (ScePamgr's start goes through it) fills
+ *     +0x00..+0x3c, writes 0xe0000 to +0x28, sets bit 0 of +0x24 keeping bits 4-5, and
+ *     spins until bit 0 reads clear: a self-clearing "go" bit;
+ *   - the power-off routine writes 0x10 to +0x24 when the Pervasive word at 0xE3101028
+ *     reads zero and waits for bit 5 to come up before it puts the DRAM into self
+ *     refresh: bit 5 acknowledges the bit-4 request.
+ * Nothing else about the block is known; other registers just retain what was written.
+ */
+#define PSP2_EMCTOP_BASE        0xE8200000
+
+typedef struct Psp2EmcTop {
+    MemoryRegion iomem;
+    uint32_t regs[0x1000 / 4];
+} Psp2EmcTop;
+
+static uint64_t psp2_emctop_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Psp2EmcTop *e = opaque;
+    uint32_t v = e->regs[addr / 4];
+
+    if (addr == 0x24) {
+        v &= ~1u;                       /* the command has completed */
+        if (v & 0x10) {
+            v |= 0x20;                  /* power-down request acknowledged */
+        }
+    }
+    return v;
+}
+
+static void psp2_emctop_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    Psp2EmcTop *e = opaque;
+
+    e->regs[addr / 4] = value;
+}
+
+static const MemoryRegionOps psp2_emctop_ops = {
+    .read = psp2_emctop_read,
+    .write = psp2_emctop_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void psp2_emctop_reset(void *opaque)
+{
+    Psp2EmcTop *e = opaque;
+
+    memset(e->regs, 0, sizeof(e->regs));
+}
+
+static const VMStateDescription vmstate_psp2_emctop = {
+    .name = "psp2.emctop",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, Psp2EmcTop, 0x1000 / 4),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static void psp2_add_emctop(MemoryRegion *sysmem)
+{
+    Psp2EmcTop *e = g_new0(Psp2EmcTop, 1);
+
+    memory_region_init_io(&e->iomem, NULL, &psp2_emctop_ops, e, "psp2.emctop", 0x1000);
+    memory_region_add_subregion_overlap(sysmem, PSP2_EMCTOP_BASE, &e->iomem, 1);
+    vmstate_register(NULL, 0, &vmstate_psp2_emctop, e);
+    qemu_register_reset(psp2_emctop_reset, e);
+}
+
 void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic, const char *syscon_nvs_path,
                  const char *syscon_input, const char *syscon_touch, bool has_cp,
                  bool sub_memory)
@@ -2671,6 +3081,7 @@ void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic, const char *syscon_nvs_pat
     psp2_add_gpio(sysmem, 1, PSP2_GPIO1_BASE, pic, gpio1_irqs);
     psp2_add_syscon(spi[0], gpio0, syscon_nvs_path, syscon_input, syscon_touch, has_cp);
     psp2_add_pervasive(sysmem, pic, sub_memory);
+    psp2_add_emctop(sysmem);
 }
 
 static void psp2_io_register_types(void)

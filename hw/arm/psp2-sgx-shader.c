@@ -3236,6 +3236,16 @@ typedef struct VertexDecode {
     uint8_t internal[4];                    /* written lanes of i0..i3 */
     unsigned positions;                     /* written o0..o3 words */
     unsigned predicates;                    /* written p0..p3 */
+    /*
+     * The reads of one instruction: the result lanes fed by an unwritten
+     * FPINTERNAL lane, and the first such read.  Programs read lanes they
+     * never wrote (SceShell's post-resume scene adds o0.xyzw to an i0 whose w
+     * no instruction wrote), and the hardware simply carries the stale value
+     * into the result; only a result that reaches an output register or a
+     * test consumes it, so the error is raised there instead.
+     */
+    uint8_t stale;
+    char stale_lane[16];
 } VertexDecode;
 
 static const char *const vertex_bank[] = { "temporary", "output", "PA" };
@@ -3261,9 +3271,11 @@ static bool vertex_read(const SgxVecOperand *op, unsigned lane, void *opaque, Er
     }
     if (op->bank == SGX_VEC_INTERNAL) {
         if (!(d->internal[op->number] & (1u << channel))) {
-            error_setg(errp, "vector reads uninitialized internal lane i%u.%s", op->number,
-                       usse_channel[channel]);
-            return false;
+            if (!d->stale) {
+                snprintf(d->stale_lane, sizeof(d->stale_lane), "i%u.%s", op->number,
+                         usse_channel[channel]);
+            }
+            d->stale |= 1u << lane;
         }
         return true;
     }
@@ -3306,18 +3318,38 @@ static bool vertex_destination(const SgxVecInsn *vec, Error **errp)
 }
 
 /* F16 lanes pair up in words as vec_write() stores them; a word is written once both halves are. */
+static bool vertex_stale_read(VertexDecode *d, Error **errp)
+{
+    error_setg(errp, "vector reads uninitialized internal lane %s", d->stale_lane);
+    return false;
+}
+
+/* A result lane fed by an unwritten FPINTERNAL lane is itself unwritten. */
 static bool vertex_write(VertexDecode *d, const SgxVecOperand *dest, unsigned lane,
                          Error **errp)
 {
     const unsigned word = dest->number + (dest->f16 ? lane / 2 : lane);
+    const bool stale = d->stale & (1u << lane);
 
     if (dest->bank == SGX_VEC_INTERNAL) {
-        d->internal[dest->number] |= 1u << lane;
+        if (stale) {
+            d->internal[dest->number] &= ~(1u << lane);
+        } else {
+            d->internal[dest->number] |= 1u << lane;
+        }
         return true;
     }
     if (word >= vertex_words(dest->bank)) {
         error_setg(errp, "vector write beyond unified-store word %u", word);
         return false;
+    }
+    if (stale) {
+        if (dest->bank == SGX_VEC_OUTPUT) {
+            return vertex_stale_read(d, errp);
+        }
+        d->written[dest->bank][word] = false;
+        d->halves[dest->bank][word] &= dest->f16 ? ~(1u << (lane & 1)) : 0;
+        return true;
     }
     if (d->pending[dest->bank][word]) {
         error_setg(errp, "dependent read result in %s word %u overwritten before its WDF",
@@ -3337,13 +3369,19 @@ static bool vertex_write(VertexDecode *d, const SgxVecOperand *dest, unsigned la
 /* Every operation of an instruction reads its sources before any operation writes. */
 static bool vertex_vector(VertexDecode *d, const VertexOp *op, Error **errp)
 {
+    uint8_t stale[SGX_VEC_OPS];
+
     for (unsigned n = 0; n < op->count; n++) {
+        d->stale = 0;
         if (!vertex_destination(&op->vec[n], errp) ||
             !vec_each_read(&op->vec[n], vertex_read, d, errp)) {
             return false;
         }
+        /* A dot product's lanes all depend on every source lane. */
+        stale[n] = d->stale && op->vec[n].op == SGX_VEC_DOT ? 15 : d->stale;
     }
     for (unsigned n = 0; n < op->count; n++) {
+        d->stale = stale[n];
         for (unsigned lane = 0; lane < 4; lane++) {
             if ((op->vec[n].mask & (1u << lane)) &&
                 !vertex_write(d, &op->vec[n].dest, lane, errp)) {
@@ -3351,6 +3389,7 @@ static bool vertex_vector(VertexDecode *d, const VertexOp *op, Error **errp)
             }
         }
     }
+    d->stale = 0;
     return true;
 }
 
@@ -3477,7 +3516,12 @@ static bool vertex_copy_decode(VertexDecode *d, const UsseWordCopy *copy, Error 
     };
     const SgxVecOperand dest = { .bank = copy->dest_bank, .number = copy->dest };
 
-    return vertex_read(&source, 0, d, errp) && vertex_write(d, &dest, 0, errp);
+    d->stale = 0;
+    if (!vertex_read(&source, 0, d, errp) || !vertex_write(d, &dest, 0, errp)) {
+        return false;
+    }
+    d->stale = 0;
+    return true;
 }
 
 /*
@@ -3676,8 +3720,10 @@ bool sgx_vertex_decode(const uint64_t *code, uint32_t entry_pc, SgxVertexProgram
             ok = vertex_load_decode(d, insn, &op.ld, &local);
         } else if ((insn >> 59) == 0x09) {
             op.test = true;
+            d->stale = 0;
             ok = vertex_test_decode(insn, &op.cmp, &local) &&
-                 vec_each_read(&op.cmp.alu, vertex_read, d, &local);
+                 vec_each_read(&op.cmp.alu, vertex_read, d, &local) &&
+                 (!d->stale || vertex_stale_read(d, &local));
             d->predicates |= 1u << op.cmp.predicate;
         } else if ((insn >> 59) == 0x1f && !VEC_BITS(insn >> 32, 22, 20)) {
             /*

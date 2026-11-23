@@ -390,8 +390,9 @@ static void test_vertex_paf_wave(void)
     for (size_t n = 0; n < ARRAY_SIZE(early_load); n++) {
         code[n] = wave_window[early_load[n]];
     }
+    /* The stale lane is carried through r61 and caught where it reaches o0. */
     vertex(code, 0x7a, &out,
-           "+0x98: 18b18f80cf491104: vector reads uninitialized internal lane i1.y");
+           "+0xa8: 18b18181c0011100: vector reads uninitialized internal lane i1.y");
 }
 
 static void test_vertex_colour_program(void)

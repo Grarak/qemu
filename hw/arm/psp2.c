@@ -50,6 +50,7 @@
 #include "qemu/timer.h"
 #include "qemu/guest-random.h"
 #include "system/memory.h"
+#include "system/address-spaces.h"
 #include "hw/core/cpu.h"
 #include "target/arm/cpu.h"
 #include "target/arm/cpu-qom.h"
@@ -109,6 +110,11 @@ bool psp2_msif_card_cert_set;
 uint8_t psp2_msif_card_cert[PSP2_MSIF_CARD_CERT_SIZE];
 static uint8_t psp2_qa_flags[PSP2_QA_FLAGS_SIZE];
 bool psp2_syscon_rtc_lost;
+bool psp2_genuine_boot_chain;
+static Psp2Maika *psp2_maika_dev;
+static uint8_t psp2_kbl_param_template[0x200];
+static char *cmep_firmware;
+static char *cmep_auth_firmware;
 static char *cp_usb;
 static char *usb_host;
 static char *usb_ip;
@@ -250,6 +256,92 @@ static void psp2_build_kbl_param(uint8_t *b)
     stl_le_p(b + 0xfc, 0xcbac03aa);        /* magic */
 }
 
+/*
+ * Second Loader's per-boot work, as a reset handler so that a Syscon reset edge
+ * (suspend, soft or cold reset) runs the same chain as a cold boot: First Loader
+ * (the Cmep boot ROM, in no dump: psp2-maika's handoff), Second Loader (its Cmep
+ * image is in the dump, but the keys it needs come from First Loader), then the
+ * genuine SKBL from its reset vector.  Second Loader copies scratch word 0x0c into
+ * KBL param +0xd0 (0x00801fc0) and the wakeup factor into +0xc4, and leaves the
+ * handoff copy in SPAD32K at 0x1f000100 (the boot alias at 0x100) and the secure
+ * DRAM copy at 0x40073570.  SKBL alone decides between cold boot and resume
+ * (0x40021d86) and installs its own trampoline at 0x1f000000.  ROM blobs (SKBL
+ * segments) are rewritten by rom_reset before this handler runs.
+ */
+static void psp2_write_skbl_pieces(void);
+
+static void psp2_second_loader_reset(void *opaque)
+{
+    uint8_t b[0x200], saved[0x200], vectors[0x100], tz[0x1000];
+    uint32_t context_pa, wakeup_factor;
+    bool resume;
+
+    psp2_syscon_boot_state(&context_pa, &wakeup_factor);
+    /* The Vita OS boots again after a reset from Linux: its barrier needs the rule. */
+    psp2_tb_progress_set(true);
+    if (psp2_maika_dev && cmep_firmware) {
+        psp2_maika_apply_first_loader_handoff(psp2_maika_dev, psp2_dtype, psp2_qa_flags);
+    }
+    /*
+     * Second Loader (3.65 at 0x00801c36, wiki "Second Loader" 4.6 and
+     * 4.12): a resume boot, wakeup factor bit 7 with the TrustZone magic
+     * 0x9e3199b7 present, keeps secure DRAM, copies the ARM reset vectors SKBL
+     * left at 0x40000000 to 0x1f000000, rebuilds the KBL param with
+     * boot_type_indicator_1 (+0x6c) bit 17 set, +0xe0 cleared and +0x4c taken
+     * from the copy it saved at 0x4001fd00 on the cold boot.  SKBL's entry
+     * (0x400202dc) requires that +0x6c bit before it restores its own .data
+     * from the copy at 0x40057470; a cold-boot param there makes it re-seed
+     * its heap cookie and the resumed SceSysmem panics on the first
+     * allocation.  Without the magic it falls back to a cold boot, which
+     * reloads kernel_boot_loader.self and saves the param to 0x4001fd00.
+     */
+    resume = (wakeup_factor & 0x80) && context_pa;
+    address_space_read(&address_space_memory, 0x40000000, MEMTXATTRS_UNSPECIFIED,
+                       tz, sizeof(tz));
+    address_space_read(&address_space_memory, 0x4001fd00, MEMTXATTRS_UNSPECIFIED,
+                       saved, sizeof(saved));
+    if (resume) {
+        unsigned magic_at = sizeof(tz);
+
+        for (unsigned off = 0; off + 4 <= sizeof(tz); off += 4) {
+            if (ldl_le_p(tz + off) == 0x9e3199b7) {
+                magic_at = off;
+                break;
+            }
+        }
+        if (ldl_le_p(tz) != 0xe59ff018 || magic_at != 0xa0) {
+            resume = false;
+        }
+    }
+    memcpy(b, psp2_kbl_param_template, sizeof(b));
+    stl_le_p(b + 0xc4, wakeup_factor);
+    stl_le_p(b + 0xd0, context_pa);
+    if (resume) {
+        memcpy(vectors, tz, sizeof(vectors));
+        address_space_write(&address_space_memory, 0x00000000, MEMTXATTRS_UNSPECIFIED,
+                            vectors, sizeof(vectors));
+        stl_le_p(b + 0x6c, ldl_le_p(b + 0x6c) | 0x20000);
+        stl_le_p(b + 0xe0, 0);
+        if (ldl_le_p(saved + 0xfc) == 0xcbac03aa) {
+            stl_le_p(b + 0x4c, ldl_le_p(saved + 0x4c));
+        }
+    } else {
+        psp2_write_skbl_pieces();
+    }
+    address_space_write(&address_space_memory, 0x00000100, MEMTXATTRS_UNSPECIFIED,
+                        b, sizeof(b));
+    if (!resume) {
+        address_space_write(&address_space_memory, 0x40073570, MEMTXATTRS_UNSPECIFIED,
+                            b, sizeof(b));
+        address_space_write(&address_space_memory, 0x4001fd00, MEMTXATTRS_UNSPECIFIED,
+                            b, sizeof(b));
+    }
+    if (resume) {
+        /* The loaders and the SKBL run their corelock barriers again. */
+        psp2_mttcg_restart_prefix();
+    }
+}
+
 bool psp2_resetting_vita_only;
 static bool psp2_vita_reset_pending;
 static bool psp2_vita_unpowered;
@@ -363,8 +455,6 @@ static void psp2_add_sdhci(hwaddr base, qemu_irq irq, DriveInfo *dinfo,
     }
 }
 
-static char *cmep_firmware;
-static char *cmep_auth_firmware;
 
 /* Cortex-A9 Preload Engine User Accessibility Register.  SKBL clears it on
  * every core before enabling caches.  The preload engine is only a cache
@@ -382,13 +472,50 @@ static const ARMCPRegInfo psp2_cp_reginfo[] = {
       .resetvalue = 0 },
 };
 
-static void psp2_load_skbl_piece(const char *suffix, hwaddr pa, hwaddr max)
-{
-    g_autofree char *path = g_strdup_printf("%s.%s", skbl_prefix, suffix);
+/*
+ * The decrypted kernel_boot_loader.self segments, written by the Second Loader
+ * stand-in on a cold boot only: a resume boot keeps the resident SKBL.
+ */
+typedef struct Psp2SkblPiece {
+    const char *suffix;
+    hwaddr pa;
+    hwaddr max;
+    GBytes *data;
+} Psp2SkblPiece;
 
-    if (load_image_targphys(path, pa, max, NULL) < 0) {
-        error_report("psp2: cannot load SKBL segment '%s'", path);
-        exit(1);
+static Psp2SkblPiece psp2_skbl_pieces[] = {
+    { "seg00", 0x00000000, 0x00000100 },
+    { "seg01", 0x40020000, 0x00037400 },
+    { "seg02", 0x40057400, 0x00000100 },
+    { "seg03", 0x50000000, PSP2_NSBL_MAX },
+};
+
+static void psp2_read_skbl_pieces(void)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(psp2_skbl_pieces); i++) {
+        Psp2SkblPiece *piece = &psp2_skbl_pieces[i];
+        g_autofree char *path = g_strdup_printf("%s.%s", skbl_prefix, piece->suffix);
+        g_autoptr(GError) error = NULL;
+        g_autoptr(GMappedFile) file = g_mapped_file_new(path, false, &error);
+
+        if (!file || g_mapped_file_get_length(file) > piece->max) {
+            error_report("psp2: cannot load SKBL segment '%s': %s", path,
+                         error ? error->message : "too large");
+            exit(1);
+        }
+        piece->data = g_mapped_file_get_bytes(file);
+    }
+}
+
+static void psp2_write_skbl_pieces(void)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(psp2_skbl_pieces); i++) {
+        Psp2SkblPiece *piece = &psp2_skbl_pieces[i];
+        gsize len;
+        const void *data = g_bytes_get_data(piece->data, &len);
+
+        address_space_write(&address_space_memory, piece->pa, MEMTXATTRS_UNSPECIFIED,
+                            data, len);
     }
 }
 
@@ -459,6 +586,9 @@ static void psp2_init(MachineState *machine)
         memory_region_add_subregion(sysmem, PSP2_VRAM_BASE, vram);
     }
 
+    /* Instructions a Cortex-A9 still runs from its fetch pipeline after an SCTLR
+     * write without an ISB; the SKBL resume trampoline needs five. */
+    psp2_sctlr_prefetch_insns = 8;
     /* CPUs: four Cortex-A9, EL3 kept so SMC has somewhere to go, periphbase 0x1A000000 */
     for (n = 0; n < PSP2_NCPUS; n++) {
         Object *cpuobj = object_new(machine->cpu_type);
@@ -548,6 +678,7 @@ static void psp2_init(MachineState *machine)
      */
     cmep = psp2_add_cmep(cmep_firmware, cmep_auth_firmware);
     maika = psp2_add_maika(sysmem, pic, cmep);
+    psp2_maika_dev = maika;
     if (cmep_firmware) {
         /* HLE the state left by the unavailable on-chip MeP boot ROM before
          * entering the injected plaintext secure kernel. */
@@ -645,19 +776,12 @@ static void psp2_init(MachineState *machine)
         stl_le_p(kbl_param + 0x98, rvk_pa);
         stl_le_p(kbl_param + 0x9c, rvk_size);
 
-        psp2_load_skbl_piece("seg00", 0x00000000, 0x00000100);
-        psp2_load_skbl_piece("seg01", 0x40020000, 0x00037400);
-        psp2_load_skbl_piece("seg02", 0x40057400, 0x00000100);
-        psp2_load_skbl_piece("seg03", 0x50000000, PSP2_NSBL_MAX);
-        /* Second Loader writes the handoff copy into SPAD32K at 0x1f000100,
-         * visible through the ARM boot alias at 0x00000100.  SKBL consumes
-         * that copy while constructing its private working block. */
-        rom_add_blob_fixed("psp2.skbl_spad_param", kbl_param,
-                           sizeof(kbl_param), 0x00000100);
-        /* Preserve the canonical secure-DRAM copy left by Second Loader.
-         * SKBL creates the non-secure copy while handing off to NSKBL. */
-        rom_add_blob_fixed("psp2.skbl_param", kbl_param, sizeof(kbl_param),
-                           0x40073570);
+        psp2_read_skbl_pieces();
+        /* The handoff copies are written at every reset by
+         * psp2_second_loader_reset, after rom_reset has restored the segments. */
+        memcpy(psp2_kbl_param_template, kbl_param, sizeof(kbl_param));
+        psp2_genuine_boot_chain = true;
+        qemu_register_reset(psp2_second_loader_reset, NULL);
     } else {
         if (load_image_targphys(machine->firmware, PSP2_NSBL_BASE,
                                 PSP2_NSBL_MAX, NULL) < 0) {

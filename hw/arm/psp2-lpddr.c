@@ -8,9 +8,14 @@
  * Bounded register model derived from DevKit 3.65 SKBL 400216ac..4002194e.
  * The cold path commands both banks with 1 and waits for status 0x11;
  * the resume path commands 5 and waits for 0x44 before commanding 1.
+ * The SKBL suspend routine (SMC power-off, copied to scratchpad 0x1f000000)
+ * commands 4 on both channels and waits for 0x4444 on CH0 (0xE6008000, four
+ * banks) and 0x44 on CH1 before it hands the SoC to Ernie: self refresh entry.
  * Bank status nibbles are inferred from these paired observations. Timing
  * registers are retained, but electrical training and cycle timing are not
  * modeled. Unsupported commands do not produce a successful status.
+ * CH0 is the main DRAM interface; its model reports status only and never
+ * gates the DRAM region, which the SoC keeps in self refresh across a suspend.
  */
 #include "qemu/osdep.h"
 #include "qemu/units.h"
@@ -25,12 +30,14 @@ typedef struct Psp2Lpddr {
     MemoryRegion iomem;
     MemoryRegion ram;
     uint32_t regs[0x10000 / 4];
+    int banks;                  /* 2 on CH1 (LPDDR2SUB), 4 on CH0 */
 } Psp2Lpddr;
 
 static unsigned lpddr_bank_state(uint32_t command)
 {
     switch (command) {
     case 1: return 1;
+    case 4: return 4;            /* self refresh entry (suspend) */
     case 5: return 4;
     default: return 0;
     }
@@ -38,8 +45,17 @@ static unsigned lpddr_bank_state(uint32_t command)
 
 static uint32_t lpddr_status(Psp2Lpddr *s)
 {
-    return lpddr_bank_state(s->regs[0x8000 / 4]) |
-           (lpddr_bank_state(s->regs[0x8008 / 4]) << 4);
+    uint32_t status = 0;
+
+    for (int b = 0; b < s->banks; b++) {
+        status |= lpddr_bank_state(s->regs[(0x8000 + 8 * b) / 4]) << (4 * b);
+    }
+    return status;
+}
+
+static bool lpddr_ready(Psp2Lpddr *s)
+{
+    return s->banks == 2 && lpddr_status(s) == 0x11;
 }
 
 static uint64_t lpddr_read(void *opaque, hwaddr addr, unsigned size)
@@ -59,15 +75,17 @@ static void lpddr_write(void *opaque, hwaddr addr, uint64_t value,
         return; /* status is produced by the bank commands */
     }
     s->regs[addr / 4] = value;
-    if (addr == 0x8000 || addr == 0x8008) {
-        if (value != 0 && value != 1 && value != 5) {
+    if (addr >= 0x8000 && addr < 0x8000 + 8 * s->banks && !(addr & 7)) {
+        if (value != 0 && value != 1 && value != 4 && value != 5) {
             qemu_log_mask(LOG_UNIMP,
                           "psp2.lpddr: unsupported command %" PRIx64
                           " at %" HWADDR_PRIx "\n", value, addr);
         }
         /* The host RAM needs no training delay. Make command completion
          * independent of host scheduling; do not advance guest time here. */
-        memory_region_set_enabled(&s->ram, lpddr_status(s) == 0x11);
+        if (s->banks == 2) {
+            memory_region_set_enabled(&s->ram, lpddr_ready(s));
+        }
     }
 }
 
@@ -79,17 +97,40 @@ static const MemoryRegionOps lpddr_ops = {
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static uint64_t lpddr_ch0_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return lpddr_read(opaque, addr + 0x8000, size);
+}
+
+static void lpddr_ch0_write(void *opaque, hwaddr addr, uint64_t value,
+                            unsigned size)
+{
+    lpddr_write(opaque, addr + 0x8000, value, size);
+}
+
+static const MemoryRegionOps lpddr_ch0_ops = {
+    .read = lpddr_ch0_read,
+    .write = lpddr_ch0_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 static void lpddr_reset(void *opaque)
 {
     Psp2Lpddr *s = opaque;
     memset(s->regs, 0, sizeof(s->regs));
-    memory_region_set_enabled(&s->ram, false);
+    if (s->banks == 2) {
+        memory_region_set_enabled(&s->ram, false);
+    }
 }
 
 static int lpddr_post_load(void *opaque, int version_id)
 {
     Psp2Lpddr *s = opaque;
-    memory_region_set_enabled(&s->ram, lpddr_status(s) == 0x11);
+    if (s->banks == 2) {
+        memory_region_set_enabled(&s->ram, lpddr_ready(s));
+    }
     return 0;
 }
 
@@ -107,6 +148,9 @@ static const VMStateDescription vmstate_lpddr = {
 void psp2_add_lpddr(MemoryRegion *sysmem)
 {
     Psp2Lpddr *s = g_new0(Psp2Lpddr, 1);
+    Psp2Lpddr *ch0 = g_new0(Psp2Lpddr, 1);
+
+    s->banks = 2;
     /* Separate performance RAM, not an alias of main DRAM. Physical Memory
      * documents LPDDR2SUB at 80000000..9fffffff; SKBL probes it at 40021918. */
     memory_region_init_ram(&s->ram, NULL, "psp2.lpddr-sub-ram", 512 * MiB,
@@ -118,4 +162,19 @@ void psp2_add_lpddr(MemoryRegion *sysmem)
     vmstate_register(NULL, 0, &vmstate_lpddr, s);
     qemu_register_reset(lpddr_reset, s);
     lpddr_reset(s);
+
+    /*
+     * CH0, the main DRAM interface (wiki Physical Memory: 0xE6000000).  Only
+     * the bank command block is modeled; the rest of the block stays in the
+     * unimplemented region (reads zero, writes dropped), which ScePamgr's
+     * performance counters depend on: retaining its writes there hangs its
+     * start.
+     */
+    ch0->banks = 4;
+    memory_region_init_io(&ch0->iomem, NULL, &lpddr_ch0_ops, ch0,
+                          "psp2.lpddr-ch0", 0x40);
+    memory_region_add_subregion_overlap(sysmem, 0xe6008000, &ch0->iomem, 1);
+    vmstate_register(NULL, 1, &vmstate_lpddr, ch0);
+    qemu_register_reset(lpddr_reset, ch0);
+    lpddr_reset(ch0);
 }

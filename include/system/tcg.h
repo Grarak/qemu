@@ -46,6 +46,7 @@ void psp2_mttcg_serialize(uint64_t rounds);
 bool psp2_mttcg_all_entered_ns(void);
 void psp2_mttcg_prefix_started(void);
 void psp2_mttcg_hold_until_ns(void);
+void psp2_mttcg_restart_prefix(void);
 /* Whether translated blocks count themselves in neg.tb_progress (translator.c). */
 bool psp2_tb_progress_enabled(void);
 /* Turn the SEV progress rule on or off. */

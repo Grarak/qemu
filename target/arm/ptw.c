@@ -4138,6 +4138,58 @@ arm_mmu_idx_to_security_space(CPUARMState *env, ARMMMUIdx mmu_idx)
     return ss;
 }
 
+/*
+ * psp2: the Cortex-A9 keeps a TLB entry until the guest invalidates it, QEMU
+ * drops every entry on a CONTEXTIDR or TTBCR write.  The DevKit 3.65 SKBL's
+ * non-secure resume trampoline (copied to scratchpad 0x1f000200, run at the
+ * SKBL's temporary VA 0x80000200) reads the resume context at its physical
+ * address 0x1f001000 under the SKBL's temporary tables, then loads the
+ * kernel's TTBR0, TTBCR and CONTEXTIDR and keeps reading 0x1f001008,
+ * 0x1f00100c and 0x1f001800 before it jumps to the kernel's resume function,
+ * which does the TLB invalidation.  The kernel's tables never map VA
+ * 0x1f000000; on hardware the global entry from the temporary tables serves
+ * those reads.  Emulate that retained entry: a non-secure translation fault
+ * on a scratchpad address, taken while the PC itself executes from the
+ * scratchpad, resolves to the identity mapping the temporary tables had.
+ */
+static bool psp2_stale_scratchpad_tlb(CPUARMState *env, S1Translate *ptw,
+                                      vaddr address, GetPhysAddrResult *result,
+                                      ARMMMUFaultInfo *fi)
+{
+    const hwaddr spad = 0x1f000000, spad_size = 0x8000;
+    S1Translate iptw = {
+        .in_mmu_idx = ptw->in_mmu_idx,
+        .in_space = ptw->in_space,
+        .in_debug = true,
+        .in_at = true,
+        .in_prot_check = 0,
+    };
+    GetPhysAddrResult ires = {};
+    ARMMMUFaultInfo ifi = {};
+
+    if (fi->type != ARMFault_Translation || ptw->in_space != ARMSS_NonSecure ||
+        !arm_feature(env, ARM_FEATURE_V7) || arm_feature(env, ARM_FEATURE_AARCH64) ||
+        address < spad || address >= spad + spad_size) {
+        return false;
+    }
+    if (!get_phys_addr_gpc(env, &iptw, env->regs[15], MMU_INST_FETCH, 0,
+                           &ires, &ifi) ||
+        ires.f.phys_addr < spad || ires.f.phys_addr >= spad + spad_size) {
+        return false;
+    }
+    memset(result, 0, sizeof(*result));
+    result->f.phys_addr = address & TARGET_PAGE_MASK;
+    result->f.lg_page_size = TARGET_PAGE_BITS;
+    result->f.prot = PAGE_READ | PAGE_WRITE;
+    result->f.attrs.space = ARMSS_NonSecure;
+    result->f.attrs.secure = false;
+    result->cacheattrs.is_s2_format = false;
+    result->cacheattrs.attrs = 0x44;    /* normal, non-cacheable */
+    result->cacheattrs.shareability = 2;
+    memset(fi, 0, sizeof(*fi));
+    return true;
+}
+
 bool get_phys_addr(CPUARMState *env, vaddr address,
                    MMUAccessType access_type, MemOp memop, ARMMMUIdx mmu_idx,
                    GetPhysAddrResult *result, ARMMMUFaultInfo *fi)
@@ -4148,8 +4200,11 @@ bool get_phys_addr(CPUARMState *env, vaddr address,
         .in_prot_check = 1 << access_type,
     };
 
-    return get_phys_addr_gpc(env, &ptw, address, access_type,
-                             memop, result, fi);
+    if (get_phys_addr_gpc(env, &ptw, address, access_type,
+                          memop, result, fi)) {
+        return true;
+    }
+    return psp2_stale_scratchpad_tlb(env, &ptw, address, result, fi);
 }
 
 static bool arm_cpu_get_phys_addr(CPUARMState *env, vaddr addr,

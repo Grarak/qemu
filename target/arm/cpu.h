@@ -2737,4 +2737,7 @@ extern const uint64_t pred_esz_masks[5];
 #define LOG2_TAG_GRANULE 4
 #define TAG_GRANULE      (1 << LOG2_TAG_GRANULE)
 
+/* psp2: Cortex-A9 fetch pipeline depth honoured after an SCTLR write; 0 ends the TB at once. */
+extern int psp2_sctlr_prefetch_insns;
+
 #endif

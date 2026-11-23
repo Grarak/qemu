@@ -382,6 +382,12 @@ static bool psp2_iftu_compose(const Psp2IftuState *s, uint8_t *rgba, uint8_t *la
 
         supported &= psp2_iftu_plane_scanout(s->plane[1].live, layer);
         switch (s->ctl[0x20 / 4]) {
+        case 0:
+            if (!blank_b) {
+                memset(rgba, 0, PSP2_IFTU_BYTES);
+                return false;
+            }
+            break;
         case 2:
             if (alpha != 256) {
                 memset(rgba, 0, PSP2_IFTU_BYTES);

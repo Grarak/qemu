@@ -30,8 +30,6 @@
 #ifdef CONFIG_TCG
 #include "accel/tcg/probe.h"
 #include "accel/tcg/getpc.h"
-#include "exec/tb-flush.h"
-#include "hw/core/boards.h"
 #include "semihosting/common-semi.h"
 #endif
 #include "cpregs.h"
@@ -9113,7 +9111,24 @@ typedef struct Psp2ProbeEnt {
     uint16_t orig;      /* original halfword */
     uint8_t id;
     bool set;
+    unsigned repeat;    /* PSP2_PROBES: hits left after this one */
+    bool armed;
+    bool env;           /* from PSP2_PROBES: paused across a resume reset */
+    hwaddr pa;          /* physical address of the halfword, for the pause */
 } Psp2ProbeEnt;
+static bool psp2_env_probes_rearm;
+static bool psp2_env_probes_deferred;  /* PSP2_PROBES_AFTER not reached yet */
+
+static int64_t psp2_env_probes_after_ns(void)
+{
+    static int64_t after = -1;
+
+    if (after < 0) {
+        after = getenv("PSP2_PROBES_AFTER") ?
+            strtoll(getenv("PSP2_PROBES_AFTER"), NULL, 10) * NANOSECONDS_PER_SECOND : 0;
+    }
+    return after;
+}
 
 static Psp2ProbeEnt psp2_probes[PSP2_PROBE_MAX];
 
@@ -9135,7 +9150,7 @@ bool psp2_probe_add(uint32_t va, uint8_t id, uint16_t orig)
     static int on = -1;
 
     if (on < 0) {
-        on = getenv("PSP2_APP_TRACE") ? 1 : 0;
+        on = (getenv("PSP2_APP_TRACE") || getenv("PSP2_PROBES")) ? 1 : 0;
     }
     if (!on || psp2_probe_find(va & ~1u) >= 0) {
         return false;
@@ -9156,7 +9171,237 @@ static bool psp2_probe_arm(CPUState *cs, int i)
 {
     uint16_t insn = 0xBE00 | (psp2_probes[i].id & 0xff);
 
+    psp2_probes[i].armed = true;
+    if (psp2_probes[i].env) {
+        TranslateForDebugResult res;
+
+        if (cpu_translate_for_debug(cs, psp2_probes[i].va, &res)) {
+            psp2_probes[i].pa = res.physaddr;
+        }
+    }
     return cpu_memory_rw_debug(cs, psp2_probes[i].va, &insn, 2, true) == 0;
+}
+
+/*
+ * A resume reset runs the loaders and the kernel's resume entry through other
+ * mappings of the same pages, where a BKPT is a plain prefetch abort: restore
+ * the original halfwords physically and re-arm at the first user syscall.
+ */
+void psp2_env_probes_pause(void);
+void psp2_env_probes_pause(void)
+{
+    for (int i = 0; i < PSP2_PROBE_MAX; i++) {
+        if (psp2_probes[i].set && psp2_probes[i].env && psp2_probes[i].armed &&
+            psp2_probes[i].pa) {
+            uint16_t orig = psp2_probes[i].orig;
+
+            address_space_write(&address_space_memory, psp2_probes[i].pa,
+                                MEMTXATTRS_UNSPECIFIED, &orig, 2);
+            psp2_probes[i].armed = false;
+            psp2_env_probes_rearm = true;
+        }
+    }
+    if (psp2_env_probes_rearm) {
+        fprintf(stderr, "psp2.probe: env probes paused for the resume\n");
+    }
+}
+
+/* Kernel modules by their loader banner "[Name]:text=0xT(...), data=0xD(...)". */
+typedef struct Psp2ModuleEnt {
+    char name[32];
+    uint32_t text, data;
+} Psp2ModuleEnt;
+#define PSP2_MODULE_MAX 256
+static Psp2ModuleEnt psp2_modules[PSP2_MODULE_MAX];
+static unsigned psp2_module_count;
+
+static const Psp2ModuleEnt *psp2_module_find(const char *name, size_t len)
+{
+    for (unsigned i = 0; i < psp2_module_count; i++) {
+        if (strlen(psp2_modules[i].name) == len && !memcmp(psp2_modules[i].name, name, len)) {
+            return &psp2_modules[i];
+        }
+    }
+    return NULL;
+}
+
+/*
+ * "Name+0xoff", "Name.data+0xoff" or a plain hex VA.  Modules load at different addresses
+ * from boot to boot, so probes and watches name them.  Returns 0 when unresolved.
+ */
+static uint32_t psp2_module_resolve(const char *spec, char **end)
+{
+    const char *p = spec;
+    size_t len;
+    bool data = false;
+    const Psp2ModuleEnt *m;
+    uint32_t off;
+
+    if (!(*p >= 'A' && *p <= 'Z') && !(*p >= 'a' && *p <= 'z' && !((p[1] >= '0' && p[1] <= '9') ||
+                                                                (p[1] >= 'a' && p[1] <= 'f')))) {
+        return strtoul(spec, end, 16);
+    }
+    while (*p && *p != '+' && *p != '.') {
+        p++;
+    }
+    len = p - spec;
+    if (*p == '.') {
+        data = !strncmp(p, ".data", 5);
+        p += 5;
+    }
+    if (*p != '+') {
+        *end = (char *)p;
+        return 0;
+    }
+    off = strtoul(p + 1, end, 16);
+    m = psp2_module_find(spec, len);
+    if (!m) {
+        return 0;
+    }
+    return (data ? m->data : m->text) + off;
+}
+
+static void psp2_env_probe_add_one(CPUState *cpu, uint32_t va, unsigned id, unsigned count,
+                                   const char *label)
+{
+    uint16_t orig;
+
+    if (va && cpu_memory_rw_debug(cpu, va & ~1u, &orig, 2, false) == 0 &&
+        psp2_probe_add(va, id, orig)) {
+        int i = psp2_probe_find(va & ~1u);
+
+        psp2_probes[i].repeat = count ? count - 1 : 0;
+        psp2_probes[i].env = true;
+        if (!psp2_env_probes_deferred) {
+            psp2_probe_arm(cpu, i);
+        }
+        fprintf(stderr, "psp2.probe: env probe id=%u at %08x (%s) count=%u%s\n", id, va & ~1u,
+                label, count, psp2_env_probes_deferred ? " (armed at PSP2_PROBES_AFTER)" : "");
+    } else {
+        fprintf(stderr, "psp2.probe: env probe %s at %08x not installed\n", label, va);
+    }
+}
+
+/*
+ * PSP2_PROBES="addr:id[:count],...": Thumb entry probes at kernel VAs, either absolute
+ * (installed with the AppMgr probes) or "Module+0xoff" (installed when that module's
+ * loader banner appears; module bases change from boot to boot).  count (default 1) is
+ * the number of hits; a probe that has hits left is re-armed by the next hit of any other
+ * probe, so pair a repeating probe with another one on its path.  With PSP2_PROBES_AFTER
+ * the probes stay unarmed until that guest time.  PSP2_PROBE_WATCH="addr,...|p:pa,..."
+ * prints those words at every hit, addr being absolute or "Module[.data]+0xoff".
+ */
+static void psp2_env_probe_parse(const char *module)
+{
+    const char *spec = getenv("PSP2_PROBES");
+    CPUState *cpu = current_cpu;
+
+    if (!spec || !cpu) {
+        return;
+    }
+    psp2_env_probes_deferred = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < psp2_env_probes_after_ns();
+    while (*spec) {
+        char *end;
+        const char *entry = spec;
+        bool named = (*spec >= 'A' && *spec <= 'Z') ||
+                     (*spec >= 'a' && *spec <= 'z' && !((spec[1] >= '0' && spec[1] <= '9') ||
+                                                        (spec[1] >= 'a' && spec[1] <= 'f')));
+        uint32_t va = psp2_module_resolve(spec, &end);
+        unsigned id = 100, count = 1;
+        bool mine;
+
+        if (*end == ':') {
+            id = strtoul(end + 1, &end, 10);
+        }
+        if (*end == ':') {
+            count = strtoul(end + 1, &end, 10);
+        }
+        if (named) {
+            const char *plus = strchr(entry, '+');
+            size_t len = plus ? (size_t)(plus - entry) : 0;
+            const char *dot = memchr(entry, '.', len);
+
+            if (dot) {
+                len = dot - entry;
+            }
+            mine = module && strlen(module) == len && !memcmp(module, entry, len);
+        } else {
+            mine = !module;
+        }
+        if (mine) {
+            char label[48];
+
+            snprintf(label, sizeof(label), "%.*s", (int)MIN((size_t)(end - entry), sizeof(label) - 1),
+                     entry);
+            psp2_env_probe_add_one(cpu, va, id, count, label);
+        }
+        spec = *end == ',' ? end + 1 : end;
+        if (*end != ',' && *end) {
+            break;
+        }
+    }
+    queue_tb_flush(cpu);
+}
+
+void psp2_env_probe_install(void);
+void psp2_env_probe_install(void)
+{
+    static bool done;
+
+    if (done) {
+        return;
+    }
+    done = true;
+    psp2_env_probe_parse(NULL);
+}
+
+/* A module's loader banner: record it and install the probes that name it. */
+void psp2_module_loaded(const char *name, uint32_t text, uint32_t data);
+void psp2_module_loaded(const char *name, uint32_t text, uint32_t data)
+{
+    size_t len = strlen(name);
+
+    if (len >= sizeof(psp2_modules[0].name) || !len) {
+        return;
+    }
+    if (!psp2_module_find(name, len) && psp2_module_count < PSP2_MODULE_MAX) {
+        Psp2ModuleEnt *m = &psp2_modules[psp2_module_count++];
+
+        memcpy(m->name, name, len + 1);
+        m->text = text;
+        m->data = data;
+    }
+    if (getenv("PSP2_PROBES") && strstr(getenv("PSP2_PROBES"), name)) {
+        psp2_env_probe_parse(name);
+    }
+}
+
+static void psp2_probe_watch(CPUState *cs)
+{
+    const char *spec = getenv("PSP2_PROBE_WATCH");
+
+    if (!spec) {
+        return;
+    }
+    fprintf(stderr, "psp2.probe: watch");
+    while (*spec) {
+        char *end;
+        bool phys = spec[0] == 'p' && spec[1] == ':';
+        uint32_t addr = phys ? strtoul(spec + 2, &end, 16) : psp2_module_resolve(spec, &end);
+        uint32_t word = 0xdeadbeef;
+
+        if (phys) {
+            word = ldl_le_phys(cs->as, addr);
+        } else {
+            cpu_memory_rw_debug(cs, addr, &word, 4, false);
+        }
+        fprintf(stderr, " %s%08x=%08x", phys ? "p:" : "", addr, word);
+        spec = *end == ',' ? end + 1 : end;
+        if (*end != ',' && *end) {
+            break;
+        }
+    }
+    fprintf(stderr, "\n");
 }
 
 bool psp2_probe_arm_va(CPUState *cs, uint32_t va)
@@ -9196,14 +9441,33 @@ static bool psp2_probe_bkpt(CPUState *cs)
     if (i < 0) {
         return false;
     }
-    psp2_probes[i].set = false;
+    if (psp2_probes[i].repeat) {
+        psp2_probes[i].armed = false;
+        if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < psp2_env_probes_after_ns()) {
+            /* Not yet counted or printed: restore and let the others re-arm us. */
+            orig = psp2_probes[i].orig;
+            cpu_memory_rw_debug(cs, va, &orig, 2, true);
+            for (int j = 0; j < PSP2_PROBE_MAX; j++) {
+                if (j != i && psp2_probes[j].set && psp2_probes[j].repeat &&
+                    !psp2_probes[j].armed) {
+                    psp2_probe_arm(cs, j);
+                }
+            }
+            queue_tb_flush(cs);
+            return true;
+        }
+        psp2_probes[i].repeat--;
+    } else {
+        psp2_probes[i].set = false;
+    }
     orig = psp2_probes[i].orig;
     psp2_probe_str(cs, env->regs[0], s0, sizeof(s0));
     psp2_probe_str(cs, env->regs[1], s1, sizeof(s1));
     fprintf(stderr,
-            "psp2.probe: id=%u pc=%08x r0=%08x r1=%08x r2=%08x r3=%08x"
+            "psp2.probe: ns=%" PRId64 " id=%u pc=%08x r0=%08x r1=%08x r2=%08x r3=%08x"
             " r4=%08x r5=%08x r6=%08x r7=%08x"
             "%s%s%s%s%s%s\n",
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
             psp2_probes[i].id, va, env->regs[0], env->regs[1],
             env->regs[2], env->regs[3], env->regs[4], env->regs[5],
             env->regs[6], env->regs[7],
@@ -9236,7 +9500,14 @@ static bool psp2_probe_bkpt(CPUState *cs)
                 key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7], key[8], key[9],
                 key[10], key[11], key[12], key[13], key[14], key[15], key[16], key[17], key[18], key[19]);
     }
+    psp2_probe_watch(cs);
     cpu_memory_rw_debug(cs, va, &orig, 2, true);
+    for (int j = 0; j < PSP2_PROBE_MAX; j++) {
+        if (j != i && psp2_probes[j].set && psp2_probes[j].repeat &&
+            !psp2_probes[j].armed) {
+            psp2_probe_arm(cs, j);
+        }
+    }
     if (psp2_probes[i].id == 1 || psp2_probes[i].id == 22) {
         /* deci4p launch entry: the deep probes now belong to this launch. */
         for (int j = 0; j < PSP2_PROBE_MAX; j++) {
@@ -9258,110 +9529,6 @@ static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
     int new_mode;
     uint32_t offset;
     uint32_t moe;
-
-    if (cs->exception_index == EXCP_BKPT && psp2_probe_bkpt(cs)) {
-        return;
-    }
-
-    /*
-     * PSP2_BADVEC_TRACE: a non-secure exception whose vector does not translate is fatal (the
-     * vector fetch aborts, then the abort vector's does, forever) and overwrites the state that
-     * says how the core got there. Print that state once per CPU before it is lost.
-     */
-    static int badvec_trace = -1;
-    static int exc_stats = -1;
-
-    if (badvec_trace < 0) {
-        badvec_trace = getenv("PSP2_BADVEC_TRACE") != NULL;
-        exc_stats = getenv("PSP2_EXC_STATS") != NULL;
-    }
-    /*
-     * PSP2_EXC_STATS: exceptions taken per CPU and kind, printed every ten
-     * guest seconds, to find interrupt or syscall storms.
-     */
-    if (exc_stats && cs->cpu_index < 8 && cs->exception_index >= 0 &&
-        cs->exception_index < 32) {
-        static uint64_t counts[8][32];
-        static int64_t next_ns;
-        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-
-        qatomic_inc(&counts[cs->cpu_index][cs->exception_index]);
-        if (now >= qatomic_read(&next_ns)) {
-            qatomic_set(&next_ns, now + 10 * NANOSECONDS_PER_SECOND);
-            for (int c = 0; c < 8; c++) {
-                g_autoptr(GString) line = g_string_new(NULL);
-
-                for (int e = 0; e < 32; e++) {
-                    uint64_t n = qatomic_xchg(&counts[c][e], 0);
-
-                    if (n) {
-                        g_string_append_printf(line, " excp%d=%" PRIu64, e, n);
-                    }
-                }
-                if (line->len) {
-                    fprintf(stderr, "PSP2 exc ns=%" PRId64 " cpu%d%s\n", now, c, line->str);
-                }
-            }
-        }
-    }
-    if (badvec_trace && cs->cpu_index < 4 && !arm_is_secure(env) &&
-        env->exception.target_el == 1) {
-        static int budget[4] = { 2, 2, 2, 2 };
-        static const uint32_t offsets[] = {
-            [EXCP_UDEF] = 0x04, [EXCP_SWI] = 0x08, [EXCP_PREFETCH_ABORT] = 0x0c,
-            [EXCP_DATA_ABORT] = 0x10, [EXCP_IRQ] = 0x18, [EXCP_FIQ] = 0x1c,
-        };
-        uint32_t sctlr = env->cp15.sctlr_ns;
-        uint32_t base = (sctlr & SCTLR_V) ? 0xffff0000u : (uint32_t)env->cp15.vbar_ns;
-        uint32_t vector = cs->exception_index < ARRAY_SIZE(offsets) ?
-                          base + offsets[cs->exception_index] : base;
-        TranslateForDebugResult tr;
-
-        if (budget[cs->cpu_index] > 0 && !arm_cpu_translate_for_debug(cs, vector, &tr)) {
-            budget[cs->cpu_index]--;
-            fprintf(stderr, "PSP2 badvec ns=%" PRId64 " cpu%d excp=%d vector=%08x pc=%08x"
-                    " lr=%08x sp=%08x cpsr=%08x far=%08x fsr=%08x sctlr=%08x ttbr0=%08" PRIx64
-                    " ttbr1=%08" PRIx64 " ttbcr=%08" PRIx64 " dacr=%08" PRIx64 "\n",
-                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), cs->cpu_index,
-                    cs->exception_index, vector, env->regs[15], env->regs[14],
-                    env->regs[13], cpsr_read(env), (uint32_t)env->exception.vaddress,
-                    env->exception.fsr, sctlr, env->cp15.ttbr0_ns, env->cp15.ttbr1_ns,
-                    env->cp15.tcr_el[1], env->cp15.dacr_ns);
-            fprintf(stderr, "  r0-r7=%08x %08x %08x %08x %08x %08x %08x %08x"
-                    " r8-r12=%08x %08x %08x %08x %08x\n",
-                    env->regs[0], env->regs[1], env->regs[2], env->regs[3], env->regs[4],
-                    env->regs[5], env->regs[6], env->regs[7], env->regs[8], env->regs[9],
-                    env->regs[10], env->regs[11], env->regs[12]);
-            psp2_badvec_peers(cs);
-        }
-    }
-    /*
-     * The secure side has no such check: an abort or undefined instruction in secure state
-     * never happens on a healthy boot, so print the first few per CPU.
-     */
-    if (badvec_trace && cs->cpu_index < 4 && arm_is_secure(env) &&
-        (cs->exception_index == EXCP_UDEF || cs->exception_index == EXCP_PREFETCH_ABORT ||
-         cs->exception_index == EXCP_DATA_ABORT)) {
-        static int budget_s[4] = { 3, 3, 3, 3 };
-
-        if (budget_s[cs->cpu_index] > 0) {
-            budget_s[cs->cpu_index]--;
-            fprintf(stderr, "PSP2 secure-abort ns=%" PRId64 " cpu%d excp=%d pc=%08x lr=%08x"
-                    " sp=%08x cpsr=%08x far=%08x fsr=%08x sctlr=%08x vbar=%08x mvbar=%08x"
-                    " ttbr0=%08" PRIx64 " dacr=%08" PRIx64 "\n",
-                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), cs->cpu_index,
-                    cs->exception_index, env->regs[15], env->regs[14], env->regs[13],
-                    cpsr_read(env), (uint32_t)env->exception.vaddress, env->exception.fsr,
-                    (uint32_t)env->cp15.sctlr_s, (uint32_t)env->cp15.vbar_s,
-                    (uint32_t)env->cp15.mvbar, env->cp15.ttbr0_s, env->cp15.dacr_s);
-            fprintf(stderr, "  r0-r7=%08x %08x %08x %08x %08x %08x %08x %08x"
-                    " r8-r12=%08x %08x %08x %08x %08x\n",
-                    env->regs[0], env->regs[1], env->regs[2], env->regs[3], env->regs[4],
-                    env->regs[5], env->regs[6], env->regs[7], env->regs[8], env->regs[9],
-                    env->regs[10], env->regs[11], env->regs[12]);
-            psp2_sec_dump(cs);
-        }
-    }
 
     /* If this is a debug exception we must update the DBGDSCR.MOE bits */
     switch (syn_get_ec(env->exception.syndrome)) {

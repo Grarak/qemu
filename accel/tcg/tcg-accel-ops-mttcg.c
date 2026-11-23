@@ -122,16 +122,22 @@ static void psp2_mttcg_delay_init(void)
     if (!psp2_tcg_rules_enabled()) {
         return;
     }
-    errno = 0;
-    psp2_mttcg_delay_rounds = g_ascii_strtoull(value, &end, 0);
-    if (errno || end == value || *end) {
-        error_report("PSP2_MTTCG_DELAY_ROUNDS must be a non-negative integer");
-        exit(EXIT_FAILURE);
-    }
     psp2_mttcg_turns = true;
     qemu_mutex_init(&psp2_mttcg_delay_lock);
     qemu_cond_init(&psp2_mttcg_delay_cond);
     psp2_mttcg_prefix_started();
+}
+
+/*
+ * A restart of the SoC: a resume from the Syscon power-off boots the loaders and
+ * the SKBL from reset, so every core is Secure again.  Called from the machine's
+ * reset handler with every vCPU stopped.
+ */
+void psp2_mttcg_restart_prefix(void)
+{
+    if (psp2_mttcg_turns) {
+        psp2_mttcg_prefix_started();
+    }
 }
 
 /*
