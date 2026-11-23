@@ -1622,12 +1622,10 @@ static void test_fragment_paf_blur(void)
     g_assert_nonnull(strstr(error_get_pretty(err), "+0x8: 10244186e0441002: read of unwritten"));
     error_free(err);
     err = NULL;
-    /* Two issued textures are modelled; with this program's two dependent reads they are
-     * one unit too many. */
-    g_assert_false(sgx_fragment_compile(code, 0, &two_samples, &program, &err));
-    g_assert_nonnull(strstr(error_get_pretty(err), "dependent SMP2D reads more than 1 textures"));
-    error_free(err);
-    err = NULL;
+    /* Two issued textures and this program's two dependent reads take four units. */
+    g_assert_true(sgx_fragment_compile(code, 0, &two_samples, &program, &error_abort));
+    g_assert_cmpint(program.texture_state[1], >=, 0);
+    g_array_unref(program.spirv);
     /* A lone F16 lane still fills PA4, so the program's first read is of a written word. */
     g_assert_true(sgx_fragment_compile(code, 0, &blur_one_lane, &program, &error_abort));
     g_assert_cmpuint(program.instructions, ==, ARRAY_SIZE(words));
@@ -2593,6 +2591,65 @@ static void test_texture_pvrtc(void)
     g_assert_cmpuint(sgx_texture_decoded_bytes(&layout), ==, (256 * 256 * 4 * 4 - 4) / 3);
 }
 
+static void test_texture_bc3(void)
+{
+    /* A game's second texture: 256x256 BC3 (TEXFORMAT 7 with TEXFEXT). */
+    static const uint32_t words[4] = { 0x83101600, 0x07080008, 0x63314060, 0x80000000 };
+    static const uint16_t colors[4] = { 0xf800, 0x07e0, 0x001f, 0xffff };
+    static const uint8_t expect[4][4] = {
+        { 255, 0, 0 }, { 0, 255, 0 }, { 0, 0, 255 }, { 255, 255, 255 },
+    };
+    SgxTextureLayout layout;
+    uint8_t blocks[4][16] = {};
+    uint8_t rgba[8 * 8 * 4];
+    size_t bytes = 0;
+
+    g_assert_true(sgx_texture_layout(words, &layout, &error_abort));
+    g_assert_cmpuint(layout.format, ==, SGX_TEXTURE_BC3);
+    g_assert_cmpuint(layout.width, ==, 256);
+    g_assert_cmpuint(layout.height, ==, 256);
+    g_assert_cmpuint(layout.levels, ==, 9);
+    /* Sixteen bytes a 4x4 block, at least one block a level. */
+    for (unsigned level = 0; level < 9; level++) {
+        bytes += MAX(64u >> level, 1u) * MAX(64u >> level, 1u) * 16;
+    }
+    g_assert_cmpuint(layout.index_bytes, ==, bytes);
+
+    /*
+     * An 8x8 level: four blocks in Morton order, y in the low bit, so the
+     * second block is the lower left one. Each block is one solid colour;
+     * the first texel of the first block takes interpolated alpha code 2 of
+     * 255 and 0, (6 * 255 + 0 + 3) / 7 rounded to nearest as on the DevKit,
+     * and all others code 1, alpha 0.
+     */
+    for (unsigned i = 0; i < 4; i++) {
+        blocks[i][0] = 255;
+        blocks[i][1] = 0;
+        for (unsigned texel = 0; texel < 16; texel++) {
+            const unsigned bit = 16 + texel * 3;
+            const unsigned code = i == 0 && texel == 0 ? 2 : 1;
+            uint64_t alpha = ldq_le_p(blocks[i]);
+
+            alpha |= (uint64_t)code << bit;
+            stq_le_p(blocks[i], alpha);
+        }
+        stw_le_p(blocks[i] + 8, colors[i]);
+        stw_le_p(blocks[i] + 10, 0);
+    }
+    layout.width = layout.height = 8;
+    layout.levels = 1;
+    sgx_texture_decode(&layout, &blocks[0][0], NULL, rgba);
+    for (unsigned y = 0; y < 8; y++) {
+        for (unsigned x = 0; x < 8; x++) {
+            const unsigned block = (y >= 4) | (x >= 4) << 1;
+            const uint8_t *texel = rgba + (y * 8 + x) * 4;
+
+            g_assert_cmpmem(texel, 3, expect[block], 3);
+            g_assert_cmpuint(texel[3], ==, x == 0 && y == 0 ? 219 : 0);
+        }
+    }
+}
+
 static void test_texture_mip_chain(void)
 {
     /*
@@ -2773,6 +2830,45 @@ static void test_texture_u8_000r(void)
     }
 }
 
+static void test_texture_twiddled(void)
+{
+    /*
+     * A game's 16x16 swizzled U8888 (00000000/0c040004/62f00060/80000000):
+     * TEXTYPE 2D without TEXFEXT, log2 sizes, texels in Morton order with y in
+     * the low bit. A 4x2 one checks the longer side's bits above the square's.
+     */
+    static const uint32_t words[4] = { 0, 0x0c040004, 0x1000, 0x80000000 };
+    static const uint32_t wide[4] = { 0, 0x0c020001, 0x1000, 0x80000000 };
+    SgxTextureLayout layout;
+    uint32_t texels[16 * 16], rgba[16 * 16];
+
+    g_assert_true(sgx_texture_layout(words, &layout, &error_abort));
+    g_assert_cmpuint(layout.format, ==, SGX_TEXTURE_U8U8U8U8_ABGR);
+    g_assert_true(layout.twiddled);
+    g_assert_cmpuint(layout.width, ==, 16);
+    g_assert_cmpuint(layout.height, ==, 16);
+    g_assert_cmpuint(layout.index_bytes, ==, sizeof(texels));
+    for (unsigned n = 0; n < 256; n++) {
+        texels[n] = n;
+    }
+    sgx_texture_decode(&layout, (const uint8_t *)texels, NULL, (uint8_t *)rgba);
+    /* Index 1 is (0, 1), index 2 (1, 0), index 7 (1, 3), index 8 (2, 0). */
+    g_assert_cmpuint(rgba[0], ==, 0);
+    g_assert_cmpuint(rgba[16], ==, 1);
+    g_assert_cmpuint(rgba[1], ==, 2);
+    g_assert_cmpuint(rgba[3 * 16 + 1], ==, 7);
+    g_assert_cmpuint(rgba[2], ==, 8);
+    g_assert_cmpuint(rgba[15 * 16 + 15], ==, 255);
+
+    g_assert_true(sgx_texture_layout(wide, &layout, &error_abort));
+    g_assert_cmpuint(layout.width, ==, 4);
+    g_assert_cmpuint(layout.height, ==, 2);
+    sgx_texture_decode(&layout, (const uint8_t *)texels, NULL, (uint8_t *)rgba);
+    /* The 2x2 squares follow each other along x: index 4 is (2, 0). */
+    g_assert_cmpuint(rgba[2], ==, 4);
+    g_assert_cmpuint(rgba[4 + 3], ==, 7);
+}
+
 /*
  * A game's frontend culling vertex program (task 00021d60) writes pa4..pa6
  * under !p0 right before a !p0 br to where it reads them, and the path that
@@ -2871,9 +2967,19 @@ int main(int argc, char **argv)
     g_test_add_func("/psp2-sgx/texture/render-targets", test_texture_render_targets);
     g_test_add_func("/psp2-sgx/texture/mip-chain", test_texture_mip_chain);
     g_test_add_func("/psp2-sgx/texture/pvrtc", test_texture_pvrtc);
+    g_test_add_func("/psp2-sgx/texture/bc3", test_texture_bc3);
+    g_test_add_func("/psp2-sgx/texture/s8888", test_texture_s8888);
+    g_test_add_func("/psp2-sgx/texture/gamma", test_texture_gamma);
+    g_test_add_func("/psp2-sgx/texture/gamma-bc3", test_texture_gamma_bc3);
+    g_test_add_func("/psp2-sgx/texture/cube-twiddled", test_texture_cube_twiddled);
+    g_test_add_func("/psp2-sgx/texture/tiled", test_texture_tiled);
+    g_test_add_func("/psp2-sgx/texture/cube", test_texture_cube);
+    g_test_add_func("/psp2-sgx/texture/f10", test_texture_f10);
+    g_test_add_func("/psp2-sgx/fragment/cube", test_fragment_cube);
     g_test_add_func("/psp2-sgx/fragment/f32-copy-end", test_fragment_f32_copy_end);
     g_test_add_func("/psp2-sgx/texture/u8-1rrr", test_texture_u8_1rrr);
     g_test_add_func("/psp2-sgx/texture/u8-000r", test_texture_u8_000r);
     g_test_add_func("/psp2-sgx/vec/f16-mask", test_vec_f16_mask);
+    g_test_add_func("/psp2-sgx/texture/twiddled", test_texture_twiddled);
     return g_test_run();
 }

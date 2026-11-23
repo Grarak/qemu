@@ -325,9 +325,9 @@ static void sgx_vertex_parameters(SgxVertexParameters *parameters, unsigned coun
         parameters->width[t] = MAX(layout->width, 1);
         parameters->height[t] = MAX(layout->height, 1);
         parameters->flags[t] = (layout->f16 ? SGX_VERTEX_TEXTURE_F16 : 0) |
-                               (layout->nearest ? SGX_VERTEX_TEXTURE_NEAREST : 0) |
-                               (layout->repeat_u ? SGX_VERTEX_TEXTURE_REPEAT_U : 0) |
-                               (layout->repeat_v ? SGX_VERTEX_TEXTURE_REPEAT_V : 0);
+                               (layout->mag_nearest ? SGX_VERTEX_TEXTURE_NEAREST : 0) |
+                               layout->addr_u * SGX_VERTEX_TEXTURE_MIRROR_U |
+                               layout->addr_v * SGX_VERTEX_TEXTURE_MIRROR_V;
     }
 }
 

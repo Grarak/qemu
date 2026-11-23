@@ -1525,6 +1525,7 @@ static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
     case 0x0889:    /* ksceSysconCtrlAccPower */
     case 0x088a:    /* sceSysconCtrlWirelessPower2ForDriver, NID 0xA2E85DB9 */
     case 0x088b:    /* SceSysconForDriver_5A614349 */
+    case 0x088e:    /* sceSysconCtrlVoltageForDriver, NID 0x7F198FA2: [rail, value] */
     case 0x088f:    /* [level, line]: line 2 is the motion MCU's reset */
         return 0;
     default:        /* accepted, no payload */
@@ -2061,8 +2062,9 @@ static void psp2_add_syscon(Psp2Spi *spi, Psp2Gpio *gpio, const char *nvs_path,
  * Mailbox, Tas. Drivers program a clock or ungate a device and read the register back, and
  * SceLowio's idle loop lowers the ARM clock multiplier (BaseClk +0x00) and divisor (+0x04)
  * before every WFI and restores what it read afterwards, so the registers must remember what
- * was written. The only ones with fixed contents are the read-only revision at Misc +0x00 and
- * the word at Misc +0x04, whose bit 1 would mean a defective L2 cache.
+ * was written. The only ones with fixed contents are the read-only revision at Misc +0x00,
+ * the word at Misc +0x04, whose bit 1 would mean a defective L2 cache, and the chip's voltage
+ * IDs in Vid (+0x4000), which start out as the wiki's example chip's (psp2_pervasive_vid).
  *
  * Names and extents are the wiki's Memory Mapping table: Misc +0x0000, ResetReg +0x1000,
  * Gate +0x2000, BaseClk +0x3000, Vid +0x4000, MailboxReg +0x6000, Tas0..Tas7 +0x8000..+0xF000.
@@ -2077,6 +2079,24 @@ static void psp2_add_syscon(Psp2Spi *spi, Psp2Gpio *gpio, const char *nvs_path,
  */
 #define PSP2_PERVASIVE_BASE     0xE3100000
 #define PSP2_PERVASIVE_SIZE     0x10000
+#define PSP2_PERVASIVE_VID      0x4000
+
+/*
+ * ScePervasiveVid: the voltage ID of each core rail at each clock level, which differs from
+ * chip to chip; a rail is set to 1.38 V less the ID in 10 mV steps. These are the example
+ * chip's on the wiki's Pervasive page. ScePower reads them once at start-up, and Linux's
+ * CPU frequency driver takes the VDDA words (+0x04 to +0x14) for its operating points; a
+ * zero would disable them.
+ */
+static const struct {
+    uint16_t offset;
+    uint8_t vid;
+} psp2_pervasive_vid[] = {
+    { 0x04, 0x1f }, { 0x08, 0x27 }, { 0x0c, 0x2f }, { 0x10, 0x31 }, { 0x14, 0x31 },  /* VDDA */
+    { 0x40, 0x1d }, { 0x44, 0x22 }, { 0x48, 0x2e }, { 0x4c, 0x25 },                  /* VDDG */
+    { 0x60, 0x1d }, { 0x64, 0x27 }, { 0x68, 0x2e }, { 0x6c, 0x30 },
+    { 0xa4, 0x1e }, { 0xa8, 0x27 }, { 0xac, 0x2e },                                  /* bus */
+};
 #define PSP2_PERVASIVE2_BASE    0xE3110000
 #define PSP2_PERVASIVE2_SIZE    0x1000
 /*
@@ -2658,6 +2678,10 @@ static void psp2_add_pervasive(MemoryRegion *sysmem, qemu_irq *pic,
     psp2_pervasive = p;
     p->revision = PSP2_PERVASIVE_REVISION | (sub_memory ? 0 : 0x80000000u);
 
+    for (i = 0; i < ARRAY_SIZE(psp2_pervasive_vid); i++) {
+        p->regs[(PSP2_PERVASIVE_VID + psp2_pervasive_vid[i].offset) / 4] =
+            psp2_pervasive_vid[i].vid;
+    }
     for (i = 0; i < PSP2_USB_PORTS; i++) {
         p->usb_irq[i] = PSP2_IRQ(pic, usb_intid[i]);
         p->usb_vbus_irq[i] = PSP2_IRQ(pic, usb_vbus_intid[i]);

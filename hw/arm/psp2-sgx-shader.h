@@ -54,12 +54,29 @@ typedef enum SgxTextureFormat {
     SGX_TEXTURE_U8U8U8U8_ABGR,
     SGX_TEXTURE_U8U8U8U8_ARGB,
     SGX_TEXTURE_F16F16F16F16_RGBA,
+    SGX_TEXTURE_F16F16F16F16_ABGR,
+    SGX_TEXTURE_S8S8S8S8_ABGR,      /* signed normalised; decodes to half floats */
+    SGX_TEXTURE_U2F10F10F10_ABGR,   /* three unsigned F10 and a 2-bit alpha; to halves */
     /* Twiddled compressed formats (TEXTYPE 2D with TEXFEXT); texels decode to RGBA bytes. */
     SGX_TEXTURE_PVRT2BPP,
     SGX_TEXTURE_PVRT4BPP,
     SGX_TEXTURE_PVRTII2BPP,
     SGX_TEXTURE_PVRTII4BPP,
+    SGX_TEXTURE_BC1,
+    SGX_TEXTURE_BC2,
+    SGX_TEXTURE_BC3,
 } SgxTextureFormat;
+
+/*
+ * PDS_DOUTT0 UADDRMODE and VADDRMODE (GPU User's Guide): bit 0 mirrors, bit 1 clamps.
+ * The border modes (4 to 7) are not modelled.
+ */
+typedef enum {
+    SGX_TEXTURE_ADDR_REPEAT = 0,
+    SGX_TEXTURE_ADDR_MIRROR = 1,
+    SGX_TEXTURE_ADDR_CLAMP = 2,
+    SGX_TEXTURE_ADDR_MIRROR_CLAMP = 3,
+} SgxTextureAddr;
 
 typedef struct SgxTextureLayout {
     unsigned width, height;                 /* of the top mip level */
@@ -67,8 +84,14 @@ typedef struct SgxTextureLayout {
     unsigned index_bytes, palette_bytes;    /* texel data and palette sizes */
     SgxTextureFormat format;
     bool f16;               /* decodes to half-float words, otherwise to bytes */
-    bool nearest;           /* POINT min and mag filters */
-    bool repeat_u, repeat_v; /* REPEAT u or v address mode, otherwise CLAMP */
+    bool gamma;             /* DOUTT0 GAMMA: sRGB colour bytes decode to linear halves */
+    bool tiled;             /* TEXTYPE TILED: 32x32 tiles, each row-major, in row-major order */
+    bool twiddled;          /* TEXTYPE 2D: power-of-two sides, texels in Morton order */
+    bool cube;              /* TEXTYPE CEM: six faces of face_bytes, +X, -X, +Y, -Y, +Z, -Z */
+    size_t face_bytes;
+    bool mag_nearest;       /* POINT, otherwise LINEAR, MAGFILTER */
+    bool min_nearest;       /* POINT, otherwise LINEAR, MINFILTER */
+    uint8_t addr_u, addr_v; /* UADDRMODE and VADDRMODE, SgxTextureAddr */
     bool mip_linear;        /* MIPFILTER: filtering between mip levels */
     uint8_t dadjust;        /* DADJUST: level of detail bias in eighths from -3.875, 0 at 31 */
 } SgxTextureLayout;
@@ -146,9 +169,11 @@ typedef struct SgxVertexParameters {
 
 enum {
     SGX_VERTEX_TEXTURE_F16 = 1,         /* texels are half-float words, not bytes */
-    SGX_VERTEX_TEXTURE_NEAREST = 2,
-    SGX_VERTEX_TEXTURE_REPEAT_U = 4,
-    SGX_VERTEX_TEXTURE_REPEAT_V = 8,
+    SGX_VERTEX_TEXTURE_NEAREST = 2,     /* POINT MAGFILTER */
+    SGX_VERTEX_TEXTURE_MIRROR_U = 4,    /* SgxTextureAddr bits 0 and 1 of each axis */
+    SGX_VERTEX_TEXTURE_CLAMP_U = 8,
+    SGX_VERTEX_TEXTURE_MIRROR_V = 16,
+    SGX_VERTEX_TEXTURE_CLAMP_V = 32,
 };
 
 typedef struct SgxVertexCompute {
@@ -192,7 +217,7 @@ typedef struct SgxFragmentInterface {
 } SgxFragmentInterface;
 
 #define SGX_FRAGMENT_SECONDARY_WORDS 128    /* SA words in the fragment uniform block */
-#define SGX_FRAGMENT_TEXTURES 3
+#define SGX_FRAGMENT_TEXTURES 16
 
 /*
  * The blend that ends a fragment program: factors and equations as VkBlendFactor
@@ -211,6 +236,8 @@ typedef struct SgxFragmentProgram {
     unsigned instructions;
     /* First SA word of each dependent read's texture state, or -1. */
     int texture_state[SGX_FRAGMENT_TEXTURES];
+    /* Bit n: texture n is sampled as a cube map (SMP CDIM UVS), otherwise as 2D. */
+    uint16_t texture_cube;
 } SgxFragmentProgram;
 
 /*

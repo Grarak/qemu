@@ -29,10 +29,11 @@ typedef struct Psp2SgxTexture {
     unsigned width, height;         /* of the top mip level */
     unsigned levels;                /* level n is MAX(size >> n, 1) texels on a side */
     Psp2SgxTargetFormat format;
-    bool nearest;                   /* point sampling instead of linear */
-    bool repeat_u, repeat_v;        /* repeat addressing instead of clamping to the edge */
+    bool mag_nearest, min_nearest;  /* point sampling instead of linear */
+    uint8_t addr_u, addr_v;         /* SgxTextureAddr: repeat, mirror, clamp, mirror clamp */
     bool mip_linear;                /* blend the nearest two levels instead of taking one */
     uint8_t dadjust;                /* level of detail bias in eighths from -3.875, 0 at 31 */
+    bool cube;                      /* six faces, +X to -Z, each with its levels */
     const uint8_t *texels;          /* each level's rows in turn, top level first */
 } Psp2SgxTexture;
 
@@ -60,7 +61,7 @@ typedef struct Psp2SgxDraw {
     unsigned indices;
     const uint32_t *index;          /* triangle list */
     unsigned textures;              /* bound at set 0, bindings 0 to textures - 1 */
-    Psp2SgxTexture texture[3];
+    Psp2SgxTexture texture[16];     /* SGX_FRAGMENT_TEXTURES */
 } Psp2SgxDraw;
 
 Psp2SgxVulkan *psp2_sgx_vulkan_new(void);

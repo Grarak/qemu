@@ -48,8 +48,10 @@ typedef struct VulkanTexture {
     VkDeviceSize offset;                /* into the frame geometry */
     uint32_t width, height, levels;
     Psp2SgxTargetFormat format;
-    bool nearest, repeat_u, repeat_v, mip_linear;
+    bool mag_nearest, min_nearest, mip_linear;
+    uint8_t addr_u, addr_v;
     uint8_t dadjust;
+    bool cube;
 } VulkanTexture;
 
 typedef struct VulkanDraw {
@@ -82,12 +84,13 @@ struct Psp2SgxVulkan {
     /* Indexed by texture count: the SA uniform block at binding 0, then the textures. */
     VkDescriptorSetLayout set_layout[SGX_FRAGMENT_TEXTURES + 1];
     VkPipelineLayout layout[SGX_FRAGMENT_TEXTURES + 1];
+    bool mirror_clamp;                  /* VK_KHR_sampler_mirror_clamp_to_edge */
     VkDeviceSize uniform_alignment;     /* of uniform buffer offsets, at least 4 */
     /*
-     * Indexed by nearest, repeat_u, repeat_v, mip_linear, then DADJUST; created
-     * when a draw first needs one.
+     * Indexed by mag_nearest, min_nearest, addr_u, addr_v, mip_linear, then
+     * DADJUST; created when a draw first needs one.
      */
-    VkSampler sampler[2][2][2][2][64];
+    VkSampler sampler[2][2][4][4][2][64];
     VkShaderModule vertex[SGX_VERTEX_SETS + 1]; /* indexed by texture coordinate sets */
     VkRenderPass render_pass[PSP2_SGX_TARGET_FORMATS];        /* indexed by Psp2SgxTargetFormat */
     /* Four samples a pixel resolved into the target, indexed by Psp2SgxTargetFormat. */
@@ -224,32 +227,44 @@ static bool vulkan_allocate(Psp2SgxVulkan *vk, const VkMemoryRequirements *requi
 }
 
 /* An image with its memory and view; release handles on failure too. */
+/* SgxTextureAddr to Vulkan: REPEAT, MIRROR, CLAMP and MIRROR_CLAMP */
+static const VkSamplerAddressMode vulkan_address_mode[4] = {
+    VK_SAMPLER_ADDRESS_MODE_REPEAT,
+    VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
+    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+    VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE,
+};
+
 /*
- * Modelled SGX texture state: linear or point min/mag, clamp to edge or
- * repeat, nearest or linear mip filtering, and DADJUST as the level of detail
- * bias. Image views bound the levels, so the level of detail is left
- * unclamped.
+ * Modelled SGX texture state: linear or point min and mag filters, each on its
+ * own, repeat, mirror, clamp to edge or mirror once and clamp, nearest or
+ * linear mip filtering, and DADJUST as the level of detail bias. Image views
+ * bound the levels, so the level of detail is left unclamped.
  */
 static VkSampler vulkan_sampler(Psp2SgxVulkan *vk, const VulkanTexture *texture, Error **errp)
 {
-    VkSampler *sampler = &vk->sampler[texture->nearest][texture->repeat_u][texture->repeat_v]
+    const unsigned u = texture->addr_u & 3, v = texture->addr_v & 3;
+    VkSampler *sampler = &vk->sampler[texture->mag_nearest][texture->min_nearest][u][v]
                                      [texture->mip_linear][texture->dadjust & 63];
     const VkSamplerCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
-        .magFilter = texture->nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR,
-        .minFilter = texture->nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR,
+        .magFilter = texture->mag_nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR,
+        .minFilter = texture->min_nearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR,
         .mipmapMode = texture->mip_linear ? VK_SAMPLER_MIPMAP_MODE_LINEAR :
                                             VK_SAMPLER_MIPMAP_MODE_NEAREST,
-        .addressModeU = texture->repeat_u ? VK_SAMPLER_ADDRESS_MODE_REPEAT :
-                                            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        .addressModeV = texture->repeat_v ? VK_SAMPLER_ADDRESS_MODE_REPEAT :
-                                            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
-        .addressModeW = texture->repeat_v ? VK_SAMPLER_ADDRESS_MODE_REPEAT :
-                                            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeU = vulkan_address_mode[u],
+        .addressModeV = vulkan_address_mode[v],
+        .addressModeW = vulkan_address_mode[v],
         .mipLodBias = ((int)(texture->dadjust & 63) - 31) / 8.0f,
         .maxLod = VK_LOD_CLAMP_NONE,
     };
 
+    if (!vk->mirror_clamp &&
+        (u == SGX_TEXTURE_ADDR_MIRROR_CLAMP || v == SGX_TEXTURE_ADDR_MIRROR_CLAMP)) {
+        error_setg(errp, "MIRROR_CLAMP addressing needs "
+                   VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
+        return VK_NULL_HANDLE;
+    }
     if (!*sampler &&
         !vulkan_ok(vkCreateSampler(vk->device, &info, NULL, sampler), "vkCreateSampler",
                    errp)) {
@@ -258,30 +273,32 @@ static VkSampler vulkan_sampler(Psp2SgxVulkan *vk, const VulkanTexture *texture,
     return *sampler;
 }
 
+/* A 2D image and its view, or with cube six layers viewed as a cube map. */
 static bool vulkan_image(Psp2SgxVulkan *vk, uint32_t width, uint32_t height, uint32_t levels,
-                         VkSampleCountFlagBits samples, VkFormat format,
+                         bool cube, VkSampleCountFlagBits samples, VkFormat format,
                          VkImageUsageFlags usage, VkImage *image, VkDeviceMemory *memory,
                          VkImageView *view, Error **errp)
 {
     VkImageCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
         .imageType = VK_IMAGE_TYPE_2D,
         .format = format,
         .extent = { width, height, 1 },
         .mipLevels = levels,
-        .arrayLayers = 1,
+        .arrayLayers = cube ? 6 : 1,
         .samples = samples,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = usage,
     };
     VkImageViewCreateInfo view_info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D,
         .format = format,
         .subresourceRange = {
             format == VULKAN_DEPTH_FORMAT ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT :
                                             VK_IMAGE_ASPECT_COLOR_BIT,
-            0, levels, 0, 1,
+            0, levels, 0, cube ? 6 : 1,
         },
     };
     VkMemoryRequirements requirements;
@@ -512,6 +529,10 @@ static bool vulkan_init(Psp2SgxVulkan *vk, Error **errp)
     vk->storage_alignment = MAX(properties.limits.minStorageBufferOffsetAlignment, 4);
     vkGetPhysicalDeviceMemoryProperties(vk->physical, &vk->memory);
     queue_info.queueFamilyIndex = pool_info.queueFamilyIndex = vk->family;
+    if (vk->mirror_clamp) {
+        enabled[device_info.enabledExtensionCount++] =
+            VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME;
+    }
     if (!vulkan_ok(vkCreateDevice(vk->physical, &device_info, NULL, &vk->device),
                    "vkCreateDevice", errp)) {
         return false;
@@ -625,9 +646,8 @@ static void vulkan_release(Psp2SgxVulkan *vk)
             vkDestroyRenderPass(vk->device, vk->render_pass[i], NULL);
             vkDestroyRenderPass(vk->device, vk->multisample_pass[i], NULL);
         }
-        for (unsigned i = 0; i < 16 * 64; i++) {
-            vkDestroySampler(vk->device, vk->sampler[i >> 9][(i >> 8) & 1][(i >> 7) & 1]
-                                                    [(i >> 6) & 1][i & 63], NULL);
+        for (unsigned i = 0; i < sizeof(vk->sampler) / sizeof(VkSampler); i++) {
+            vkDestroySampler(vk->device, (&vk->sampler[0][0][0][0][0][0])[i], NULL);
         }
         vkDestroyFence(vk->device, vk->fence, NULL);
         vkDestroyCommandPool(vk->device, vk->pool, NULL);
@@ -713,15 +733,16 @@ static bool vulkan_target(Psp2SgxVulkan *vk, uint32_t width, uint32_t height,
     vk->image_memory = vk->sample_memory = vk->depth_memory = VK_NULL_HANDLE;
     vk->view = vk->sample_view = vk->depth_view = VK_NULL_HANDLE;
     vk->width = vk->height = 0;
-    if (!vulkan_image(vk, width, height, 1, VK_SAMPLE_COUNT_1_BIT, vulkan_target_formats[format],
+    if (!vulkan_image(vk, width, height, 1, false, VK_SAMPLE_COUNT_1_BIT,
+                      vulkan_target_formats[format],
                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                       VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                       &vk->image, &vk->image_memory, &vk->view, errp) ||
-        !vulkan_image(vk, width, height, 1, rate, VULKAN_DEPTH_FORMAT,
+        !vulkan_image(vk, width, height, 1, false, rate, VULKAN_DEPTH_FORMAT,
                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                       &vk->depth_image, &vk->depth_memory, &vk->depth_view, errp) ||
         (samples == 4 &&
-         !vulkan_image(vk, width, height, 1, rate, vulkan_target_formats[format],
+         !vulkan_image(vk, width, height, 1, false, rate, vulkan_target_formats[format],
                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &vk->sample_image,
                        &vk->sample_memory, &vk->sample_view, errp))) {
         return false;
@@ -961,7 +982,9 @@ bool psp2_sgx_vulkan_begin(Psp2SgxVulkan *vk, const uint8_t *pixels, unsigned wi
             .textures = 1,
             .texture[0] = {
                 .width = width, .height = height, .levels = 1, .format = format,
-                .nearest = true, .texels = pixels,
+                .mag_nearest = true, .min_nearest = true,
+                .addr_u = SGX_TEXTURE_ADDR_CLAMP, .addr_v = SGX_TEXTURE_ADDR_CLAMP,
+                .texels = pixels,
             },
         };
 
@@ -1059,6 +1082,7 @@ bool psp2_sgx_vulkan_draw(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **er
             texture->width > 4096 || texture->height > 4096 ||
             !texture->levels || texture->levels > PSP2_SGX_TEXTURE_LEVELS ||
             !(MAX(texture->width, texture->height) >> (texture->levels - 1)) ||
+            (texture->cube && texture->width != texture->height) ||
             texture->format >= ARRAY_SIZE(vulkan_target_formats)) {
             error_setg(errp, "invalid texture dimensions");
             return false;
@@ -1083,6 +1107,7 @@ bool psp2_sgx_vulkan_draw(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **er
         for (unsigned n = 0; n < texture->levels; n++) {
             size += (size_t)MAX(texture->width >> n, 1u) * MAX(texture->height >> n, 1u) * bytes;
         }
+        size *= texture->cube ? 6 : 1;
         VulkanFrameTexture frame = {
             .size = size, .hash = vulkan_texel_hash(texture->texels, size),
             .width = texture->width, .height = texture->height,
@@ -1114,11 +1139,13 @@ bool psp2_sgx_vulkan_draw(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **er
             .height = texture->height,
             .levels = texture->levels,
             .format = texture->format,
-            .nearest = texture->nearest,
-            .repeat_u = texture->repeat_u,
-            .repeat_v = texture->repeat_v,
+            .mag_nearest = texture->mag_nearest,
+            .min_nearest = texture->min_nearest,
+            .addr_u = texture->addr_u,
+            .addr_v = texture->addr_v,
             .mip_linear = texture->mip_linear,
             .dadjust = texture->dadjust,
+            .cube = texture->cube,
         };
     }
     if (vk->geometry->len > VULKAN_GEOMETRY_MAX) {
@@ -1529,7 +1556,7 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
             VkSampler sampler;
 
             if (!vulkan_image(vk, texture->width, texture->height, texture->levels,
-                              VK_SAMPLE_COUNT_1_BIT, vulkan_target_formats[texture->format],
+                              texture->cube, VK_SAMPLE_COUNT_1_BIT, vulkan_target_formats[texture->format],
                               VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                               &images[images_used], &memories[images_used],
                               &views[images_used], errp)) {
@@ -1563,24 +1590,28 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
 
         for (unsigned t = 0; t < draw->textures; t++) {
             const VulkanTexture *texture = &draw->texture[t];
-            VkBufferImageCopy upload[PSP2_SGX_TEXTURE_LEVELS];
+            VkBufferImageCopy upload[6 * PSP2_SGX_TEXTURE_LEVELS];
             VkDeviceSize offset = base + texture->offset;
+            const unsigned faces = texture->cube ? 6 : 1;
 
-            /* Each level's texels follow the previous level's. */
-            for (uint32_t n = 0; n < texture->levels; n++) {
-                const uint32_t level_width = MAX(texture->width >> n, 1u);
-                const uint32_t level_height = MAX(texture->height >> n, 1u);
+            /* Each level's texels follow the previous level's, each face's the last face's. */
+            for (uint32_t face = 0; face < faces; face++) {
+                for (uint32_t n = 0; n < texture->levels; n++) {
+                    const uint32_t level_width = MAX(texture->width >> n, 1u);
+                    const uint32_t level_height = MAX(texture->height >> n, 1u);
 
-                upload[n] = (VkBufferImageCopy){
-                    .bufferOffset = offset,
-                    .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, n, 0, 1 },
-                    .imageExtent = { level_width, level_height, 1 },
-                };
-                offset += (VkDeviceSize)level_width * level_height *
-                          vulkan_target_bytes[texture->format];
+                    upload[face * texture->levels + n] = (VkBufferImageCopy){
+                        .bufferOffset = offset,
+                        .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, n, face, 1 },
+                        .imageExtent = { level_width, level_height, 1 },
+                    };
+                    offset += (VkDeviceSize)level_width * level_height *
+                              vulkan_target_bytes[texture->format];
+                }
             }
             barrier.image = images[images_used++];
             barrier.subresourceRange.levelCount = texture->levels;
+            barrier.subresourceRange.layerCount = faces;
             barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             barrier.srcAccessMask = 0;
@@ -1589,7 +1620,8 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
                                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1,
                                  &barrier);
             vkCmdCopyBufferToImage(vk->command, vk->staging, barrier.image,
-                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, texture->levels, upload);
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, faces * texture->levels,
+                                   upload);
             barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1602,6 +1634,7 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
     /* The target is uploaded each frame, so its previous layout never matters. */
     barrier.image = vk->image;
     barrier.subresourceRange.levelCount = 1;
+    barrier.subresourceRange.layerCount = 1;
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     barrier.srcAccessMask = 0;

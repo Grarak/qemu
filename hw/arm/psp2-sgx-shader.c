@@ -70,6 +70,7 @@ typedef struct SmpInsn {
     bool f32;                   /* FCONV F32: four result words, otherwise two F16 words */
     uint8_t lod_mode;
     uint8_t drc;                /* the dependent read counter a WDF waits on */
+    bool cube;                  /* CDIM UVS: three coordinates, a cube map direction */
     SgxVecOperand coord, state, lod;
 } SmpInsn;
 
@@ -226,6 +227,7 @@ enum {
     SPV_MODE_LOCAL_SIZE = 17,
     SPV_CAPABILITY_SHADER = 1,
     SPV_DIM_2D = 1,
+    SPV_DIM_CUBE = 3,
     GLSL_ROUND = 1,
     GLSL_FABS = 4,
     GLSL_FLOOR = 8,
@@ -258,7 +260,7 @@ typedef struct SpvModule {
     unsigned interfaces;
     uint32_t bound, glsl, main;
     uint32_t type_void, type_function, type_int, type_uint, type_float;
-    uint32_t type_vec2, type_vec4, undef_uint, undef_float;
+    uint32_t type_vec2, type_vec3, type_vec4, undef_uint, undef_float;
 } SpvModule;
 
 #define SPV_WORDS(...) ((const uint32_t[]){ __VA_ARGS__ })
@@ -308,6 +310,7 @@ static void spv_init(SpvModule *m)
     m->type_uint = spv_id(m);
     m->type_float = spv_id(m);
     m->type_vec2 = spv_id(m);
+    m->type_vec3 = spv_id(m);
     m->type_vec4 = spv_id(m);
     SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_VOID, m->type_void);
     SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_FUNCTION, m->type_function, m->type_void);
@@ -315,6 +318,7 @@ static void spv_init(SpvModule *m)
     SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_INT, m->type_uint, 32, 0);
     SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_FLOAT, m->type_float, 32);
     SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_VECTOR, m->type_vec2, m->type_float, 2);
+    SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_VECTOR, m->type_vec3, m->type_float, 3);
     SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_VECTOR, m->type_vec4, m->type_float, 4);
     SPV_EMIT(m, SPV_CODE, SPV_OP_FUNCTION, m->type_void, m->main, 0, m->type_function);
     SPV_EMIT(m, SPV_CODE, SPV_OP_LABEL, spv_id(m));
@@ -563,6 +567,8 @@ typedef struct FragmentState {
     bool fpi_lost[16];          /* written before a WDF, which the hardware does not keep */
     uint32_t secondary[SGX_FRAGMENT_SECONDARY_WORDS];
     uint32_t sa_block, sa_word, texture[SGX_FRAGMENT_TEXTURES], texture_type, unit[2];
+    uint32_t cube_type;         /* the sampled cube image type, made on first use */
+    uint16_t texture_cube;      /* bindings less one declared as cube maps */
     uint32_t varying[SGX_VERTEX_SETS][2];   /* perspective-correct, then linear */
     uint32_t predicate[4];      /* p0..p3 as SPIR-V bools, 0 while unwritten */
     uint32_t type_bool, true_id;
@@ -688,27 +694,34 @@ static uint32_t frag_coord(FragmentState *f)
     return f->frag_coord;
 }
 
-static uint32_t frag_sample(FragmentState *f, unsigned binding, uint32_t coordinate)
+/*
+ * Samples texture binding + 1 at a vec2 coordinate, or with cube at a vec3 direction
+ * from a cube map. A binding keeps the type its first sample declares it with.
+ */
+static uint32_t frag_sample(FragmentState *f, unsigned binding, uint32_t coordinate,
+                            bool cube)
 {
     SpvModule *m = &f->m;
+    uint32_t *type = cube ? &f->cube_type : &f->texture_type;
     uint32_t sampler;
 
-    if (!f->texture_type) {
+    if (!*type) {
         uint32_t image = spv_id(m);
 
-        f->texture_type = spv_id(m);
-        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_IMAGE, image, m->type_float, SPV_DIM_2D,
-                 0, 0, 0, 1, 0);
-        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_SAMPLED_IMAGE, f->texture_type, image);
+        *type = spv_id(m);
+        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_IMAGE, image, m->type_float,
+                 cube ? SPV_DIM_CUBE : SPV_DIM_2D, 0, 0, 0, 1, 0);
+        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_SAMPLED_IMAGE, *type, image);
     }
     if (!f->texture[binding]) {
-        f->texture[binding] = spv_variable(m, SPV_STORAGE_UNIFORM_CONSTANT, f->texture_type);
+        f->texture[binding] = spv_variable(m, SPV_STORAGE_UNIFORM_CONSTANT, *type);
         SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, f->texture[binding],
                  SPV_DECORATION_DESCRIPTOR_SET, 0);
         SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, f->texture[binding],
                  SPV_DECORATION_BINDING, binding + 1);
+        f->texture_cube |= cube << binding;
     }
-    sampler = SPV_OP(m, SPV_OP_LOAD, f->texture_type, f->texture[binding]);
+    sampler = SPV_OP(m, SPV_OP_LOAD, *type, f->texture[binding]);
     return SPV_OP(m, SPV_OP_IMAGE_SAMPLE_IMPLICIT_LOD, m->type_vec4, sampler, coordinate);
 }
 
@@ -1762,7 +1775,7 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
                                     SPV_OP(m, SPV_OP_COMPOSITE_CONSTRUCT, m->type_vec2, t, t));
             }
             /* Issues take the low texture units in PDS order; dependent reads follow them. */
-            texel = frag_sample(f, issued++, coordinate);
+            texel = frag_sample(f, issued++, coordinate, false);
             for (unsigned lane = 0; lane < 4; lane += 4 / issue->texture_words) {
                 f->pa[words++] = issue->texture_words == 4 ?
                                  frag_bits(f, frag_lane(f, texel, lane)) :
@@ -1847,7 +1860,7 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
              * PDS frontend and is represented by the bound Vulkan sampler.
              */
             SmpInsn smp;
-            uint32_t coordinate[2], sample;
+            uint32_t coordinate[3], sample;
             unsigned index = 0;
 
             if (!smp_decode(insn, &smp, &local)) {
@@ -1865,11 +1878,15 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
                 smp.coord.bank != SGX_VEC_INTERNAL) {
                 FRAG_FAIL("SMP2D coordinate bank %u not modelled", smp.coord.bank);
             }
-            if (smp.coord.number + !smp.coord.f16 >= SGX_USSE_REGISTERS) {
+            if (smp.coord.number + (smp.coord.f16 ? smp.cube : 1 + smp.cube) >=
+                SGX_USSE_REGISTERS) {
                 FRAG_FAIL("SMP2D coordinate outside register bank");
             }
-            /* F32 coordinates occupy two words, F16 coordinates the halves of one. */
-            for (unsigned k = 0; k < 2; k++) {
+            /*
+             * F32 coordinates occupy a word each, F16 coordinates the halves of words.
+             * A cube sample's third lane is its direction's z.
+             */
+            for (unsigned k = 0; k < 2u + smp.cube; k++) {
                 if (!frag_vec_read(f, &smp.coord, k, &coordinate[k], &local)) {
                     goto unsupported;
                 }
@@ -1893,13 +1910,21 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
                 FRAG_FAIL("dependent SMP2D reads more than %u textures",
                           SGX_FRAGMENT_TEXTURES - issued);
             }
+            if (f->texture[index + issued] &&
+                ((f->texture_cube >> (index + issued)) & 1) != smp.cube) {
+                FRAG_FAIL("texture state sa%u sampled both as a cube map and in 2D",
+                          smp.state.number);
+            }
             texture_state[index] = smp.state.number;
             if (smp.dest + (smp.f32 ? 3 : 1) >= SGX_USSE_REGISTERS) {
                 FRAG_FAIL("SMP2D destination outside register bank");
             }
             sample = frag_sample(f, index + issued,
+                                 smp.cube ?
+                                 SPV_OP(m, SPV_OP_COMPOSITE_CONSTRUCT, m->type_vec3,
+                                        coordinate[0], coordinate[1], coordinate[2]) :
                                  SPV_OP(m, SPV_OP_COMPOSITE_CONSTRUCT, m->type_vec2,
-                                        coordinate[0], coordinate[1]));
+                                        coordinate[0], coordinate[1]), smp.cube);
             if (smp.f32) {
                 for (unsigned lane = 0; lane < 4; lane++) {
                     frag_store(f, smp.dest_bank, smp.dest + lane,
@@ -2201,6 +2226,7 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
     program->blend = blend;
     program->instructions = count;
     memcpy(program->texture_state, texture_state, sizeof(texture_state));
+    program->texture_cube = f->texture_cube;
     return true;
 
 unsupported:
@@ -3479,9 +3505,11 @@ bool sgx_vec_execute(const SgxVecInsn *vec, unsigned count, SgxVecRegisters *reg
  *
  * SMP: the result goes to the temporary
  * or PA words at an undoubled destination number, and the coordinate, state
- * and LOD sources count doubled units in eight-bit ranges. Only 2D samples of
- * F32 or F16 coordinates with an F16 or F32 result are
- * modelled; vertex_read() rejects F16 coordinates in vertex tasks.
+ * and LOD sources count doubled units in eight-bit ranges. Only UV (2D) and UVS
+ * (a cube map direction) samples of F32 or F16 coordinates
+ * with an F16 or F32 result are modelled; vertex_read()
+ * rejects F16 coordinates in vertex tasks. A game's lighting pass reads a BC1
+ * cube map at an F16 direction.
  */
 static bool smp_decode(uint64_t insn, SmpInsn *smp, Error **errp)
 {
@@ -3523,7 +3551,8 @@ static bool smp_decode(uint64_t insn, SmpInsn *smp, Error **errp)
         error_setg(errp, "texture sample with the reserved FCONV 1");
         return false;
     }
-    if (VEC_BITS(hi, 11, 10) != 1 || VEC_BITS(hi, 4, 3) > 1 || fconv < 2) {
+    if (VEC_BITS(hi, 11, 10) == 0 || VEC_BITS(hi, 11, 10) == 3 || VEC_BITS(hi, 4, 3) > 1 ||
+        fconv < 2) {
         error_setg(errp, "texture sample dimension %u, coordinate type %u or conversion %u "
                    "not modelled", VEC_BITS(hi, 11, 10), VEC_BITS(hi, 4, 3), fconv);
         return false;
@@ -3542,6 +3571,8 @@ static bool smp_decode(uint64_t insn, SmpInsn *smp, Error **errp)
         return false;
     }
     smp->coord.lane[1] = CH_Y;
+    smp->coord.lane[2] = CH_Z;
+    smp->cube = VEC_BITS(hi, 11, 10) == 2;
     return true;
 }
 
@@ -4046,6 +4077,10 @@ static bool vertex_sample_decode(VertexDecode *d, VertexOp *op, Error **errp)
 
     if (smp->lod_mode != 2) {
         error_setg(errp, "vertex texture sample LOD mode %u not modelled", smp->lod_mode);
+        return false;
+    }
+    if (smp->cube) {
+        error_setg(errp, "vertex cube map sample not modelled");
         return false;
     }
     if (smp->state.bank != SGX_VEC_SECONDARY || smp->state.number + 4 > SGX_USSE_REGISTERS) {
@@ -4574,13 +4609,25 @@ fail:
     return false;
 }
 
-/* One axis of a texel address: CLAMP holds the edge texels, REPEAT wraps. */
-static unsigned vertex_texel_address(double position, unsigned size, bool repeat)
+/*
+ * One axis of a texel address under an SgxTextureAddr mode, OpenGL's REPEAT,
+ * MIRRORED_REPEAT, CLAMP_TO_EDGE and MIRROR_CLAMP_TO_EDGE: MIRROR reflects every
+ * other repeat, MIRROR_CLAMP reflects about zero once and then clamps.
+ */
+static unsigned vertex_texel_address(double position, unsigned size, unsigned mode)
 {
-    if (repeat) {
+    if (mode == SGX_TEXTURE_ADDR_REPEAT) {
         double wrapped = fmod(position, size);
 
         return (unsigned)(wrapped < 0 ? wrapped + size : wrapped) % size;
+    }
+    if (mode == SGX_TEXTURE_ADDR_MIRROR) {
+        double wrapped = fmod(position, 2.0 * size);
+
+        wrapped = wrapped < 0 ? wrapped + 2.0 * size : wrapped;
+        position = wrapped < size ? wrapped : 2.0 * size - 1 - wrapped;
+    } else if (mode == SGX_TEXTURE_ADDR_MIRROR_CLAMP && position < 0) {
+        position = -1 - position;
     }
     return position <= 0 ? 0 : position >= size - 1 ? size - 1 : (unsigned)position;
 }
@@ -4600,10 +4647,9 @@ static void vertex_texel(const SgxVertexTexture *texture, unsigned x, unsigned y
 /*
  * A read at the LOD a sample replaces, filtered and addressed as OpenGL ES
  * defines them. The modelled layouts adjust no LOD
- * (DADJUST 31, no LODMIN) and have one filter for magnification and
- * minification, so an LOD of 0 or less magnifies the top level ("Texture
- * Minification" in OpenGL ES 2.0) and a single level is read at any LOD.
- * Minifying a mip chain is not modelled.
+ * (DADJUST 31, no LODMIN), so an LOD of 0 or less magnifies the top level under
+ * MAGFILTER ("Texture Minification" in OpenGL ES 2.0), and a single level is
+ * read at any LOD, under MAGFILTER too. Minifying a mip chain is not modelled.
  */
 static bool vertex_texture_read(const SgxVertexTexture *texture, float u, float v, float lod,
                                 float rgba[4], Error **errp)
@@ -4623,14 +4669,14 @@ static bool vertex_texture_read(const SgxVertexTexture *texture, float u, float 
         error_setg(errp, "non-finite vertex texture coordinate");
         return false;
     }
-    if (layout->nearest) {
-        vertex_texel(texture, vertex_texel_address(floor(s), layout->width, layout->repeat_u),
-                     vertex_texel_address(floor(t), layout->height, layout->repeat_v), rgba);
+    if (layout->mag_nearest) {
+        vertex_texel(texture, vertex_texel_address(floor(s), layout->width, layout->addr_u),
+                     vertex_texel_address(floor(t), layout->height, layout->addr_v), rgba);
         return true;
     }
     for (unsigned k = 0; k < 4; k++) {
-        vertex_texel(texture, vertex_texel_address(x + (k & 1), layout->width, layout->repeat_u),
-                     vertex_texel_address(y + (k >> 1), layout->height, layout->repeat_v),
+        vertex_texel(texture, vertex_texel_address(x + (k & 1), layout->width, layout->addr_u),
+                     vertex_texel_address(y + (k >> 1), layout->height, layout->addr_v),
                      corner[k]);
     }
     for (unsigned k = 0; k < 4; k++) {
@@ -5111,33 +5157,59 @@ static uint32_t vc_flag(VertexCompute *vc, uint32_t flags, uint32_t bit)
                   vc_uint(vc, 0));
 }
 
-/* One axis of a texel address, as vertex_texel_address() computes it. */
-static uint32_t vc_texel_address(VertexCompute *vc, uint32_t position, uint32_t size,
-                                 uint32_t repeat)
+/* position less size times floor(position / size): a floored modulus, as a float */
+static uint32_t vc_floored_mod(VertexCompute *vc, uint32_t position, uint32_t size)
 {
     SpvModule *m = &vc->m;
+
+    return SPV_OP(m, SPV_OP_FSUB, m->type_float, position,
+                  SPV_OP(m, SPV_OP_FMUL, m->type_float,
+                         SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl, GLSL_FLOOR,
+                                SPV_OP(m, SPV_OP_FDIV, m->type_float, position, size)), size));
+}
+
+/*
+ * One axis of a texel address, as vertex_texel_address() computes it: mirror
+ * and clamp are the two bits of the axis's SgxTextureAddr.
+ */
+static uint32_t vc_texel_address(VertexCompute *vc, uint32_t position, uint32_t size,
+                                 uint32_t mirror, uint32_t clamp)
+{
+    SpvModule *m = &vc->m;
+    const uint32_t zero = spv_float(m, 0.0f), minus_one = spv_float(m, -1.0f);
     const uint32_t real = SPV_OP(m, SPV_OP_CONVERT_U_TO_F, m->type_float, size);
+    const uint32_t twice = SPV_OP(m, SPV_OP_FADD, m->type_float, real, real);
     const uint32_t last = SPV_OP(m, SPV_OP_ISUB, m->type_uint, size, vc_uint(vc, 1));
-    /* fmod() then a wrap of the negative result is a floored modulus. */
-    const uint32_t wrapped =
-        SPV_OP(m, SPV_OP_FSUB, m->type_float, position,
-               SPV_OP(m, SPV_OP_FMUL, m->type_float,
-                      SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl, GLSL_FLOOR,
-                             SPV_OP(m, SPV_OP_FDIV, m->type_float, position, real)), real));
     const uint32_t repeated =
         SPV_OP(m, SPV_OP_UMOD, m->type_uint,
-               SPV_OP(m, SPV_OP_CONVERT_F_TO_U, m->type_uint, wrapped), size);
+               SPV_OP(m, SPV_OP_CONVERT_F_TO_U, m->type_uint,
+                      vc_floored_mod(vc, position, real)), size);
+    /* MIRROR: position modulo twice the size, the upper half counted back down */
+    const uint32_t period = vc_floored_mod(vc, position, twice);
+    const uint32_t mirrored =
+        SPV_OP(m, SPV_OP_CONVERT_F_TO_U, m->type_uint,
+               SPV_OP(m, SPV_OP_SELECT, m->type_float,
+                      SPV_OP(m, SPV_OP_FORD_LESS_THAN, vc->type_bool, period, real),
+                      period,
+                      SPV_OP(m, SPV_OP_FADD, m->type_float, minus_one,
+                             SPV_OP(m, SPV_OP_FSUB, m->type_float, twice, period))));
+    /* MIRROR_CLAMP reflects about zero once, then clamps */
+    const uint32_t reflected =
+        SPV_OP(m, SPV_OP_SELECT, m->type_float,
+               SPV_OP(m, SPV_OP_LOGICAL_AND, vc->type_bool, mirror,
+                      SPV_OP(m, SPV_OP_FORD_LESS_THAN, vc->type_bool, position, zero)),
+               SPV_OP(m, SPV_OP_FSUB, m->type_float, minus_one, position), position);
     const uint32_t clamped =
         SPV_OP(m, SPV_OP_SELECT, m->type_uint,
-               SPV_OP(m, SPV_OP_FORD_LESS_THAN_EQUAL, vc->type_bool, position,
-                      spv_float(m, 0.0f)),
+               SPV_OP(m, SPV_OP_FORD_LESS_THAN_EQUAL, vc->type_bool, reflected, zero),
                vc_uint(vc, 0),
                SPV_OP(m, SPV_OP_SELECT, m->type_uint,
-                      SPV_OP(m, SPV_OP_FORD_GREATER_THAN_EQUAL, vc->type_bool, position,
+                      SPV_OP(m, SPV_OP_FORD_GREATER_THAN_EQUAL, vc->type_bool, reflected,
                              SPV_OP(m, SPV_OP_CONVERT_U_TO_F, m->type_float, last)),
-                      last, SPV_OP(m, SPV_OP_CONVERT_F_TO_U, m->type_uint, position)));
+                      last, SPV_OP(m, SPV_OP_CONVERT_F_TO_U, m->type_uint, reflected)));
 
-    return SPV_OP(m, SPV_OP_SELECT, m->type_uint, repeat, repeated, clamped);
+    return SPV_OP(m, SPV_OP_SELECT, m->type_uint, clamp, clamped,
+                  SPV_OP(m, SPV_OP_SELECT, m->type_uint, mirror, mirrored, repeated));
 }
 
 /* One lane of one texel, as vertex_texel() reads it: F16 words or RGBA8 bytes. */
@@ -5199,8 +5271,10 @@ static bool vc_sample(VertexCompute *vc, const VertexOp *op, Error **errp)
     nearest = vc_flag(vc, flags, SGX_VERTEX_TEXTURE_NEAREST);
     f16 = vc_flag(vc, flags, SGX_VERTEX_TEXTURE_F16);
     for (unsigned axis = 0; axis < 2; axis++) {
-        const uint32_t repeat = vc_flag(vc, flags, axis ? SGX_VERTEX_TEXTURE_REPEAT_V :
-                                                          SGX_VERTEX_TEXTURE_REPEAT_U);
+        const uint32_t mirror = vc_flag(vc, flags, axis ? SGX_VERTEX_TEXTURE_MIRROR_V :
+                                                          SGX_VERTEX_TEXTURE_MIRROR_U);
+        const uint32_t clamp = vc_flag(vc, flags, axis ? SGX_VERTEX_TEXTURE_CLAMP_V :
+                                                         SGX_VERTEX_TEXTURE_CLAMP_U);
         const uint32_t scaled =
             SPV_OP(m, SPV_OP_FMUL, m->type_float, coord[axis],
                    SPV_OP(m, SPV_OP_CONVERT_U_TO_F, m->type_float, size[axis]));
@@ -5214,8 +5288,8 @@ static bool vc_sample(VertexCompute *vc, const VertexOp *op, Error **errp)
             SPV_OP(m, SPV_OP_SELECT, m->type_float, nearest, point,
                    SPV_OP(m, SPV_OP_FADD, m->type_float, base, one));
 
-        low[axis] = vc_texel_address(vc, first, size[axis], repeat);
-        high[axis] = vc_texel_address(vc, second, size[axis], repeat);
+        low[axis] = vc_texel_address(vc, first, size[axis], mirror, clamp);
+        high[axis] = vc_texel_address(vc, second, size[axis], mirror, clamp);
         weight[axis] = SPV_OP(m, SPV_OP_SELECT, m->type_float, nearest, spv_float(m, 0.0f),
                               SPV_OP(m, SPV_OP_FSUB, m->type_float, centred, base));
     }
@@ -5587,12 +5661,18 @@ bool sgx_vertex_layout(uint32_t outselects, uint32_t texsize, SgxVertexLayout *l
 }
 
 /*
- * PDS_DOUTT0 of a LINEAR texture (GPU User's Guide, "PDS_DOUTT0"): no TEXFEXT
- * or GAMMA, no anisotropy, a MIPMAPCLAMP (20..17) that is not reserved, equal
- * POINT or LINEAR MINFILTER (11..10) and MAGFILTER (13..12), either MIPFILTER
- * (bit 9), and a REPEAT or CLAMP UADDRMODE (8..6) and VADDRMODE (5..3), which
- * share an encoding and apply independently. MIPMAPCLAMP 0 and NOTMIPMAP (15)
- * supply the top level only; 1 to 12 supply that many levels after it.
+ * PDS_DOUTT0 of a texture (GPU User's Guide, "PDS_DOUTT0"): no TEXFEXT or
+ * GAMMA, no anisotropy, a MIPMAPCLAMP (20..17) that is not reserved, a POINT
+ * or LINEAR MINFILTER (11..10) and MAGFILTER (13..12), either MIPFILTER (bit
+ * 9), and a REPEAT, MIRROR, CLAMP or MIRROR_CLAMP UADDRMODE (8..6) and
+ * VADDRMODE (5..3), which share an encoding and apply independently.
+ * MIPMAPCLAMP 0 and NOTMIPMAP (15) supply the top level only; 1 to 12 supply
+ * that many levels after it.
+ *
+ * The guide allows MIRROR only on SWIZZLED textures, CLAMP only on
+ * LINEAR_STRIDED and cube ones, and gxm refuses the rest, but those are gxm's
+ * rules: the hardware addresses and filters every texture type alike, with
+ * MINFILTER and MAGFILTER independent.
  */
 static bool texture_sampling(uint32_t word, SgxTextureLayout *layout)
 {
@@ -5602,7 +5682,8 @@ static bool texture_sampling(uint32_t word, SgxTextureLayout *layout)
     const unsigned dadjust = (word >> 21) & 63;
 
     if ((word & ~0x07fe3ff8u) || clamp == 13 || clamp == 14 ||
-        mag != min || mag > 1 || (u != 0 && u != 2) || (v != 0 && v != 2)) {
+        mag > 1 || min > 1 || u > SGX_TEXTURE_ADDR_MIRROR_CLAMP ||
+        v > SGX_TEXTURE_ADDR_MIRROR_CLAMP) {
         return false;
     }
     layout->levels = clamp == 15 ? 1 : clamp + 1;
@@ -5615,9 +5696,10 @@ static bool texture_sampling(uint32_t word, SgxTextureLayout *layout)
      * 24, a bias of -0.875, which the host sampler applies.
      */
     layout->dadjust = layout->levels > 1 ? dadjust : 31;
-    layout->nearest = mag == 0;
-    layout->repeat_u = u == 0;
-    layout->repeat_v = v == 0;
+    layout->mag_nearest = mag == 0;
+    layout->min_nearest = min == 0;
+    layout->addr_u = u;
+    layout->addr_v = v;
     layout->mip_linear = word & (1u << 9);
     return true;
 }
@@ -5636,8 +5718,11 @@ static unsigned texture_texel_bytes(SgxTextureFormat format)
         return 2;
     case SGX_TEXTURE_U8U8U8U8_ABGR:
     case SGX_TEXTURE_U8U8U8U8_ARGB:
+    case SGX_TEXTURE_S8S8S8S8_ABGR:
+    case SGX_TEXTURE_U2F10F10F10_ABGR:
         return 4;
     case SGX_TEXTURE_F16F16F16F16_RGBA:
+    case SGX_TEXTURE_F16F16F16F16_ABGR:
         return 8;
     default:
         return 1;
@@ -5657,10 +5742,144 @@ static uint64_t texture_level_offset(const SgxTextureLayout *layout, unsigned le
     const uint64_t width = pow2ceil(layout->width), height = pow2ceil(layout->height);
     uint64_t offset = 0;
 
+    /* A twiddled level is its texels alone; linear rows are padded to 8 texels. */
     for (unsigned n = 0; n < level; n++) {
-        offset += MAX(width >> n, 8u) * MAX(height >> n, 1u);
+        offset += MAX(width >> n, layout->twiddled ? 1u : 8u) * MAX(height >> n, 1u);
     }
     return offset;
+}
+
+/*
+ * A twiddled texel's index: Morton order over the square the shorter side
+ * spans, y in the low bit, and the longer side's remaining bits above the
+ * interleaved ones (Vita3K's swizzled_texture_to_linear_texture, as the BC
+ * block order above).
+ */
+static size_t texture_twiddle(unsigned x, unsigned y, unsigned width, unsigned height)
+{
+    const unsigned bits = ctz32(MIN(width, height));
+    size_t at = 0;
+
+    for (unsigned b = 0; b < bits; b++) {
+        at |= (size_t)((y >> b) & 1) << (2 * b);
+        at |= (size_t)((x >> b) & 1) << (2 * b + 1);
+    }
+    return at | (size_t)((width >= height ? x : y) >> bits) << (2 * bits);
+}
+
+static bool texture_bc(SgxTextureFormat format)
+{
+    return format >= SGX_TEXTURE_BC1 && format <= SGX_TEXTURE_BC3;
+}
+
+/* A BC mip level: 8 (BC1) or 16 bytes per 4x4 block. */
+static size_t texture_bc_level_bytes(const SgxTextureLayout *layout, unsigned level)
+{
+    const size_t blocks_x = DIV_ROUND_UP(texture_level_size(layout->width, level), 4);
+    const size_t blocks_y = DIV_ROUND_UP(texture_level_size(layout->height, level), 4);
+    const unsigned block_bytes = texture_bc_block_bytes(layout->format);
+
+    return blocks_x * blocks_y * (layout->format == SGX_TEXTURE_BC1 ? 8 : 16);
+}
+
+/* RGB565 as bytes, each channel's high bits repeated into its low bits. */
+static void texture_bc_rgb565(uint16_t c, uint8_t *rgb)
+{
+    const unsigned r = c >> 11, g = (c >> 5) & 63, b = c & 31;
+
+    rgb[0] = r << 3 | r >> 2;
+    rgb[1] = g << 2 | g >> 4;
+    rgb[2] = b << 3 | b >> 2;
+}
+
+/*
+ * One 4x4 block as sixteen RGBA texels, row by row (the S3TC formats BC1, BC2
+ * and BC3), as the DevKit decodes them: the interpolated colours
+ * and alphas round to nearest, and BC2 and BC3 colour follows BC1's rule too:
+ * three colours and black when colour 0 is not above colour 1. In BC2 and BC3
+ * that black keeps the alpha block's alpha.
+ */
+static void texture_bc_block(SgxTextureFormat format, const uint8_t *block, uint8_t *texel)
+{
+    const uint8_t *color = format == SGX_TEXTURE_BC1 ? block : block + 8;
+    const uint16_t c0 = lduw_le_p(color), c1 = lduw_le_p(color + 2);
+    const uint32_t indices = ldl_le_p(color + 4);
+    const bool four = c0 > c1;
+    uint8_t palette[4][4];
+
+    texture_bc_rgb565(c0, palette[0]);
+    texture_bc_rgb565(c1, palette[1]);
+    for (unsigned k = 0; k < 3; k++) {
+        palette[2][k] = four ? (2 * palette[0][k] + palette[1][k] + 1) / 3 :
+                               (palette[0][k] + palette[1][k] + 1) / 2;
+        palette[3][k] = four ? (palette[0][k] + 2 * palette[1][k] + 1) / 3 : 0;
+    }
+    palette[0][3] = palette[1][3] = palette[2][3] = 255;
+    palette[3][3] = four ? 255 : 0;
+    for (unsigned i = 0; i < 16; i++) {
+        memcpy(texel + i * 4, palette[(indices >> (2 * i)) & 3], 4);
+    }
+    if (format == SGX_TEXTURE_BC2) {
+        const uint64_t alpha = ldq_le_p(block);
+
+        for (unsigned i = 0; i < 16; i++) {
+            texel[i * 4 + 3] = ((alpha >> (4 * i)) & 15) * 17;
+        }
+    } else if (format == SGX_TEXTURE_BC3) {
+        const unsigned a0 = block[0], a1 = block[1];
+        const uint64_t codes = ldq_le_p(block) >> 16;
+        uint8_t alpha[8] = { a0, a1 };
+
+        for (unsigned k = 1; k < 7; k++) {
+            if (a0 > a1) {
+                alpha[k + 1] = ((7 - k) * a0 + k * a1 + 3) / 7;
+            } else if (k < 5) {
+                alpha[k + 1] = ((5 - k) * a0 + k * a1 + 2) / 5;
+            }
+        }
+        if (a0 <= a1) {
+            alpha[6] = 0;
+            alpha[7] = 255;
+        }
+        for (unsigned i = 0; i < 16; i++) {
+            texel[i * 4 + 3] = alpha[(codes >> (3 * i)) & 7];
+        }
+    }
+}
+
+/*
+ * A twiddled BC level: blocks in Morton order over the block grid, y in the
+ * low bit, the longer side's remaining bits above the interleaved ones (as
+ * Vita3K's resolve_z_order_compressed_image lays out gxm's swizzled BCn).
+ */
+static void texture_bc_decode(SgxTextureFormat format, const uint8_t *data, unsigned width,
+                              unsigned height, uint8_t *rgba)
+{
+    const unsigned blocks_x = DIV_ROUND_UP(width, 4), blocks_y = DIV_ROUND_UP(height, 4);
+    const unsigned least = MIN(blocks_x, blocks_y), bits = ctz32(least);
+    const unsigned block_bytes = format == SGX_TEXTURE_BC1 ? 8 : 16;
+
+    for (unsigned i = 0; i < blocks_x * blocks_y; i++) {
+        unsigned x = 0, y = 0;
+        uint8_t texel[64];
+
+        for (unsigned b = 0; b < bits; b++) {
+            y |= ((i >> (2 * b)) & 1) << b;
+            x |= ((i >> (2 * b + 1)) & 1) << b;
+        }
+        if (blocks_x >= blocks_y) {
+            x |= (i >> (2 * bits)) << bits;
+        } else {
+            y |= (i >> (2 * bits)) << bits;
+        }
+        texture_bc_block(format, data + (size_t)i * block_bytes, texel);
+        for (unsigned ty = 0; ty < 4 && y * 4 + ty < height; ty++) {
+            for (unsigned tx = 0; tx < 4 && x * 4 + tx < width; tx++) {
+                memcpy(rgba + ((size_t)(y * 4 + ty) * width + x * 4 + tx) * 4,
+                       texel + (ty * 4 + tx) * 4, 4);
+            }
+        }
+    }
 }
 
 static bool texture_pvrtc(SgxTextureFormat format)
@@ -5695,26 +5914,53 @@ static size_t texture_pvrtc_level_bytes(const SgxTextureLayout *layout, unsigned
  * TEXFEXT with TEXTYPE 2D: a power-of-two texture, USIZE (19..16) and VSIZE
  * (3..0) its log2 sizes, in the twiddled order the extended PVRTC formats
  * (TEXFORMAT 0 to 3: PVRT 2bpp, PVRT 4bpp, PVRT-II 2bpp, PVRT-II 4bpp)
+ * store their blocks in, or the Morton block order of BC1, BC2 and
+ * BC3 (TEXFORMAT 5 to 7, gxm's UBC1 to UBC3 formats 0x85 to 0x87; the
+ * numbering is inferred from that order, not documented). A game's first
+ * scene samples 256x256 PVRT-II 4bpp and BC3 textures
+ * (83101600/03080008/.../80000000, 83101600/07080008/.../80000000).
+ * Normalised, ABGR swizzle only.
  */
+/* sRGB colour bytes as linear half floats, alpha as stored (DOUTT0 GAMMA). */
+static void texture_srgb_half(const uint8_t *srgb, uint8_t *out)
+{
+    for (unsigned k = 0; k < 4; k++) {
+        const float c = srgb[k] / 255.0f;
+
+        stw_le_p(out + k * 2, vec_to_half(k == 3 ? c : c <= 0.04045f ? c / 12.92f :
+                                          powf((c + 0.055f) / 1.055f, 2.4f)));
+    }
+}
+
 static bool texture_layout_compressed(const uint32_t words[4], SgxTextureLayout *layout,
                                       Error **errp)
 {
-    static const SgxTextureFormat formats[4] = {
+    static const SgxTextureFormat formats[8] = {
         SGX_TEXTURE_PVRT2BPP, SGX_TEXTURE_PVRT4BPP,
         SGX_TEXTURE_PVRTII2BPP, SGX_TEXTURE_PVRTII4BPP,
+        [5] = SGX_TEXTURE_BC1, SGX_TEXTURE_BC2, SGX_TEXTURE_BC3,
     };
     const unsigned format = (words[1] >> 24) & 31;
     const unsigned usize = (words[1] >> 16) & 15, vsize = words[1] & 15;
+    const bool cube = (words[1] >> 29) == 2;
+    /*
+     * GAMMA (bit 27) on a compressed format: the decoded colour is sRGB, as for
+     * U8888 below. A game's level samples a 32x32 BC3 cube map so
+     * (8bea1690/47050005).
+     */
+    const bool gamma = words[0] & (1u << 27);
     size_t bytes = 0;
 
-    if (format >= ARRAY_SIZE(formats) || usize > 12 || vsize > 12 ||
+    if (format >= ARRAY_SIZE(formats) || format == 4 || usize > 12 || vsize > 12 ||
+        (cube && usize != vsize) ||
         (words[1] & 0x00f0fff0) || (words[2] & 3) || words[3] != 0x80000000 ||
-        !texture_sampling(words[0] & 0x7fffffff, layout)) {
+        !texture_sampling(words[0] & 0x77ffffff, layout)) {
         error_setg(errp, "unsupported texture state %08x/%08x/%08x/%08x",
                    words[0], words[1], words[2], words[3]);
         return false;
     }
     layout->format = formats[format];
+    layout->gamma = gamma;
     layout->width = 1u << usize;
     layout->height = 1u << vsize;
     if (layout->levels > 1 + MAX(usize, vsize)) {
@@ -5723,11 +5969,31 @@ static bool texture_layout_compressed(const uint32_t words[4], SgxTextureLayout 
         return false;
     }
     for (unsigned level = 0; level < layout->levels; level++) {
-        bytes += texture_pvrtc_level_bytes(layout, level);
+        bytes += texture_bc(layout->format) ? texture_bc_level_bytes(layout, level) :
+                                              texture_pvrtc_level_bytes(layout, level);
     }
-    layout->f16 = false;
+    layout->f16 = gamma;
+    layout->cube = cube;
     layout->index_bytes = bytes;
     layout->palette_bytes = 0;
+    if (cube) {
+        /*
+         * TEXTYPE CEM (2): six square faces, +X, -X, +Y, -Y, +Z, -Z, each its whole mip
+         * chain. Following Vita3K's texture cache (renderer/texture/cache.cpp, GPL-2.0):
+         * a face with mip maps holds every level down to 1x1 whatever MIPMAPCLAMP
+         * supplies and starts on a 2 KiB boundary once it is 32x32 texels or larger,
+         * otherwise on a 4-byte one; a NOTMIPMAP (15) face is its top level alone.
+         */
+        const bool mipmapped = ((words[0] >> 17) & 15) != 15;
+        size_t face = 0;
+
+        for (unsigned level = 0; level < (mipmapped ? usize + 1 : 1); level++) {
+            face += texture_bc(layout->format) ? texture_bc_level_bytes(layout, level) :
+                                                 texture_pvrtc_level_bytes(layout, level);
+        }
+        layout->face_bytes = ROUND_UP(face, mipmapped && usize >= 5 ? 2048 : 4);
+        layout->index_bytes = 5 * layout->face_bytes + bytes;
+    }
     return true;
 }
 
@@ -5749,6 +6015,7 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
         uint32_t format, word3;
         SgxTextureFormat decoded;
         bool f16;
+        bool fext;              /* DOUTT0 TEXFEXT selects the extended format set */
     } linear[] = {
         { 0x60000000, 0xe0000000, SGX_TEXTURE_U8_R000, false },
         { 0x60000000, 0xd0000000, SGX_TEXTURE_U8_1RRR, false },
@@ -5757,16 +6024,54 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
         { 0x6c000000, 0x80000000, SGX_TEXTURE_U8U8U8U8_ABGR, false },
         { 0x6c000000, 0x90000000, SGX_TEXTURE_U8U8U8U8_ARGB, false },
         { 0x7b000000, 0xa0000000, SGX_TEXTURE_F16F16F16F16_RGBA, true },
+        { 0x7b000000, 0x80000000, SGX_TEXTURE_F16F16F16F16_ABGR, true },
+        /*
+         * SGX543's TEXFORMAT 13 is S8888:
+         * A game reads each 32-bit half of its F32F32 G-buffer, whose normals it
+         * packs with VPCK S8, as a strided S8888 texture twice the target's width.
+         */
+        { 0x6d000000, 0x80000000, SGX_TEXTURE_S8S8S8S8_ABGR, true },
+        /*
+         * With TEXFEXT, TEXFORMAT 26 is 2F10F10F10: red in bits 9..0,
+         * green and blue above it, alpha in 31..30, as the PBE's U2F10F10F10 stores
+         * them. A game samples its lighting pass's F10 result so.
+         */
+        { 0x7a000000, 0x80000000, SGX_TEXTURE_U2F10F10F10_ABGR, true, true },
     };
-    const uint32_t format = words[1] & 0xff000000;
+    /*
+     * TEXTYPE TILED (4) takes the formats and swizzles of STRIDE (3) in 32x32-texel
+     * tiles, each row-major, the tiles row-major across the width rounded up to a
+     * tile: the layout a tiled PBE surface
+     * writes, which a game's lighting pass reads back from its F16x4 G-buffer.
+     * One level only.
+     */
+    const bool tiled = (words[1] >> 29) == 4;
+    /*
+     * TEXTYPE 2D (0) without TEXFEXT is gxm's SCE_GXM_TEXTURE_SWIZZLED of an
+     * uncompressed format: log2 sizes in bits 19..16 and 3..0, as the compressed
+     * formats have them, and the texels twiddled. A game's level draws a 16x16
+     * U8888 so (0c040004, sampling word 0). TEXTYPE CEM (2) is gxm's
+     * SCE_GXM_TEXTURE_CUBE: six square twiddled faces, as the compressed cube maps
+     * below lay them out. A game's level samples a 32x32 U8888 one with GAMMA
+     * (0bea1690/4c050005).
+     */
+    const bool cube = (words[1] >> 29) == 2;
+    const bool twiddled = (!(words[1] >> 29) || cube) && !(words[0] & 0x80000000) &&
+                          !(words[1] & 0x00f0fff0) && ((words[1] >> 16) & 15) <= 12 &&
+                          (words[1] & 15) <= 12 &&
+                          (!cube || ((words[1] >> 16) & 15) == (words[1] & 15));
+    const uint32_t format = tiled || twiddled ? (words[1] & 0x1f000000) | 0x60000000 :
+                                                words[1] & 0xff000000;
 
-    layout->width = ((words[1] >> 12) & 4095) + 1;
-    layout->height = (words[1] & 4095) + 1;
+    layout->width = twiddled ? 1u << ((words[1] >> 16) & 15) : ((words[1] >> 12) & 4095) + 1;
+    layout->height = twiddled ? 1u << (words[1] & 15) : (words[1] & 4095) + 1;
     layout->levels = 1;
-    layout->repeat_u = layout->repeat_v = false;
+    layout->addr_u = layout->addr_v = SGX_TEXTURE_ADDR_CLAMP;
     layout->mip_linear = false;
-    if ((words[0] & 0x80000000) && !(words[1] & 0xe0000000) &&
-        ((words[1] >> 24) & 31) < 4) {
+    layout->cube = false;
+    layout->face_bytes = 0;
+    if ((words[0] & 0x80000000) && (!(words[1] & 0xe0000000) || (words[1] >> 29) == 2) &&
+        ((words[1] >> 24) & 31) < 8) {
         return texture_layout_compressed(words, layout, errp);
     }
     /*
@@ -5794,9 +6099,18 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
         layout->palette_bytes = p8 ? 1024 : 64;
         return true;
     }
+    /*
+     * DOUTT0 GAMMA (bit 27) is gxm's SCE_GXM_TEXTURE_GAMMA_BGR on
+     * a four-component format: the red, green and blue bytes are sRGB and read as linear,
+     * alpha as stored. Such a texture decodes to half floats, which keep the dark end's
+     * precision. A game's lighting pass reads its albedo this way, a 1536x384 U8888.
+     */
+    const bool gamma = (words[0] & (1u << 27)) && format == 0x6c000000;
+
     for (unsigned n = 0; n < ARRAY_SIZE(linear); n++) {
         if (format == linear[n].format && words[3] == linear[n].word3 && !(words[2] & 3) &&
-            texture_sampling(words[0], layout)) {
+            (words[0] >> 31) == linear[n].fext &&
+            texture_sampling(words[0] & ~(gamma ? 1u << 27 : 0) & 0x7fffffff, layout)) {
             const unsigned last = layout->levels - 1;
             const unsigned width = texture_level_size(layout->width, last);
             const unsigned height = texture_level_size(layout->height, last);
@@ -5807,7 +6121,49 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
                 return false;
             }
             layout->format = linear[n].decoded;
-            layout->f16 = linear[n].f16;
+            layout->f16 = linear[n].f16 || gamma;
+            layout->gamma = gamma;
+            if (tiled) {
+                if (layout->levels != 1) {
+                    error_setg(errp, "%u mip levels of a tiled texture not modelled",
+                               layout->levels);
+                    return false;
+                }
+                layout->index_bytes = ROUND_UP(layout->width, 32) *
+                                      ROUND_UP(layout->height, 32) *
+                                      texture_texel_bytes(layout->format);
+                layout->palette_bytes = 0;
+                return true;
+            }
+            if (twiddled) {
+                const unsigned texel = texture_texel_bytes(layout->format);
+
+                layout->index_bytes = texture_level_offset(layout, layout->levels) * texel;
+                layout->palette_bytes = 0;
+                if (cube) {
+                    /*
+                     * As for the compressed faces, following Vita3K's texture cache
+                     * (renderer/texture/cache.cpp, GPL-2.0): a mip-mapped face holds
+                     * every level down to 1x1 and starts on 2 KiB once it is 16x16 at
+                     * 16 or 32 bits a texel (32x32 at 8, 8x8 at 64), otherwise on 4
+                     * bytes; a NOTMIPMAP (15) face is its top level alone.
+                     */
+                    const bool mipmapped = ((words[0] >> 17) & 15) != 15;
+                    const unsigned side = layout->width;
+                    const unsigned align = !mipmapped ? 4 :
+                        texel == 8 ? (side >= 8 ? 2048 : 4) :
+                        texel >= 2 ? (side >= 16 ? 2048 : 4) : (side >= 32 ? 2048 : 4);
+                    size_t face = 0;
+
+                    for (unsigned level = 0; side >> level && level < (mipmapped ? 32 : 1); level++) {
+                        face += (size_t)(side >> level) * (side >> level) * texel;
+                    }
+                    layout->cube = true;
+                    layout->face_bytes = ROUND_UP(face, align);
+                    layout->index_bytes += 5 * layout->face_bytes;
+                }
+                return true;
+            }
             /* Stride is the level's width rounded up to a multiple of 8 texels. */
             layout->index_bytes = (texture_level_offset(layout, last) +
                                    (uint64_t)ROUND_UP(width, 8) * height) *
@@ -5829,7 +6185,7 @@ size_t sgx_texture_decoded_bytes(const SgxTextureLayout *layout)
         bytes += (size_t)texture_level_size(layout->width, level) *
                  texture_level_size(layout->height, level) * (layout->f16 ? 8 : 4);
     }
-    return bytes;
+    return layout->cube ? bytes * 6 : bytes;
 }
 
 void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
@@ -5837,29 +6193,59 @@ void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
 {
     const unsigned bytes = texture_texel_bytes(layout->format);
 
-    if (texture_pvrtc(layout->format)) {
-        for (unsigned level = 0; level < layout->levels; level++) {
-            const unsigned width = texture_level_size(layout->width, level);
-            const unsigned height = texture_level_size(layout->height, level);
+    if (texture_bc(layout->format) || texture_pvrtc(layout->format)) {
+        /* A cube map's faces follow each other, each a face_bytes chain; others have one. */
+        for (unsigned face = 0; face < (layout->cube ? 6 : 1); face++) {
+            const uint8_t *data = indices + face * layout->face_bytes;
 
-            sgx_pvrtc_decode(indices, width, height, texture_pvrtc_2bpp(layout->format),
-                             layout->format >= SGX_TEXTURE_PVRTII2BPP, rgba);
-            indices += texture_pvrtc_level_bytes(layout, level);
-            rgba += (size_t)width * height * 4;
+            for (unsigned level = 0; level < layout->levels; level++) {
+                const unsigned width = texture_level_size(layout->width, level);
+                const unsigned height = texture_level_size(layout->height, level);
+
+                const size_t texels = (size_t)width * height;
+                g_autofree uint8_t *srgb = layout->gamma ? g_malloc(texels * 4) : NULL;
+                uint8_t *const decoded = srgb ? srgb : rgba;
+
+                if (texture_bc(layout->format)) {
+                    texture_bc_decode(layout->format, data, width, height, decoded);
+                    data += texture_bc_level_bytes(layout, level);
+                } else {
+                    sgx_pvrtc_decode(data, width, height, texture_pvrtc_2bpp(layout->format),
+                                     layout->format >= SGX_TEXTURE_PVRTII2BPP, decoded);
+                    data += texture_pvrtc_level_bytes(layout, level);
+                }
+                for (size_t t = 0; srgb && t < texels; t++) {
+                    texture_srgb_half(srgb + t * 4, rgba + t * 8);
+                }
+                rgba += texels * (srgb ? 8 : 4);
+            }
         }
         return;
     }
-    for (unsigned level = 0; level < layout->levels; level++) {
+    /* A twiddled cube map's faces follow each other, face_bytes apart. */
+    for (unsigned n = 0; n < (layout->cube ? 6 : 1) * layout->levels; n++) {
+        const unsigned face = n / layout->levels, level = n % layout->levels;
         const unsigned width = texture_level_size(layout->width, level);
         const unsigned height = texture_level_size(layout->height, level);
         /* Rows are padded to eight texels; P4 packs the low nibble first. */
         const unsigned stride = ROUND_UP(width, 8);
-        const uint8_t *data = indices + texture_level_offset(layout, level) * bytes;
+        const uint8_t *data = indices + face * layout->face_bytes +
+                              texture_level_offset(layout, level) * bytes;
 
         for (unsigned y = 0; y < height; y++) {
             for (unsigned x = 0; x < width; x++) {
-                const size_t at = (size_t)y * stride + x;
+                const size_t at = layout->tiled ?
+                    ((size_t)(y / 32) * (ROUND_UP(width, 32) / 32) + x / 32) * 1024 +
+                    (y % 32) * 32 + x % 32 :
+                    layout->twiddled ? texture_twiddle(x, y, width, height) :
+                    (size_t)y * stride + x;
                 const uint8_t *texel = data + at * bytes;
+                uint8_t srgb[4];
+                uint8_t *const out = rgba;
+
+                if (layout->gamma) {
+                    rgba = srgb;    /* U8U8U8U8 bytes, converted below */
+                }
 
                 switch (layout->format) {
                 case SGX_TEXTURE_P4:
@@ -5899,6 +6285,28 @@ void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
                     rgba[2] = texel[0];
                     rgba[3] = texel[3];
                     break;
+                case SGX_TEXTURE_S8S8S8S8_ABGR:
+                    /* Signed normalised: -128 and -127 both read as -1. */
+                    for (unsigned k = 0; k < 4; k++) {
+                        stw_le_p(rgba + k * 2,
+                                 vec_to_half(MAX((int8_t)texel[k] / 127.0f, -1.0f)));
+                    }
+                    break;
+                case SGX_TEXTURE_U2F10F10F10_ABGR: {
+                    /* An F10 has the half float's bias and five fewer mantissa bits. */
+                    static const uint16_t alpha[4] = { 0x0000, 0x3555, 0x3955, 0x3c00 };
+                    const uint32_t word = ldl_le_p(texel);
+
+                    for (unsigned k = 0; k < 3; k++) {
+                        stw_le_p(rgba + k * 2, ((word >> (k * 10)) & 0x3ff) << 5);
+                    }
+                    stw_le_p(rgba + 6, alpha[word >> 30]);
+                    break;
+                }
+                case SGX_TEXTURE_F16F16F16F16_ABGR:
+                    /* Words R, G, B, A: red first, as the PBE's F16x4 writes them. */
+                    memcpy(rgba, texel, 8);
+                    break;
                 case SGX_TEXTURE_F16F16F16F16_RGBA:
                     /* Words A, B, G, R become red first. */
                     for (unsigned k = 0; k < 4; k++) {
@@ -5911,6 +6319,10 @@ void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
                 if (layout->format == SGX_TEXTURE_P4_1BGR ||
                     layout->format == SGX_TEXTURE_P8_1BGR) {
                     rgba[3] = 0xff;     /* 1BGR: the palette's colour, alpha one */
+                }
+                if (layout->gamma) {
+                    rgba = out;
+                    texture_srgb_half(srgb, rgba);
                 }
                 rgba += layout->f16 ? 8 : 4;
             }

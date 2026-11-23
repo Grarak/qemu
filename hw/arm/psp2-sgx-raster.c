@@ -752,6 +752,13 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
             break;
         }
         texture = sgx_texture_load(s, words, &layout, &err);
+        if (texture && layout.cube != ((program.texture_cube >> t) & 1)) {
+            g_free(texture);
+            texture = NULL;
+            error_setg(&err, "texture %u state %08x/%08x/%08x/%08x %s a cube map the "
+                       "program samples %s", t, words[0], words[1], words[2], words[3],
+                       layout.cube ? "is" : "is not", layout.cube ? "in 2D" : "as one");
+        }
         if (!texture) {
             raster_log_inputs(s, draw, entry);
             return raster_failed(draw, err);
@@ -767,6 +774,7 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
             .repeat_v = layout.repeat_v,
             .mip_linear = layout.mip_linear,
             .dadjust = layout.dadjust,
+            .cube = layout.cube,
             .texels = texture,
         };
     }
