@@ -8,6 +8,7 @@
 
 
 #include "qemu/osdep.h"
+#include "system/tcg.h"
 #include "qemu/cutils.h"
 #include "qemu/units.h"
 #include "qemu/error-report.h"
@@ -656,6 +657,13 @@ typedef struct Psp2Syscon {
      */
     uint32_t clock_ticks;
     int64_t clock_ns;           /* virtual time clock_ticks was set at */
+    /*
+     * Alarm set with command 0x82 and read back with 0x12: a clock_ticks value
+     * (0xffffffff when off) and a flag byte.  It only matters across a power-off,
+     * which is not modelled, so nothing fires.
+     */
+    uint32_t alarm_ticks;
+    uint8_t alarm_flag;
     /* HLE input: the SceCtrl button bits held, as the syscon-input schedule sets them. */
     uint32_t buttons;
     uint32_t input_next;
@@ -1064,6 +1072,17 @@ static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
         }
         sc->clock_ticks = ldl_le_p(req);
         sc->clock_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        return 0;
+    case 0x0012:    /* alarm: clock_ticks value, flag byte */
+        stl_le_p(data, sc->alarm_ticks);
+        data[4] = sc->alarm_flag;
+        return 5;
+    case 0x0082:    /* set the alarm: 4 bytes, plus the flag on Baryon >= 0x90907 */
+        if (req_len < 4) {
+            return -1;
+        }
+        sc->alarm_ticks = ldl_le_p(req);
+        sc->alarm_flag = req_len > 4 ? req[4] : 0;
         return 0;
     case 0x0090:    /* read scratch pad: offset, length */
         return psp2_syscon_read_store(sc->scratch, sizeof(sc->scratch),

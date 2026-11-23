@@ -373,6 +373,10 @@ typedef struct CPUNegativeOffsetState {
 #endif
     IcountDecr icount_decr;
     bool can_do_io;
+    /* PSP2: translation blocks entered, when psp2_tb_progress_enabled(). */
+    uint32_t tb_progress;
+    /* PSP2: an SEV whose peers' progress the next exclusive load waits for. */
+    uint32_t sev_pending;
 } CPUNegativeOffsetState;
 
 struct KVMState;

@@ -25,4 +25,30 @@ extern bool tcg_allowed;
  */
 bool qemu_tcg_mttcg_enabled(void);
 
+/*
+ * The psp2 (PS Vita) machine's TCG rules: serialized turns for its cores while
+ * they leave the Secure world, WFE that keeps waiting for its event, the SEV
+ * progress rule and an exclusive monitor for LDREX/STREX.  The machine turns
+ * them on before it creates its CPUs; no other machine uses them.
+ */
+void psp2_tcg_rules_enable(void);
+bool psp2_tcg_rules_enabled(void);
+
+/* Whether the PSP2 vCPUs are taking serialized single-instruction turns. */
+bool psp2_mttcg_prefix_active(void);
+
+/* Take serialized turns for at least the next @rounds single-instruction turns. */
+void psp2_mttcg_serialize(uint64_t rounds);
+/*
+ * The cores take turns from the first core's entry to the non-secure world until
+ * the last core's; the ARM target says when each core enters.
+ */
+bool psp2_mttcg_all_entered_ns(void);
+void psp2_mttcg_prefix_started(void);
+void psp2_mttcg_hold_until_ns(void);
+/* Whether translated blocks count themselves in neg.tb_progress (translator.c). */
+bool psp2_tb_progress_enabled(void);
+/* Turn the SEV progress rule on or off. */
+void psp2_tb_progress_set(bool on);
+
 #endif

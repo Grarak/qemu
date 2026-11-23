@@ -28,6 +28,7 @@
 #include "semihosting/semihost.h"
 #include "cpregs.h"
 #include "exec/target_page.h"
+#include "system/tcg.h"
 #include "exec/translator.h"
 #include "helper.h"
 #include "helper-mve.h"
@@ -1947,6 +1948,11 @@ static void do_coproc_insn(DisasContext *s, int cpnum, int is64,
             }
         } else {
             TCGv_i32 tmp = load_reg(s, rt);
+            /* psp2: the SKBL resume trampoline's MMU enable (op_helper.c). */
+            if (psp2_sctlr_prefetch_insns > 0 && cpnum == 15 && crn == 1 &&
+                crm == 0 && opc1 == 0 && opc2 == 0) {
+                gen_helper_psp2_ns_mmu_enable(tcg_env, tmp);
+            }
             if (ri->writefn) {
                 if (!tcg_ri) {
                     tcg_ri = gen_lookup_cp_reg(key);
@@ -2023,6 +2029,18 @@ static void gen_load_exclusive(DisasContext *s, int rt, int rt2,
     MemOp opc = size | MO_ALIGN | s->be_data;
 
     s->is_ldex = true;
+
+    /* After an SEV, the peers' progress first (op_helper.c, the SEV progress rule). */
+    if (psp2_tb_progress_enabled()) {
+        TCGv_i32 pending = tcg_temp_new_i32();
+        TCGLabel *settled = gen_new_label();
+
+        tcg_gen_ld_i32(pending, tcg_env, offsetof(ArchCPU, parent_obj.neg.sev_pending) -
+                       offsetof(ArchCPU, env));
+        tcg_gen_brcondi_i32(TCG_COND_EQ, pending, 0, settled);
+        gen_helper_psp2_sev_settle(tcg_env);
+        gen_set_label(settled);
+    }
 
     if (size == 3) {
         TCGv_i32 tmp2 = tcg_temp_new_i32();

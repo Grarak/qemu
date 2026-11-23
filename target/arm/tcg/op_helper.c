@@ -30,6 +30,7 @@
 #include "trace.h"
 #ifndef CONFIG_USER_ONLY
 #include "hw/core/boards.h"
+#include "qemu/futex.h"
 #endif
 
 #define SIGNBIT (uint32_t)0x80000000
@@ -41,9 +42,6 @@
  */
 static bool psp2_wfe_spins(CPUState *cs)
 {
-    if (g_once_init_enter(cached)) {
-        g_once_init_leave(cached, g_getenv(name) ? 2 : 1);
-    }
 #ifdef CONFIG_USER_ONLY
     return false;
 #else
@@ -51,6 +49,278 @@ static bool psp2_wfe_spins(CPUState *cs)
            cs->cpu_index < current_machine->smp.cpus;
 #endif
 }
+
+#ifndef CONFIG_USER_ONLY
+/* The -smp CPUs the per-core state below covers. */
+#define PSP2_SEV_CPUS 8
+
+/* Whether each core has entered the non-secure world since the boot began. */
+static bool psp2_entered_ns[PSP2_SEV_CPUS];
+/*
+ * Whether each core entered it in the scratchpad (the SKBL's resume trampoline,
+ * entered at the low alias 0), and whether it has since come to turn its MMU on
+ * (HELPER(psp2_ns_mmu_enable)).
+ */
+static bool psp2_entered_ns_spad[PSP2_SEV_CPUS];
+static bool psp2_ns_mmu_arrived[PSP2_SEV_CPUS];
+
+void psp2_mttcg_prefix_started(void)
+{
+    for (unsigned i = 0; i < PSP2_SEV_CPUS; i++) {
+        qatomic_set(&psp2_entered_ns[i], false);
+        qatomic_set(&psp2_entered_ns_spad[i], false);
+        qatomic_set(&psp2_ns_mmu_arrived[i], false);
+    }
+}
+
+bool psp2_mttcg_all_entered_ns(void)
+{
+    for (unsigned i = 0; i < current_machine->smp.cpus && i < PSP2_SEV_CPUS; i++) {
+        if (!qatomic_read(&psp2_entered_ns[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int64_t psp2_clock_ns(clockid_t clock)
+{
+    struct timespec ts;
+
+    return clock_gettime(clock, &ts) ? INT64_MAX : ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+/*
+ * The SKBL's non-secure resume trampoline (DevKit 3.65, copied to the
+ * scratchpad and entered at its low alias 0 by every core) runs with the MMU
+ * off: it cleans the core's data cache, issues a TLBIALLIS, clears the one
+ * temporary translation table all cores share (0x1f004000, 16 KiB, a byte at a
+ * time), writes its three sections (0x1f000000 and 0x80000000 to the
+ * scratchpad, 0xe2000000) and turns the MMU on at 0x156.  It then runs at
+ * 0x80000200 and reads the resume context at 0x1f001010.  On hardware the
+ * cores run it side by side, and each section is written back long before
+ * any core walks the table.  A vCPU whose host thread is preempted in the
+ * clear falls milliseconds behind instead: a core that is through walks the
+ * table while the late one has those sections cleared, takes a translation
+ * fault (a data abort on 0x1f001010, a prefetch abort on 0x80000200) whose
+ * vector, at VBAR 0, is not mapped either, and loops on prefetch aborts at 0xc.
+ *
+ * So a core that entered the non-secure world in the scratchpad and turns its
+ * MMU on waits there until every core has come as far, and with it through
+ * the clear.  It leaves the TB and comes back when an exclusive section, a VM
+ * stop or serialized turns need it out of cpu_exec(), and goes on after a
+ * second in case a core never comes.
+ */
+#define PSP2_NS_MMU_WAIT_GIVE_UP_NS 1000000000LL
+
+void HELPER(psp2_ns_mmu_enable)(CPUARMState *env, uint32_t value)
+{
+    CPUState *self = env_cpu(env), *cs;
+    unsigned me = self->cpu_index, spins = 0;
+    static int64_t began[PSP2_SEV_CPUS];
+
+    if (me >= PSP2_SEV_CPUS || arm_is_secure(env) || !(value & SCTLR_M) ||
+        (env->cp15.sctlr_ns & SCTLR_M) || !qatomic_read(&psp2_entered_ns_spad[me])) {
+        return;
+    }
+    if (!qatomic_read(&psp2_ns_mmu_arrived[me])) {
+        qatomic_set(&psp2_ns_mmu_arrived[me], true);
+        began[me] = psp2_clock_ns(CLOCK_MONOTONIC);
+    } else if (!began[me]) {
+        return;                 /* through already: a later SCTLR write */
+    }
+    smp_mb();
+    for (;;) {
+        bool left = false;
+        int64_t waited;
+
+        CPU_FOREACH(cs) {
+            unsigned i = cs->cpu_index;
+
+            if (i < current_machine->smp.cpus && i < PSP2_SEV_CPUS &&
+                (!qatomic_read(&psp2_entered_ns[i]) ||
+                 (qatomic_read(&psp2_entered_ns_spad[i]) &&
+                  !qatomic_read(&psp2_ns_mmu_arrived[i])))) {
+                left = true;
+            }
+        }
+        waited = psp2_clock_ns(CLOCK_MONOTONIC) - began[me];
+        if (!left || waited > PSP2_NS_MMU_WAIT_GIVE_UP_NS) {
+            if (left) {
+                fprintf(stderr, "psp2.mmu: cpu%u turned its MMU on in the resume "
+                        "trampoline after 1 s without the other cores\n", me);
+            } else if (waited > 1000000) {
+                fprintf(stderr, "psp2.mmu: cpu%u waited %" PRId64 " ms at its MMU enable "
+                        "in the resume trampoline for the other cores\n",
+                        me, waited / 1000000);
+            }
+            began[me] = 0;
+            return;
+        }
+        if (qatomic_read(&self->has_waiter) || qatomic_read(&self->stop) ||
+            psp2_mttcg_prefix_active()) {
+            /* A serialized turn ends as a completed step would (see HELPER(wfe)). */
+            if (cpu_single_stepping(self)) {
+                self->exception_index = EXCP_DEBUG;
+            }
+            cpu_loop_exit_restore(self, GETPC());
+        }
+        if (++spins < 2000) {
+            cpu_relax();
+        } else {
+            g_usleep(10);
+        }
+    }
+}
+
+/*
+ * A spinning WFE still waits for its event.  The vCPU thread stays runnable, but
+ * the instruction does not complete: the PC goes back to the WFE and the vCPU
+ * executes it again, until an SEV sets the event register or an interrupt is
+ * pending.  Returning at once instead is a spurious wakeup, which the
+ * architecture allows and which a WFE inside a polling loop absorbs, but not a
+ * lone WFE used as "wait for the SEV": the SKBL's reset entry (0x40020280 on
+ * DevKit 3.65) parks cores 1-3 there while core 0 restores the SKBL's .data on
+ * a resume, corelock words included.
+ *
+ * An interrupt taken while the PC sits on such a WFE ends the wait, as on
+ * hardware: psp2_wfe_interrupted() moves the PC past it first, so the handler
+ * returns behind the WFE.
+ *
+ * The wait gives up, as a spurious wakeup, after a second of guest time, in
+ * case some firmware relies on an event source not modelled here (the
+ * Cortex-A9's EVENTI input).  A wait counts as one while the same CPU keeps
+ * retrying the same WFE.  Corelock barriers whose leader works alone in the
+ * serialized prefix wait that long legitimately; their loops absorb it.
+ */
+#define PSP2_WFE_GIVE_UP_NS 1000000000LL
+#define PSP2_WFE_RETRY_GAP_NS 50000000LL
+static struct {
+    uint32_t pc;
+    uint32_t insn_len;
+    int64_t began, last;
+    uint64_t gave_up;
+    bool rewound;               /* the PC was put back on the WFE at pc */
+} psp2_wfe_wait[PSP2_SEV_CPUS];
+
+/*
+ * A wait longer than PSP2_WFE_SPIN_NS sleeps between retries until an SEV.  A WFE retried in a tight loop keeps a
+ * host CPU busy, and on a host with fewer CPUs than vCPUs that is the CPU the
+ * core it waits for needs: the SEV progress rule then waits a scheduler rotation
+ * for it.  Short waits, a barrier's hand-offs, stay hot.  HELPER(sev) wakes the
+ * sleeper; interrupts and kicks are seen at the next retry, at most
+ * PSP2_WFE_SLEEP_NS later.  Not in serialized turns, which step one instruction
+ * at a time.
+ */
+#define PSP2_WFE_SPIN_NS 20000
+#define PSP2_WFE_SLEEP_NS 50000
+static uint32_t psp2_wfe_seq[PSP2_SEV_CPUS];
+static bool psp2_wfe_sleeping[PSP2_SEV_CPUS];
+
+static bool psp2_wfe_sleep(CPUState *cs, CPUARMState *env)
+{
+#ifdef CONFIG_LINUX
+    unsigned i = cs->cpu_index;
+    struct timespec ts = { 0, PSP2_WFE_SLEEP_NS };
+    uint32_t seq;
+
+    if (cpu_single_stepping(cs) || psp2_mttcg_prefix_active()) {
+        return false;
+    }
+    seq = qatomic_read(&psp2_wfe_seq[i]);
+    qatomic_set(&psp2_wfe_sleeping[i], true);
+    smp_mb();
+    if (!qatomic_read(&env->event_register) && !qatomic_read(&cs->exit_request) &&
+        !cpu_has_work(cs)) {
+        qemu_futex(&psp2_wfe_seq[i], FUTEX_WAIT_PRIVATE, seq, &ts, NULL, 0);
+    }
+    qatomic_set(&psp2_wfe_sleeping[i], false);
+    return qatomic_xchg(&env->event_register, false);
+#else
+    return false;
+#endif
+}
+
+/* An SEV: wake the peers asleep in a WFE. */
+static void psp2_wfe_wake(CPUState *self)
+{
+    CPUState *cs;
+
+    CPU_FOREACH(cs) {
+        unsigned i = cs->cpu_index;
+
+        if (cs != self && i < PSP2_SEV_CPUS) {
+            qatomic_inc(&psp2_wfe_seq[i]);
+            smp_mb();
+            if (qatomic_read(&psp2_wfe_sleeping[i])) {
+#ifdef CONFIG_LINUX
+                qemu_futex(&psp2_wfe_seq[i], FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+#endif
+            }
+        }
+    }
+}
+
+void psp2_wfe_interrupted(CPUState *cs);
+void psp2_wfe_interrupted(CPUState *cs)
+{
+    CPUARMState *env = cpu_env(cs);
+
+    if (cs->cpu_index >= PSP2_SEV_CPUS || !psp2_wfe_wait[cs->cpu_index].rewound) {
+        return;
+    }
+    psp2_wfe_wait[cs->cpu_index].rewound = false;
+    if ((cs->exception_index == EXCP_IRQ || cs->exception_index == EXCP_FIQ) &&
+        !env->aarch64 && env->regs[15] == psp2_wfe_wait[cs->cpu_index].pc) {
+        env->regs[15] += psp2_wfe_wait[cs->cpu_index].insn_len;
+    }
+}
+
+static void psp2_wfe_spin(CPUState *cs, CPUARMState *env, uint32_t insn_len)
+{
+    int64_t now;
+    uint32_t pc;
+
+    /* In an IT block the condexec bits have already moved on: no retry there. */
+    if (env->aarch64 || env->condexec_bits || cs->cpu_index >= PSP2_SEV_CPUS ||
+        env->exclusive_addr != -1 || cpu_has_work(cs)) {
+        return;
+    }
+    pc = env->regs[15] - insn_len;
+    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (psp2_wfe_wait[cs->cpu_index].pc != pc ||
+        now - psp2_wfe_wait[cs->cpu_index].last > PSP2_WFE_RETRY_GAP_NS) {
+        psp2_wfe_wait[cs->cpu_index].pc = pc;
+        psp2_wfe_wait[cs->cpu_index].began = now;
+    } else if (now - psp2_wfe_wait[cs->cpu_index].began > PSP2_WFE_GIVE_UP_NS) {
+        uint64_t n = ++psp2_wfe_wait[cs->cpu_index].gave_up;
+
+        if (n <= 4 || !(n & (n - 1))) {
+            fprintf(stderr, "psp2.wfe: cpu%d gave up a WFE at %08x after 1 s "
+                    "without an event (%" PRIu64 " so far)\n", cs->cpu_index, pc, n);
+        }
+        psp2_wfe_wait[cs->cpu_index].last = 0;
+        return;
+    }
+    psp2_wfe_wait[cs->cpu_index].last = now;
+    if (now - psp2_wfe_wait[cs->cpu_index].began > PSP2_WFE_SPIN_NS &&
+        psp2_wfe_sleep(cs, env)) {
+        psp2_wfe_wait[cs->cpu_index].last = 0;
+        return;
+    }
+    psp2_wfe_wait[cs->cpu_index].insn_len = insn_len;
+    qatomic_set(&psp2_wfe_wait[cs->cpu_index].rewound, true);
+    env->regs[15] = pc;
+    /*
+     * Serialized turns single-step: end the turn as a completed step would, so
+     * the WFE comes round again on this core's next turn.
+     */
+    if (cpu_single_stepping(cs)) {
+        cs->exception_index = EXCP_DEBUG;
+    }
+    cpu_loop_exit(cs);
+}
+#endif
 
 int exception_target_el(CPUARMState *env)
 {
@@ -502,6 +772,149 @@ void HELPER(wfit)(CPUARMState *env, uint32_t rd)
 #endif
 }
 
+#ifndef CONFIG_USER_ONLY
+/*
+ * The SEV progress rule (translator.c counts the blocks).  On hardware every core runs all the time, so a core waiting in WFE
+ * reads what an SEV's sender published within a few cycles, long before the
+ * sender can take it back.  Under MTTCG a waiter's host thread can be off the CPU
+ * for milliseconds, and the corelock barrier's leader resets the count, SEVs, and
+ * decrements it again at the next barrier a dozen instructions later: a follower
+ * that has not seen the reset by then waits for good.
+ *
+ * What takes a published value back is the sender's next atomic update, the
+ * barrier's decrement or the relock of a spinlock just released, and every one of
+ * those starts with an exclusive load.  So an SEV records each peer's block
+ * count, and the sender's next LDREX waits until every other running core has
+ * entered PSP2_SEV_PROGRESS_TBS more blocks: enough for a spinning WFE to see its
+ * event and reload what it waits on (the in-flight block, then the WFE's own).
+ * The SEV itself goes on at once, since its sender often has a value of its own
+ * to read next (the barrier's followers read the count straight after theirs).
+ * The rule is about progress, not time: with the peers' threads on the CPU it
+ * costs microseconds; with one off, the sender waits for it, as the hardware's
+ * lockstep would.
+ *
+ * A peer does not count while it is stopping or stopped, halted other than in a
+ * WFE the SEV woke (an SEV sets every event register but wakes only WFE
+ * sleepers), or itself waiting here (two cores would wait on each other, and a
+ * core at an LDREX has already made the reads before it).  A peer between two
+ * cpu_exec() calls does count: that is where a preempted vCPU thread often is.
+ * When an exclusive section (has_waiter; broadcast TLB maintenance is one) or a
+ * VM stop waits for the sender to leave cpu_exec(), or serialized turns begin,
+ * the sender leaves the block with its PC on the LDREX and waits on from the same
+ * SEV when it runs the LDREX again.  The serialized prefix takes turns, so the
+ * rule stays off while it runs.  After PSP2_SEV_PROGRESS_GIVE_UP_NS the sender
+ * goes on and says so.
+ */
+#define PSP2_SEV_PROGRESS_TBS 8
+#define PSP2_SEV_PROGRESS_GIVE_UP_NS 100000000LL
+static uint32_t psp2_sev_start[PSP2_SEV_CPUS][PSP2_SEV_CPUS];
+static bool psp2_sev_waiting[PSP2_SEV_CPUS];
+static uint64_t psp2_sev_progress_gave_up;
+
+static bool psp2_sev_progress(CPUState *self)
+{
+    return psp2_tb_progress_enabled() && qemu_tcg_mttcg_enabled() &&
+           self->cpu_index < current_machine->smp.cpus && self->cpu_index < PSP2_SEV_CPUS &&
+           !psp2_mttcg_prefix_active();
+}
+
+/* The SEV: record where each peer is. */
+static void psp2_sev_progress_mark(CPUState *self)
+{
+    unsigned me = self->cpu_index;
+    CPUState *cs;
+
+    CPU_FOREACH(cs) {
+        if (cs->cpu_index < PSP2_SEV_CPUS) {
+            psp2_sev_start[me][cs->cpu_index] = qatomic_read(&cs->neg.tb_progress);
+        }
+    }
+    self->neg.sev_pending = 1;
+}
+
+/* The sender's next LDREX: wait for the peers to get past the event. */
+void HELPER(psp2_sev_settle)(CPUARMState *env)
+{
+    CPUState *self = env_cpu(env), *cs;
+    unsigned me = self->cpu_index, cpus = current_machine->smp.cpus, spins = 0;
+    bool pending[PSP2_SEV_CPUS] = { false };
+    bool retry = false;
+    int64_t began = 0;
+
+    self->neg.sev_pending = 0;
+    if (!psp2_sev_progress(self)) {
+        return;
+    }
+    qatomic_set(&psp2_sev_waiting[me], true);
+    smp_mb();
+    CPU_FOREACH(cs) {
+        pending[cs->cpu_index % PSP2_SEV_CPUS] = cs != self && cs->cpu_index < cpus &&
+                                                 cs->cpu_index < PSP2_SEV_CPUS;
+    }
+    for (;;) {
+        bool left = false;
+
+        CPU_FOREACH(cs) {
+            unsigned i = cs->cpu_index;
+
+            if (i >= PSP2_SEV_CPUS || !pending[i]) {
+                continue;
+            }
+            if ((qatomic_read(&cs->halted) &&
+                 (cpu_env(cs)->halt_reason != HALT_WFE ||
+                  !qatomic_read(&cpu_env(cs)->event_register))) ||
+                qatomic_read(&cs->stop) || qatomic_read(&cs->stopped) ||
+                qatomic_read(&psp2_sev_waiting[i]) ||
+                qatomic_read(&cs->neg.tb_progress) - psp2_sev_start[me][i] >=
+                PSP2_SEV_PROGRESS_TBS) {
+                pending[i] = false;
+            } else {
+                left = true;
+            }
+        }
+        if (!left) {
+            break;
+        }
+        /*
+         * An exclusive section or a VM stop waits for this core to leave
+         * cpu_exec(), or serialized turns begin: leave the block, and come back
+         * to this LDREX.
+         */
+        if (qatomic_read(&self->has_waiter) || qatomic_read(&self->stop) ||
+            psp2_mttcg_prefix_active() || !psp2_tb_progress_enabled()) {
+            retry = true;
+            break;
+        }
+        if (++spins < 2000) {
+            cpu_relax();
+            continue;
+        }
+        /*
+         * A peer's thread is off the CPU: let it have this one.  A sleep, not
+         * sched_yield(), which on a busy host gives up a whole timeslice.
+         */
+        if (!began) {
+            began = psp2_clock_ns(CLOCK_MONOTONIC);
+        } else if (psp2_clock_ns(CLOCK_MONOTONIC) - began > PSP2_SEV_PROGRESS_GIVE_UP_NS) {
+            uint64_t n = qatomic_fetch_inc(&psp2_sev_progress_gave_up) + 1;
+
+            if (n <= 4 || !(n & (n - 1))) {
+                fprintf(stderr, "psp2.sev: cpu%u went on after 100 ms without its peers' "
+                        "progress (%" PRIu64 " so far)\n", me, n);
+            }
+            break;
+        }
+        g_usleep(10);
+    }
+    qatomic_set(&psp2_sev_waiting[me], false);
+    if (retry) {
+        /* The wait goes on from the same SEV when the LDREX runs again. */
+        self->neg.sev_pending = 1;
+        cpu_loop_exit_restore(self, GETPC());
+    }
+}
+#endif
+
 /* Single-thread TCG uses instruction-counted round-robin scheduling. */
 void HELPER(sev)(CPUARMState *env)
 {
@@ -516,9 +929,19 @@ void HELPER(sev)(CPUARMState *env)
         }
         /* Publish before testing halted. A sleeping peer's condition-variable
          * notification must be serialized with its work check under the BQL.
+         * A running peer reads the event register at its next WFE, and a WFE
+         * that halts publishes halted before that work check, so it needs no
+         * kick. Kicking it would only force it out of its TB chain and through
+         * the BQL, which the kernel's SEV-heavy spinlocks turn into most of
+         * the vCPU exits. A core halted in WFI waits for an interrupt, which
+         * an event does not deliver, so it needs no kick either.
          */
         smp_mb();
-        if (qatomic_read(&cs->halted) && !bql_locked()) {
+        if (!qatomic_read(&cs->halted) ||
+            ARM_CPU(cs)->env.halt_reason != HALT_WFE) {
+            continue;
+        }
+        if (!bql_locked()) {
             bql_lock();
             qemu_cpu_kick(cs);
             bql_unlock();
@@ -526,6 +949,12 @@ void HELPER(sev)(CPUARMState *env)
             qemu_cpu_kick(cs);
         }
     }
+#ifndef CONFIG_USER_ONLY
+    psp2_wfe_wake(self);
+    if (psp2_sev_progress(self)) {
+        psp2_sev_progress_mark(self);
+    }
+#endif
 }
 
 #ifndef CONFIG_USER_ONLY
@@ -640,11 +1069,19 @@ void HELPER(wfe)(CPUARMState *env, uint32_t insn_len)
     uint32_t excp;
     int target_el;
 
+    if (cs->cpu_index < PSP2_SEV_CPUS) {
+        qatomic_set(&psp2_wfe_wait[cs->cpu_index].rewound, false);
+    }
     if (qatomic_xchg(&env->event_register, false)) {
+        /* The event ends the wait: the next WFE here starts a new one. */
+        if (cs->cpu_index < PSP2_SEV_CPUS) {
+            psp2_wfe_wait[cs->cpu_index].last = 0;
+        }
         return;
     }
 
     if (psp2_wfe_spins(cs)) {
+        psp2_wfe_spin(cs, env, insn_len);
         return;
     }
 
@@ -853,6 +1290,24 @@ void HELPER(cpsr_write_eret)(CPUARMState *env, uint32_t val)
 
     mask = aarch32_cpsr_valid_mask(env->features, &env_archcpu(env)->isar);
     cpsr_write(env, val, mask, CPSRWriteExceptionReturn);
+#ifndef CONFIG_USER_ONLY
+    /* A core's first entry to the non-secure world: see psp2_mttcg_hold_until_ns(). */
+    if (psp2_tcg_rules_enabled()) {
+        CPUState *cs = env_cpu(env);
+
+        if (cs->cpu_index < PSP2_SEV_CPUS && !arm_is_secure(env) &&
+            !qatomic_read(&psp2_entered_ns[cs->cpu_index])) {
+            uint32_t pc = env->regs[15];
+
+            qatomic_set(&psp2_entered_ns_spad[cs->cpu_index],
+                        pc < 0x8000 || (pc >= 0x1f000000 && pc < 0x1f008000));
+            qatomic_set(&psp2_entered_ns[cs->cpu_index], true);
+            if (!psp2_mttcg_all_entered_ns()) {
+                psp2_mttcg_hold_until_ns();
+            }
+        }
+    }
+#endif
 
     /* Generated code has already stored the new PC value, but
      * without masking out its low bits, because which bits need

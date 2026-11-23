@@ -30,6 +30,7 @@
 #ifdef CONFIG_TCG
 #include "accel/tcg/probe.h"
 #include "accel/tcg/getpc.h"
+#include "hw/core/boards.h"
 #include "semihosting/common-semi.h"
 #endif
 #include "cpregs.h"
@@ -9104,6 +9105,106 @@ static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
     uint32_t offset;
     uint32_t moe;
 
+    /*
+     * PSP2_BADVEC_TRACE: a non-secure exception whose vector does not translate is fatal (the
+     * vector fetch aborts, then the abort vector's does, forever) and overwrites the state that
+     * says how the core got there. Print that state once per CPU before it is lost.
+     */
+    static int badvec_trace = -1;
+    static int exc_stats = -1;
+
+    if (badvec_trace < 0) {
+        badvec_trace = getenv("PSP2_BADVEC_TRACE") != NULL;
+        exc_stats = getenv("PSP2_EXC_STATS") != NULL;
+    }
+    /*
+     * PSP2_EXC_STATS: exceptions taken per CPU and kind, printed every ten
+     * guest seconds, to find interrupt or syscall storms.
+     */
+    if (exc_stats && cs->cpu_index < 8 && cs->exception_index >= 0 &&
+        cs->exception_index < 32) {
+        static uint64_t counts[8][32];
+        static int64_t next_ns;
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        qatomic_inc(&counts[cs->cpu_index][cs->exception_index]);
+        if (now >= qatomic_read(&next_ns)) {
+            qatomic_set(&next_ns, now + 10 * NANOSECONDS_PER_SECOND);
+            for (int c = 0; c < 8; c++) {
+                g_autoptr(GString) line = g_string_new(NULL);
+
+                for (int e = 0; e < 32; e++) {
+                    uint64_t n = qatomic_xchg(&counts[c][e], 0);
+
+                    if (n) {
+                        g_string_append_printf(line, " excp%d=%" PRIu64, e, n);
+                    }
+                }
+                if (line->len) {
+                    fprintf(stderr, "PSP2 exc ns=%" PRId64 " cpu%d%s\n", now, c, line->str);
+                }
+            }
+        }
+    }
+    if (badvec_trace && cs->cpu_index < 4 && !arm_is_secure(env) &&
+        env->exception.target_el == 1) {
+        static int budget[4] = { 2, 2, 2, 2 };
+        static const uint32_t offsets[] = {
+            [EXCP_UDEF] = 0x04, [EXCP_SWI] = 0x08, [EXCP_PREFETCH_ABORT] = 0x0c,
+            [EXCP_DATA_ABORT] = 0x10, [EXCP_IRQ] = 0x18, [EXCP_FIQ] = 0x1c,
+        };
+        uint32_t sctlr = env->cp15.sctlr_ns;
+        uint32_t base = (sctlr & SCTLR_V) ? 0xffff0000u : (uint32_t)env->cp15.vbar_ns;
+        uint32_t vector = cs->exception_index < ARRAY_SIZE(offsets) ?
+                          base + offsets[cs->exception_index] : base;
+        TranslateForDebugResult tr;
+
+        if (budget[cs->cpu_index] > 0 && !arm_cpu_translate_for_debug(cs, vector, &tr)) {
+            budget[cs->cpu_index]--;
+            fprintf(stderr, "PSP2 badvec ns=%" PRId64 " cpu%d excp=%d vector=%08x pc=%08x"
+                    " lr=%08x sp=%08x cpsr=%08x far=%08x fsr=%08x sctlr=%08x ttbr0=%08" PRIx64
+                    " ttbr1=%08" PRIx64 " ttbcr=%08" PRIx64 " dacr=%08" PRIx64 "\n",
+                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), cs->cpu_index,
+                    cs->exception_index, vector, env->regs[15], env->regs[14],
+                    env->regs[13], cpsr_read(env), (uint32_t)env->exception.vaddress,
+                    env->exception.fsr, sctlr, env->cp15.ttbr0_ns, env->cp15.ttbr1_ns,
+                    env->cp15.tcr_el[1], env->cp15.dacr_ns);
+            fprintf(stderr, "  r0-r7=%08x %08x %08x %08x %08x %08x %08x %08x"
+                    " r8-r12=%08x %08x %08x %08x %08x\n",
+                    env->regs[0], env->regs[1], env->regs[2], env->regs[3], env->regs[4],
+                    env->regs[5], env->regs[6], env->regs[7], env->regs[8], env->regs[9],
+                    env->regs[10], env->regs[11], env->regs[12]);
+            psp2_badvec_peers(cs);
+        }
+    }
+    /*
+     * The secure side has no such check: an abort or undefined instruction in secure state
+     * never happens on a healthy boot, so print the first few per CPU.
+     */
+    if (badvec_trace && cs->cpu_index < 4 && arm_is_secure(env) &&
+        (cs->exception_index == EXCP_UDEF || cs->exception_index == EXCP_PREFETCH_ABORT ||
+         cs->exception_index == EXCP_DATA_ABORT)) {
+        static int budget_s[4] = { 3, 3, 3, 3 };
+
+        if (budget_s[cs->cpu_index] > 0) {
+            budget_s[cs->cpu_index]--;
+            fprintf(stderr, "PSP2 secure-abort ns=%" PRId64 " cpu%d excp=%d pc=%08x lr=%08x"
+                    " sp=%08x cpsr=%08x far=%08x fsr=%08x sctlr=%08x vbar=%08x mvbar=%08x"
+                    " ttbr0=%08" PRIx64 " dacr=%08" PRIx64 "\n",
+                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), cs->cpu_index,
+                    cs->exception_index, env->regs[15], env->regs[14], env->regs[13],
+                    cpsr_read(env), (uint32_t)env->exception.vaddress, env->exception.fsr,
+                    (uint32_t)env->cp15.sctlr_s, (uint32_t)env->cp15.vbar_s,
+                    (uint32_t)env->cp15.mvbar, env->cp15.ttbr0_s, env->cp15.dacr_s);
+            fprintf(stderr, "  r0-r7=%08x %08x %08x %08x %08x %08x %08x %08x"
+                    " r8-r12=%08x %08x %08x %08x %08x\n",
+                    env->regs[0], env->regs[1], env->regs[2], env->regs[3], env->regs[4],
+                    env->regs[5], env->regs[6], env->regs[7], env->regs[8], env->regs[9],
+                    env->regs[10], env->regs[11], env->regs[12]);
+            psp2_sec_dump(cs);
+        }
+    }
+
     /* If this is a debug exception we must update the DBGDSCR.MOE bits */
     switch (syn_get_ec(env->exception.syndrome)) {
     case EC_BREAKPOINT:
@@ -9688,14 +9789,21 @@ static void tcg_handle_semihosting(CPUState *cs)
  *       and KVM to re-inject guest debug exceptions, and to
  *       inject a Synchronous-External-Abort.
  */
+void psp2_wfe_interrupted(CPUState *cs);
+
 void arm_cpu_do_interrupt(CPUState *cs)
 {
     ARMCPU *cpu = ARM_CPU(cs);
     CPUARMState *env = &cpu->env;
-    unsigned int new_el = env->exception.target_el;
-    uint64_t last_pc = cs->cc->get_pc(cs);
+    unsigned int new_el;
+    uint64_t last_pc;
 
     assert(!arm_feature(env, ARM_FEATURE_M));
+
+    /* An interrupt ends a WFE that a spinning vCPU keeps re-executing (op_helper.c). */
+    psp2_wfe_interrupted(cs);
+    new_el = env->exception.target_el;
+    last_pc = cs->cc->get_pc(cs);
 
     arm_log_exception(cs);
     qemu_log_mask(CPU_LOG_INT, "...from EL%d to EL%d\n", arm_current_el(env),

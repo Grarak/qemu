@@ -20,6 +20,9 @@
 #include "internal-common.h"
 #include "disas/disas.h"
 #include "tb-internal.h"
+#include "system/tcg.h"
+#include "exec/tb-flush.h"
+#include "hw/core/cpu.h"
 
 static void set_can_do_io(DisasContextBase *db, bool val)
 {
@@ -38,6 +41,51 @@ bool translator_io_start(DisasContextBase *db)
         db->is_jmp = DISAS_TOO_MANY;
     }
     return true;
+}
+
+/*
+ * The psp2 machine's TCG rules (include/system/tcg.h), which it turns on before
+ * it creates its CPUs; every other machine runs without them.
+ */
+static bool psp2_tcg_rules;
+
+void psp2_tcg_rules_enable(void)
+{
+    psp2_tcg_rules = true;
+}
+
+bool psp2_tcg_rules_enabled(void)
+{
+    return psp2_tcg_rules;
+}
+
+/*
+ * The SEV progress rule: an SEV's sender waits until every running peer has
+ * entered a few more translation blocks (target/arm/tcg/op_helper.c).  It is for
+ * the SceKernelCorelock barrier, which NSKBL and SceSysmem run for the whole Vita
+ * OS session; Linux has no such barrier, so the machine turns the rule off when
+ * Linux starts and on again at every system reset.
+ */
+static bool psp2_tb_progress_state;
+
+bool psp2_tb_progress_enabled(void)
+{
+    return qatomic_read(&psp2_tb_progress_state);
+}
+
+/*
+ * Translated blocks carry the rule's block count and LDREX check, so they are
+ * flushed and translated again without (or with) them.
+ */
+void psp2_tb_progress_set(bool on)
+{
+    if (!psp2_tcg_rules || psp2_tb_progress_enabled() == on) {
+        return;
+    }
+    qatomic_set(&psp2_tb_progress_state, on);
+    if (first_cpu) {
+        queue_tb_flush(first_cpu);
+    }
 }
 
 static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags)
@@ -80,6 +128,15 @@ static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags)
         tcg_gen_st16_i32(count, tcg_env,
                          offsetof(CPUState, neg.icount_decr.u16.low) -
                          sizeof(CPUState));
+    }
+
+    /* Count the blocks the vCPU runs, for the SEV progress rule (op_helper.c). */
+    if (psp2_tb_progress_enabled()) {
+        TCGv_i32 n = tcg_temp_new_i32();
+
+        tcg_gen_ld_i32(n, tcg_env, offsetof(CPUState, neg.tb_progress) - sizeof(CPUState));
+        tcg_gen_addi_i32(n, n, 1);
+        tcg_gen_st_i32(n, tcg_env, offsetof(CPUState, neg.tb_progress) - sizeof(CPUState));
     }
 
     return icount_start_insn;
