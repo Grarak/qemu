@@ -546,6 +546,9 @@ typedef struct CPUArchState {
          * pmccntr_op_finish.
          */
         uint64_t c15_ccnt_delta;
+        /* The ARM11 PMNC and its two event counters, PMN0 and PMN1 */
+        uint32_t c15_pmnc;
+        uint32_t c15_pmn[2];
         uint64_t c14_pmevcntr[31];
         uint64_t c14_pmevcntr_delta[31];
         uint64_t c14_pmevtyper[31];
@@ -2194,6 +2197,7 @@ enum arm_features {
      * CPU types added in future.
      */
     ARM_FEATURE_BACKCOMPAT_CNTFRQ, /* 62.5MHz timer default */
+    ARM_FEATURE_ARM11_PMU, /* ARM11 performance monitor in cp15 crn=15 */
 };
 
 static inline int arm_feature(const CPUARMState *env, int feature)

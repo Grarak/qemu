@@ -1194,6 +1194,95 @@ static const ARMCPRegInfo pmovsset_cp_reginfo[] = {
       .raw_writefn = raw_write },
 };
 
+/*
+ * The ARM11 performance monitor (ARM1176JZF-S TRM 3.2.51 to 3.2.54): PMNC and
+ * the cycle counter CCNT count cycles like PMCR and PMCCNTR do; no ARM11 event
+ * is modelled, so the event counters PMN0 and PMN1 only hold what is written.
+ */
+#define ARM11_PMNC_E        (1U << 0)   /* enable all counters */
+#define ARM11_PMNC_P        (1U << 1)   /* zero PMN0 and PMN1 */
+#define ARM11_PMNC_C        (1U << 2)   /* zero CCNT */
+#define ARM11_PMNC_D        (1U << 3)   /* CCNT counts every 64th cycle */
+#define ARM11_PMNC_CCR      (1U << 10)  /* CCNT overflowed */
+#define ARM11_PMNC_FLAGS    (7U << 8)   /* overflow flags, cleared by writing 1 */
+#define ARM11_PMNC_WRITABLE 0x0ffff879U
+
+/* Adds the cycles run since the last access to CCNT. */
+static void arm11_ccnt_sync(CPUARMState *env)
+{
+    uint64_t cycles = cycles_get_count(env);
+    uint64_t last = env->cp15.c15_ccnt_delta;
+
+    if (env->cp15.c15_pmnc & ARM11_PMNC_E) {
+        uint64_t count = env->cp15.c15_ccnt +
+                         (env->cp15.c15_pmnc & ARM11_PMNC_D ?
+                          cycles / 64 - last / 64 : cycles - last);
+
+        if (count > UINT32_MAX) {
+            env->cp15.c15_pmnc |= ARM11_PMNC_CCR;
+        }
+        env->cp15.c15_ccnt = (uint32_t)count;
+    }
+    env->cp15.c15_ccnt_delta = cycles;
+}
+
+static uint64_t arm11_pmnc_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    arm11_ccnt_sync(env);
+    return env->cp15.c15_pmnc;
+}
+
+static void arm11_pmnc_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                             uint64_t value)
+{
+    arm11_ccnt_sync(env);
+    if (value & ARM11_PMNC_P) {
+        env->cp15.c15_pmn[0] = 0;
+        env->cp15.c15_pmn[1] = 0;
+    }
+    if (value & ARM11_PMNC_C) {
+        env->cp15.c15_ccnt = 0;
+    }
+    env->cp15.c15_pmnc = (env->cp15.c15_pmnc & ARM11_PMNC_FLAGS & ~value) |
+                         (value & ARM11_PMNC_WRITABLE);
+}
+
+static uint64_t arm11_ccnt_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    arm11_ccnt_sync(env);
+    return env->cp15.c15_ccnt;
+}
+
+static void arm11_ccnt_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                             uint64_t value)
+{
+    arm11_ccnt_sync(env);
+    env->cp15.c15_ccnt = (uint32_t)value;
+}
+
+static const ARMCPRegInfo arm11_pm_reginfo[] = {
+    { .name = "ARM11_PMNC", .cp = 15, .crn = 15, .crm = 12,
+      .opc1 = 0, .opc2 = 0, .access = PL1_RW, .type = ARM_CP_IO,
+      .fieldoffset = offsetof(CPUARMState, cp15.c15_pmnc),
+      .readfn = arm11_pmnc_read, .writefn = arm11_pmnc_write,
+      .raw_readfn = raw_read, .raw_writefn = raw_write },
+    { .name = "ARM11_CCNT", .cp = 15, .crn = 15, .crm = 12,
+      .opc1 = 0, .opc2 = 1, .access = PL1_RW,
+      .type = ARM_CP_IO | ARM_CP_NO_RAW,
+      .readfn = arm11_ccnt_read, .writefn = arm11_ccnt_write },
+    { .name = "ARM11_PMN0", .cp = 15, .crn = 15, .crm = 12,
+      .opc1 = 0, .opc2 = 2, .access = PL1_RW,
+      .fieldoffset = offsetof(CPUARMState, cp15.c15_pmn[0]) },
+    { .name = "ARM11_PMN1", .cp = 15, .crn = 15, .crm = 12,
+      .opc1 = 0, .opc2 = 3, .access = PL1_RW,
+      .fieldoffset = offsetof(CPUARMState, cp15.c15_pmn[1]) },
+};
+
+void define_arm11_pm_cpregs(ARMCPU *cpu)
+{
+    define_arm_cp_regs(cpu, arm11_pm_reginfo);
+}
+
 void define_pm_cpregs(ARMCPU *cpu)
 {
     CPUARMState *env = &cpu->env;
