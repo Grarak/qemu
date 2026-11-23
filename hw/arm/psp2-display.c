@@ -36,6 +36,7 @@
 #include "psp2.h"
 #include "ui/console.h"
 #include "ui/pixel_ops.h"
+#include "psp2-frame-dump.h"
 
 /* --------------------------------------------------------------------------------------
  * DSI0 (0xE5050000): SceDsi programs the video timing
@@ -214,6 +215,8 @@ typedef struct Psp2IftuCtl {
     uint32_t regs[0x40];
     Psp2IftuPlane *plane[2];
     QemuConsole *con;
+    int64_t capture_next_ns; /* diagnostic only; deliberately not migrated */
+    char *capture_hash;
 } Psp2IftuCtl;
 
 static Psp2IftuCtl *psp2_iftu_ctl[2];
@@ -232,6 +235,7 @@ static bool psp2_iftu_gfx_update(void *opaque)
     unsigned width = b[0x44 / 4], height = b[0x48 / 4];
     uint64_t stride = (uint64_t)width * 4 + b[0x54 / 4];
     unsigned x, y;
+    bool supported = false;
 
     memset(surface_data(surface), 0, surface_stride(surface) * 544);
     if (!psp2_dsi_enabled || !(c->regs[0] & 1) ||
@@ -242,6 +246,7 @@ static bool psp2_iftu_gfx_update(void *opaque)
         width > 4096 || height > 4096) {
         goto update;
     }
+    supported = true;
     width = MIN(width, 960);
     height = MIN(height, 544);
     for (y = 0; y < height; y++) {
@@ -259,11 +264,58 @@ static bool psp2_iftu_gfx_update(void *opaque)
                                        src[x * 4 + 2]);
             }
         }
+        if (!sec.mr || !memory_region_is_ram(sec.mr) ||
+            int128_get64(sec.size) < width * 4) {
+            supported = false;
+        }
         if (sec.mr) {
             memory_region_unref(sec.mr);
         }
     }
 update:
+    if (getenv("PSP2_IFTU_FRAME_DIR")) {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        if (now >= c->capture_next_ns) {
+            c->capture_next_ns = now + 100000000;
+            g_autofree uint8_t *rgba = g_malloc(960 * 544 * 4);
+            for (y = 0; y < 544; y++) {
+                const uint32_t *row = (const uint32_t *)(surface_data(surface) +
+                                                       y * surface_stride(surface));
+                for (x = 0; x < 960; x++) {
+                    uint8_t *pixel = rgba + (y * 960 + x) * 4;
+                    pixel[0] = row[x] >> 16;
+                    pixel[1] = row[x] >> 8;
+                    pixel[2] = row[x];
+                    pixel[3] = 255;
+                }
+            }
+            break;
+        case 4:
+            if (!blank_b) {
+                memset(rgba, 0, PSP2_IFTU_BYTES);
+                return false;
+            }
+            if (alpha != 256) {
+                for (size_t n = 0; n < PSP2_IFTU_BYTES; n += 4) {
+                    for (unsigned i = 0; i < 3; i++) {
+                        rgba[n + i] = rgba[n + i] * alpha / 255;
+                    }
+                }
+            }
+            break;
+        default:
+            memset(rgba, 0, PSP2_IFTU_BYTES);
+            return false;
+            g_autofree char *hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256,
+                                                                rgba, 960 * 544 * 4);
+            if (g_strcmp0(hash, c->capture_hash)) {
+                g_free(c->capture_hash);
+                c->capture_hash = g_strdup(hash);
+                psp2_dump_frame(getenv("PSP2_IFTU_FRAME_DIR"), "IFTU", rgba,
+                                960, 544, b[0], supported);
+            }
+        }
+    }
     qemu_console_update_full(c->con);
     return true;
 }
@@ -292,6 +344,10 @@ static void psp2_iftu_vsync(int unit)
             p->live_bank = ctl->regs[(i ? 0x18 : 0x10) / 4] & 1;
             p->status |= 0x108;
             psp2_iftu_plane_update_irq(p);
+        }
+        if (c == 0 && getenv("PSP2_IFTU_FRAME_DIR") &&
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= ctl->capture_next_ns) {
+            psp2_iftu_gfx_update(ctl);
         }
     }
 }
@@ -379,6 +435,8 @@ static const VMStateDescription vmstate_psp2_iftu_ctl = {
 static void psp2_iftu_reset(void *opaque)
 {
     Psp2IftuCtl *c = opaque;
+    c->capture_next_ns = 0;
+    g_clear_pointer(&c->capture_hash, g_free);
     memset(c->regs, 0, sizeof(c->regs));
     for (unsigned i = 0; i < 2; i++) {
         Psp2IftuPlane *p = c->plane[i];

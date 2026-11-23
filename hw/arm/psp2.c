@@ -44,6 +44,7 @@
 #include "system/blockdev.h"
 #include "system/reset.h"
 #include "system/system.h"
+#include "system/tcg.h"
 #include "qemu/timer.h"
 #include "qemu/guest-random.h"
 #include "system/memory.h"
@@ -245,6 +246,11 @@ static void psp2_init(MachineState *machine)
     uint8_t kbl_param[0x200];
     int n;
 
+    if (tcg_enabled() && qemu_tcg_mttcg_enabled()) {
+        error_report("psp2: MTTCG is unsupported; use -accel tcg,thread=single "
+                     "-icount shift=0,sleep=off");
+        exit(1);
+    }
     if (machine->smp.cpus != PSP2_NCPUS) {
         error_report("psp2: this machine has exactly %d CPUs (use -smp %d)", PSP2_NCPUS, PSP2_NCPUS);
         exit(1);

@@ -38,8 +38,10 @@
 /* --------------------------------------------------------------------------------------
  * Secure world. NSKBL runs non-secure and reaches the resident TrustZone secure kernel
  * through SMC (wrapper at 0x51016a10: r0..r3 = arguments, r12 = call id). The secure
- * kernel and the F00D security processor behind it are not part of the dump, so they are
- * emulated at a high level here: the monitor vector table at MVBAR is a trampoline that
+ * ARM secure kernel is unavailable in plaintext. The F00D secure kernel and modules
+ * are available. Its MAIKA bootstrap now runs for real, while translating the ARM
+ * scheduler's individual secure-module operations is still pending. Services are
+ * currently emulated at a high level here: the monitor vector table at MVBAR is a trampoline that
  * stores r0..r3/r12 into the psp2.secmon device (per calling CPU), the device dispatches
  * the call in C and the trampoline returns the result in r0.
  */
@@ -531,6 +533,23 @@ static uint32_t psp2_secmon_call(Psp2SecmonState *s, int cpu, uint32_t id, uint3
         ep = a[0] - 0x100;
         if (!s->mbox_pa || ep >= 16) {
             return 0x800f0416;
+        }
+        if (getenv("PSP2_SM_TRACE")) {
+            hwaddr ctx = a[2] & ~3u;
+            uint32_t size = secmon_ld32(ctx);
+            unsigned i;
+
+            /* Observe the wire request before the legacy stand-in changes it.
+             * In particular, non-auth services must not be mistaken for
+             * kprx_auth solely because they share this transport. */
+            fprintf(stderr, "SM request handle=%08x channel=%08x ctx=%08"
+                    HWADDR_PRIx " size=%08x command=%08x words=",
+                    a[0], a[1], ctx, size, secmon_ld32(ctx + 4));
+            for (i = 0; i < MIN(size, 0x100u) / 4; i++) {
+                fprintf(stderr, "%s%08x", i ? "," : "",
+                        secmon_ld32(ctx + i * 4));
+            }
+            fputc('\n', stderr);
         }
         if ((secmon_ld32((a[2] & ~3u) + 4) >> 16) == 0xffff) {
             /* session close: the completion is a wake event on the request, not a callback */

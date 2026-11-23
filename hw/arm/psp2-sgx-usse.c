@@ -1,0 +1,916 @@
+/* Vita SGX microkernel USSE instruction execution. */
+#include "qemu/osdep.h"
+#include <math.h>
+#include "qemu/log.h"
+#include "qemu/bswap.h"
+#include "qemu/sockets.h"
+#include "qemu/cutils.h"
+#include "system/address-spaces.h"
+#include "psp2-sgx-internal.h"
+
+/* Contiguous bit field hi..lo of a 64-bit USSE instruction. */
+#define F(i, hi, lo)    ((uint32_t)(((i) >> (lo)) & ((1ULL << ((hi) - (lo) + 1)) - 1)))
+
+enum { B_R, B_O, B_PA, B_SA, B_IDX1, B_IDX2, B_INDEX, B_SP, B_IMM };
+
+static bool sgx_put(Psp2Sgx *s, SgxThread *t, unsigned bank,
+                    unsigned num, uint32_t v);
+static int sgx_pred(SgxThread *t, unsigned v, bool ext);
+static void sgx_end_phase(Psp2Sgx *s, SgxThread *t);
+
+static const uint8_t dest_banks[2][4] = { { B_R, B_O, B_PA, B_IDX1 }, { B_SA, B_SP, B_INDEX, B_IDX2 } };
+static const uint8_t src0_banks[2][2] = { { B_R, B_PA }, { B_O, B_SA } };
+static const uint8_t src12_banks[2][4] = { { B_R, B_O, B_PA, B_SA }, { B_IDX1, B_SP, B_IMM, B_IDX2 } };
+static const uint8_t indexed_banks[4] = { B_R, B_O, B_PA, B_SA };
+
+/* Packed MTE updates retain fields absent from the presence mask. The internal
+ * canonical layout is the captured 24-word full non-terminate state packet. */
+static bool sgx_merge_mte(Psp2Sgx *s, const uint32_t *packet, unsigned count)
+{
+    static const uint8_t lengths[16] = { 1, 1, 1, 1, 1, 1, 3, 2,
+                                        6, 1, 1, 1, 1, 0, 1, 1 };
+    uint32_t mask = packet[0], merged[24] = { 0 };
+    unsigned source = 1, dest = 1, required = 1;
+    if (!mask || (mask & ~0xdfffu)) {
+        return false;
+    }
+    for (unsigned bit = 0; bit < 16; bit++) {
+        if (mask & (1u << bit)) {
+            required += lengths[bit];
+        }
+    }
+    if (count != ROUND_UP(required, 4)) {
+        return false;
+    }
+    if (s->ta_state_count == 24 && !(s->ta_state[0] & ~0xdfffu)) {
+        memcpy(merged, s->ta_state, sizeof(merged));
+    }
+    for (unsigned bit = 0; bit < 16; bit++) {
+        if (mask & (1u << bit)) {
+            memcpy(merged + dest, packet + source, lengths[bit] * sizeof(uint32_t));
+            source += lengths[bit];
+        }
+        dest += lengths[bit];
+    }
+    merged[0] |= mask;
+    memcpy(s->ta_state, merged, sizeof(merged));
+    s->ta_state_count = 24;
+    return true;
+}
+
+static bool sgx_stop(Psp2Sgx *s, SgxThread *t, const char *why, uint64_t insn)
+{
+    qemu_log_mask(LOG_UNIMP, "psp2.sgx: thread %u stopped at %u:0x%05x (%016" PRIx64 "): %s\n",
+                  t->id, t->cbase, t->pc - 1, insn, why);
+    t->active = 0;
+    sgx_service_end(s, t);
+    if (s->ta_executing) {
+        s->ta_failed = true;
+    }
+    return false;
+}
+
+static bool sgx_get(Psp2Sgx *s, SgxThread *t, unsigned bank, unsigned num, uint32_t *v)
+{
+    unsigned n;
+
+    switch (bank) {
+    case B_R:
+        if (num >= 124) {
+            return false;       /* aliases FPINTERNAL */
+        }
+        *v = t->r[num];
+        return true;
+    case B_O:
+        *v = t->o[num & 127];
+        return true;
+    case B_PA:
+        *v = t->pa[num & 127];
+        return true;
+    case B_SA:
+        *v = (s->ta_executing ? s->ta_sa : s->sa)[num & 127];
+        return true;
+    case B_SP: {
+        /* SGX543's special constant bank.  The generated shaders seen during
+         * boot use its exact powers-of-two entries. */
+        float value;
+
+        if (num <= 2 || (num >= 48 && num <= 51)) {
+            value = 0.0f;
+        } else if (num == 3 || (num >= 52 && num <= 55)) {
+            value = 1.0f;
+        } else if (num >= 4 && num <= 13) {
+            value = ldexpf(1.0f, num - 3);
+        } else if (num >= 14 && num <= 27) {
+            value = ldexpf(1.0f, 13 - num);
+        } else {
+            return false;
+        }
+        memcpy(v, &value, sizeof(value));
+        return true;
+    }
+    case B_IMM:
+        *v = num;
+        return true;
+    case B_IDX1:
+    case B_IDX2:
+        /* Assumed VEC34 split: the bank in the top two bits, a 5-bit offset. */
+        n = t->idx[bank == B_IDX1 ? 1 : 2] + (num & 0x1f);
+        return n < SGX_NREG && sgx_get(s, t, indexed_banks[(num >> 5) & 3], n, v);
+    case B_INDEX:
+        *v = (num & 1) ? t->idx[1] : t->idx[2];
+        return true;
+    }
+    return false;
+}
+
+static bool sgx_vec_read_f32(Psp2Sgx *s, SgxThread *t, unsigned bank,
+                             unsigned number, unsigned selector, float *value)
+{
+    static const float literal[4] = { 0.0f, 1.0f, 2.0f, 0.5f };
+    uint32_t word;
+
+    if (selector >= 4) {
+        *value = literal[selector - 4];
+        return true;
+    }
+    unsigned reg = bank == B_SP ? number : number * 2 + selector;
+    if (!sgx_get(s, t, bank, reg, &word)) {
+        return false;
+    }
+    memcpy(value, &word, sizeof(*value));
+    return true;
+}
+
+/* SGX543 VECNONMAD F32.  This implements the ordinary two-component unified
+ * store form used by pixel secondary programs; derivative operations remain
+ * outside this bounded interpreter. */
+static bool sgx_vec_nonmad(Psp2Sgx *s, SgxThread *t, uint64_t i)
+{
+    static const uint8_t src2_swizzle[16][4] = {
+        {0, 0, 0, 0}, {1, 1, 1, 1}, {2, 2, 2, 2}, {3, 3, 3, 3},
+        {0, 1, 2, 3}, {1, 2, 3, 3}, {0, 1, 2, 2}, {0, 0, 1, 2},
+        {0, 1, 0, 1}, {0, 1, 3, 2}, {2, 0, 1, 3}, {2, 3, 2, 3},
+        {1, 2, 0, 2}, {0, 0, 1, 1}, {0, 2, 3, 3}, {0, 1, 2, 5},
+    };
+    uint32_t hi = i >> 32, lo = i;
+    unsigned op = F(lo, 14, 12), dmask = F(hi, 10, 7);
+    unsigned db = dest_banks[F(hi, 19, 19)][F(hi, 1, 0)];
+    unsigned b1 = src12_banks[F(hi, 17, 17)][F(lo, 31, 30)];
+    unsigned b2 = src12_banks[F(hi, 16, 16)][F(lo, 29, 28)];
+    unsigned dn = F(lo, 27, 22), n1 = F(lo, 11, 6), n2 = F(lo, 5, 0);
+    unsigned sw1 = F(lo, 21, 15) | F(hi, 3, 2) << 7 |
+                   F(hi, 18, 18) << 9 | F(hi, 22, 21) << 10;
+    unsigned sw2 = F(hi, 15, 12), mod1 = F(hi, 6, 5);
+    int take = sgx_pred(t, F(hi, 26, 24), true);
+
+    if (take <= 0) {
+        return take == 0 || sgx_stop(s, t, "predicate pn", i);
+    }
+    if (op > 1 || !dmask || dmask & ~3u || db > B_SA || F(hi, 20, 20)) {
+        return sgx_stop(s, t, "vector non-MAD variant", i);
+    }
+    for (unsigned component = 0; component < 2; component++) {
+        unsigned selector1 = (sw1 >> (component * 3)) & 7;
+        unsigned selector2 = src2_swizzle[sw2][component];
+        float a, b, result;
+        uint32_t word;
+
+        if (!(dmask & (1u << component))) {
+            continue;
+        }
+        if (!sgx_vec_read_f32(s, t, b1, n1, selector1, &a) ||
+            !sgx_vec_read_f32(s, t, b2, n2, selector2, &b)) {
+            return sgx_stop(s, t, "vector non-MAD source", i);
+        }
+        if (mod1 & 2) {
+            a = fabsf(a);
+        }
+        if (mod1 & 1) {
+            a = -a;
+        }
+        if (F(hi, 4, 4)) {
+            b = fabsf(b);
+        }
+        result = op == 0 ? a * b : a + b;
+        memcpy(&word, &result, sizeof(word));
+        if (!sgx_put(s, t, db, dn * 2 + component, word)) {
+            return sgx_stop(s, t, "vector non-MAD destination", i);
+        }
+    }
+    return true;
+}
+
+/* Unconditional F16 VMOV into the paired unified-store representation. */
+static bool sgx_vec_mov(Psp2Sgx *s, SgxThread *t, uint64_t i)
+{
+    uint32_t hi = i >> 32, lo = i;
+    unsigned type = F(hi, 15, 14), data_type = F(hi, 10, 8);
+    unsigned db = dest_banks[F(hi, 19, 19)][F(hi, 1, 0)];
+    unsigned b1 = src12_banks[F(hi, 17, 17)][F(lo, 31, 30)];
+    unsigned dn = F(lo, 23, 18), n1 = F(lo, 11, 6);
+    unsigned mask = F(lo, 27, 24), swizzle = F(hi, 6, 3);
+    static const uint8_t swizzles[16][4] = {
+        {0,0,0,0}, {1,1,1,1}, {2,2,2,2}, {3,3,3,3},
+        {0,1,2,3}, {1,2,3,3}, {0,1,2,2}, {0,0,1,2},
+        {0,1,0,1}, {0,1,3,2}, {2,0,1,3}, {2,3,2,3},
+        {1,2,0,2}, {0,0,1,1}, {0,2,3,3}, {0,1,2,5},
+    };
+    int take = sgx_pred(t, F(hi, 26, 24), true);
+
+    if (take <= 0) {
+        return take == 0 || sgx_stop(s, t, "predicate pn", i);
+    }
+    if (type || data_type != 4 || F(hi, 13, 12) || db > B_SA ||
+        (mask & ~5u) || !mask) {
+        return sgx_stop(s, t, "vector move variant", i);
+    }
+    uint16_t half[4];
+    for (unsigned component = 0; component < 4; component++) {
+        float value;
+        if (!sgx_vec_read_f32(s, t, b1, n1, swizzles[swizzle][component], &value)) {
+            return sgx_stop(s, t, "vector move source", i);
+        }
+        /* The supported constant/input range is finite and normalized. */
+        uint32_t raw;
+        memcpy(&raw, &value, sizeof(raw));
+        unsigned sign = raw >> 31, exponent = (raw >> 23) & 0xff;
+        unsigned fraction = raw & 0x7fffff;
+        if (exponent < 113 || exponent > 142) {
+            half[component] = sign << 15;
+        } else {
+            unsigned rounded = fraction + 0x1000;
+            half[component] = (sign << 15) | ((exponent - 112) << 10) |
+                              ((rounded >> 13) & 0x3ff);
+        }
+    }
+    for (unsigned pair = 0; pair < 2; pair++) {
+        if (mask & (1u << (pair * 2))) {
+            if (!sgx_put(s, t, db, dn * 2 + pair,
+                         half[pair * 2] | (uint32_t)half[pair * 2 + 1] << 16)) {
+                return sgx_stop(s, t, "vector move destination", i);
+            }
+        }
+    }
+    if (F(hi, 18, 18)) {
+        sgx_end_phase(s, t);
+    }
+    return true;
+}
+
+static bool sgx_put(Psp2Sgx *s, SgxThread *t, unsigned bank, unsigned num, uint32_t v)
+{
+    unsigned n;
+
+    switch (bank) {
+    case B_R:
+        if (num >= 124) {
+            return false;
+        }
+        t->r[num] = v;
+        break;
+    case B_O:
+        t->o[num & 127] = v;
+        break;
+    case B_PA:
+        t->pa[num & 127] = v;
+        break;
+    case B_SA:
+        (s->ta_executing ? s->ta_sa : s->sa)[num & 127] = v;
+        break;
+    case B_IDX1:
+    case B_IDX2:
+        n = t->idx[bank == B_IDX1 ? 1 : 2] + (num & 0x1f);
+        return n < SGX_NREG && sgx_put(s, t, indexed_banks[(num >> 5) & 3], n, v);
+    case B_INDEX:
+        if (num & 1) {
+            t->idx[1] = v;
+        }
+        if (num & 2) {
+            t->idx[2] = v;
+        }
+        break;
+    default:
+        return false;
+    }
+    return true;
+}
+
+/* Extended (3-bit) and short (2-bit) instruction predicates; -1 for pn, which is not modelled. */
+static int sgx_pred(SgxThread *t, unsigned v, bool ext)
+{
+    if (!ext) {
+        static const int8_t map[4] = { 8, 0, 1, 12 };
+        v = map[v];
+        return v == 8 ? 1 : v == 12 ? !t->p[0] : t->p[v];
+    }
+    switch (v) {
+    case 0: return 1;
+    case 1: case 2: case 3: case 4: return t->p[v - 1];
+    case 5: return !t->p[0];
+    case 6: return !t->p[1];
+    }
+    return -1;
+}
+
+/*
+ * The end of a phase: continue at the next phase a PHAS declared, or end the thread. A thread
+ * that carries a monitor (setm after the emitpds that started it) counts its completion in core
+ * 0's USE_GLOBCOM<n>, which the emitting thread polls and clears (A 0x0ea5..0x0eaa). That the
+ * monitor counts completed tasks is inferred from that use.
+ */
+static void sgx_end_phase(Psp2Sgx *s, SgxThread *t)
+{
+    if (t->next_phase >= 0) {
+        t->pc = t->next_phase;
+        t->next_phase = -1;
+        return;
+    }
+    t->active = 0;
+    sgx_service_end(s, t);
+    if (t->monitor) {
+        uint32_t *count = &s->regs[(SGX_CORE_BANK(0) + 0x0B40 + t->monitor * 4) / 4];
+
+        *count = (*count & ~0xffu) | ((*count + 1) & 0xff);
+    }
+}
+
+static int32_t sext32(uint32_t v, unsigned bits)
+{
+    return bits == 32 ? (int32_t)v : (int32_t)(v << (32 - bits)) >> (32 - bits);
+}
+
+static bool sgx_vbw(Psp2Sgx *s, SgxThread *t, uint64_t i)
+{
+    unsigned bits = F(i, 34, 34) ? 16 : 32, rot;
+    uint32_t mask = bits == 16 ? 0xffff : 0xffffffff, a, b, v;
+    int take = sgx_pred(t, F(i, 58, 56), true);
+
+    if (take <= 0) {
+        return take == 0 || sgx_stop(s, t, "predicate pn", i);
+    }
+    if (F(i, 47, 44)) {
+        unsigned count = F(i, 47, 44) + 1;
+        unsigned dest = F(i, 27, 21), src1 = F(i, 13, 7), src2 = F(i, 6, 0);
+        unsigned db = dest_banks[F(i, 51, 51)][F(i, 33, 32)];
+        unsigned b1 = src12_banks[F(i, 49, 49)][F(i, 31, 30)];
+        unsigned b2 = src12_banks[F(i, 48, 48)][F(i, 29, 28)];
+        uint64_t scalar = i & ~((15ULL << 44) | (1ULL << 50));
+        if (!F(i, 53, 53) || db > B_SA || b1 > B_SA ||
+            (b2 > B_SA && b2 != B_IMM) || dest + count > SGX_NREG ||
+            src1 + count > SGX_NREG || (b2 != B_IMM && src2 + count > SGX_NREG)) {
+            return sgx_stop(s, t, "vbw indexed/MOE repeat", i);
+        }
+        for (unsigned n = 0; n < count; n++) {
+            uint64_t op = (scalar & ~((127ULL << 21) | (127ULL << 7))) |
+                          ((uint64_t)(dest + n) << 21) | ((uint64_t)(src1 + n) << 7);
+            if (b2 != B_IMM) {
+                op = (op & ~127ULL) | (src2 + n);
+            }
+            if (!sgx_vbw(s, t, op)) {
+                return false;
+            }
+        }
+        if (F(i, 50, 50)) {
+            sgx_end_phase(s, t);
+        }
+        return true;
+    }
+    if (!sgx_get(s, t, src12_banks[F(i, 49, 49)][F(i, 31, 30)], F(i, 13, 7), &a)) {
+        return sgx_stop(s, t, "vbw source 1", i);
+    }
+    if (F(i, 48, 48) && F(i, 29, 28) == 2) {
+        b = F(i, 6, 0) | F(i, 20, 14) << 7 | F(i, 37, 36) << 14;
+    } else if (!sgx_get(s, t, src12_banks[F(i, 48, 48)][F(i, 29, 28)], F(i, 6, 0), &b)) {
+        return sgx_stop(s, t, "vbw source 2", i);
+    }
+    a &= mask;
+    b &= mask;
+    rot = F(i, 42, 38) % bits;
+    if (rot) {
+        b = ((b << rot) | (b >> (bits - rot))) & mask;
+    }
+    if (F(i, 43, 43)) {
+        b = ~b & mask;
+    }
+    switch (F(i, 61, 59) << 1 | F(i, 35, 35)) {
+    case 2 << 1 | 0: v = a & b; break;
+    case 2 << 1 | 1: v = a | b; break;
+    case 3 << 1 | 0:
+    case 3 << 1 | 1: v = a ^ b; break;
+    case 4 << 1 | 0: v = b < 32 ? (a << b) & mask : 0; break;
+    case 4 << 1 | 1: rot = b % bits; v = rot ? ((a << rot) | (a >> (bits - rot))) & mask : a; break;
+    case 5 << 1 | 0: v = b < 32 ? a >> b : 0; break;
+    case 5 << 1 | 1: v = (uint32_t)(sext32(a, bits) >> (b > 31 ? 31 : b)) & mask; break;
+    default:
+        return sgx_stop(s, t, "vbw operation", i);
+    }
+    if (!sgx_put(s, t, dest_banks[F(i, 51, 51)][F(i, 33, 32)], F(i, 27, 21), v)) {
+        return sgx_stop(s, t, "vbw destination", i);
+    }
+    if (F(i, 50, 50)) {
+        sgx_end_phase(s, t);
+    }
+    return true;
+}
+
+/*
+ * A test: an ALU operation on the two sources, then a zero test (0 none, 1 zero, 2 non-zero) and a
+ * sign test (0 none, 1 negative, 2 positive) combined as Vita3K's translator does. A subtraction
+ * compares the sources; other operations test their result. A non-subtract sign test 2 is "sign
+ * bit clear", zero included - the microkernel's polls rely on it (SHL by 26, then wait while the
+ * sign is clear, at A 0x219).
+ */
+static bool sgx_vtst(Psp2Sgx *s, SgxThread *t, uint64_t i)
+{
+    unsigned sel = F(i, 19, 18), op = F(i, 17, 14), zero = F(i, 41, 40), sign = F(i, 43, 42);
+    unsigned bits = 32;
+    bool sub = false, sgn = false, cond;
+    uint32_t a, b, res, mask;
+    int64_t x, y;
+    int take = sgx_pred(t, F(i, 58, 56), true);
+
+    if (take <= 0) {
+        return take == 0 || sgx_stop(s, t, "predicate pn", i);
+    }
+    if (F(i, 45, 44) || F(i, 38, 36) || F(i, 50, 50)) {
+        return sgx_stop(s, t, "vtst repeat, channel or negated source", i);
+    }
+    unsigned ba = src12_banks[F(i, 49, 49)][F(i, 31, 30)], bb = src12_banks[F(i, 48, 48)][F(i, 29, 28)];
+
+    if (!sgx_get(s, t, ba, F(i, 13, 7), &a) || !sgx_get(s, t, bb, F(i, 6, 0), &b)) {
+        return sgx_stop(s, t, "vtst source", i);
+    }
+    /* IADD32 and ISUB32 take immediates as signed 7-bit values, as sgx_imad's do. */
+    if (sel == 1 && (op == 12 || op == 14)) {
+        a = ba == B_IMM ? (uint32_t)sext32(a, 7) : a;
+        b = bb == B_IMM ? (uint32_t)sext32(b, 7) : b;
+    }
+    if (sel == 1 && op >= 6 && op <= 11) {
+        bits = 16;
+    }
+    mask = bits == 16 ? 0xffff : 0xffffffff;
+    a &= mask;
+    b &= mask;
+    switch (sel << 4 | op) {
+    case 1 << 4 | 6:  sgn = true; /* fall through */
+    case 1 << 4 | 9:  res = (a + b) & mask; break;
+    case 1 << 4 | 7:  sgn = true; /* fall through */
+    case 1 << 4 | 10: res = (a - b) & mask; sub = true; break;
+    case 1 << 4 | 8:  sgn = true; /* fall through */
+    case 1 << 4 | 11: res = (a * b) & mask; break;
+    case 1 << 4 | 12: sgn = true; /* fall through */
+    case 1 << 4 | 13: res = a + b; break;
+    case 1 << 4 | 14: sgn = true; /* fall through */
+    case 1 << 4 | 15: res = a - b; sub = true; break;
+    case 3 << 4 | 0:  res = a & b; break;
+    case 3 << 4 | 1:  res = a | b; break;
+    case 3 << 4 | 2:  res = a ^ b; break;
+    case 3 << 4 | 3:  res = b < 32 ? a << b : 0; break;
+    case 3 << 4 | 4:  res = b < 32 ? a >> b : 0; break;
+    case 3 << 4 | 5:  b %= 32; res = b ? (a << b) | (a >> (32 - b)) : a; break;
+    case 3 << 4 | 7:  res = (uint32_t)((int32_t)a >> (b > 31 ? 31 : b)); break;
+    default:
+        return sgx_stop(s, t, "vtst operation", i);
+    }
+    if (sub) {
+        x = sgn ? sext32(a, bits) : (int64_t)a;
+        y = sgn ? sext32(b, bits) : (int64_t)b;
+    } else {
+        x = sext32(res, bits);
+        y = 0;
+        if (sign == 2 && zero != 1) {
+            zero = 1;
+        }
+    }
+    if (zero == 0 && sign == 0) {
+        cond = true;
+    } else if (sign == 0) {
+        cond = zero == 1 ? x == y : x != y;
+    } else if (sign == 1) {
+        cond = zero == 1 ? x <= y : x < y;
+    } else {
+        cond = zero == 1 ? x >= y : x > y;
+    }
+    t->p[F(i, 35, 34)] = cond;
+    if (F(i, 20, 20) &&
+        !sgx_put(s, t, dest_banks[F(i, 51, 51)][F(i, 33, 32)], F(i, 27, 21), res)) {
+        return sgx_stop(s, t, "vtst destination", i);
+    }
+    return true;
+}
+
+/*
+ * 1 (pre) and 2 (post) add the offset to the base register before or after the access and write
+ * the base back; INCSGN (bit 35) subtracts the offset instead. Fetch post-increment differs:
+ * access base + offset and advance the base by the bytes fetched, keeping the offset fixed.
+ * A:0x98c..0x991 uses this to copy two-word records without overwriting the destination header.
+ * A non-incrementing fetch has an implicit one-element pre-offset, without
+ * writing back the base.
+ * A fetch (no MOE expand) moves mask_count + 1 values to consecutive registers.
+ * Source 2 is a store's data; a load uses it only as a range
+ * (RANGEENABLE), which is not modelled. The kernel CCB walk confirms post-increment: A 0x5b..0x5c
+ * reads SGXMKIF_COMMAND's service address, then its cache control and data.
+ */
+static bool sgx_vldst(Psp2Sgx *s, SgxThread *t, uint64_t i)
+{
+    static const uint8_t sizes[4] = { 4, 2, 1, 8 };
+    unsigned size = sizes[F(i, 37, 36)], count = F(i, 47, 44) + 1, imode = F(i, 41, 40), n;
+    unsigned bbank = src0_banks[F(i, 50, 50)][F(i, 34, 34)], bn = F(i, 20, 14);
+    unsigned s1bank = src12_banks[F(i, 49, 49)][F(i, 31, 30)], s1n = F(i, 13, 7);
+    unsigned s2bank = src12_banks[F(i, 48, 48)][F(i, 29, 28)], s2n = F(i, 6, 0);
+    uint32_t base, step, addr, v;
+    bool fetch = !F(i, 53, 53);
+    int take = sgx_pred(t, F(i, 58, 56), true);
+
+    if (take <= 0) {
+        return take == 0 || sgx_stop(s, t, "predicate pn", i);
+    }
+    if (size == 8 || F(i, 43, 42) || F(i, 38, 38) || imode == 3 || (F(i, 53, 53) && count > 1)) {
+        return sgx_stop(s, t, "vldst mode", i);
+    }
+    if (!sgx_get(s, t, bbank, bn, &base)) {
+        return sgx_stop(s, t, "vldst base", i);
+    }
+    if (s1bank == B_IMM) {
+        step = s1n * size;
+    } else if (!sgx_get(s, t, s1bank, s1n, &step)) {
+        return sgx_stop(s, t, "vldst offset", i);
+    }
+    if (F(i, 35, 35)) {
+        step = -step;
+    }
+    addr = imode == 2 && !fetch ? base : base + step;
+    if (fetch && imode == 0) {
+        addr += F(i, 35, 35) ? -size : size;
+    }
+    if (imode == 1 && !sgx_put(s, t, bbank, bn, addr)) {
+        return sgx_stop(s, t, "vldst pre-increment base", i);
+    }
+    if (imode == 2 && !sgx_put(s, t, bbank, bn,
+                             base + (fetch ? count * size : step))) {
+        return sgx_stop(s, t, "vldst post-increment base", i);
+    }
+    switch (F(i, 60, 59)) {
+    case 1:
+        for (n = 0; n < count; n++) {
+            if (!sgx_vread(s, addr + n * size, size, &v, "load") ||
+                !sgx_put(s, t, F(i, 39, 39) ? B_PA : B_R, F(i, 27, 21) + n,
+                         size == 4 ? v : v & ((1u << (8 * size)) - 1))) {
+                return sgx_stop(s, t, "vldst load", i);
+            }
+        }
+        return true;
+    case 2:
+        for (n = 0; n < count; n++) {
+            if (s2bank == B_IMM) {
+                v = s2n;
+            } else if (!sgx_get(s, t, s2bank, s2n + n, &v)) {
+                return sgx_stop(s, t, "vldst store source", i);
+            }
+            if (!sgx_vwrite(s, addr + n * size, size, v, "store")) {
+                return sgx_stop(s, t, "vldst store", i);
+            }
+        }
+        return true;
+    }
+    return sgx_stop(s, t, "vldst operation", i);
+}
+
+/* Integer multiply-add: dest = src0 * src1 + src2. */
+static bool sgx_imad(Psp2Sgx *s, SgxThread *t, uint64_t i, unsigned op1)
+{
+    uint32_t g0, g1, g2, v;
+    int32_t s0, s1, s2;
+    bool ext = op1 == 0x1a;
+    int take = sgx_pred(t, ext ? F(i, 58, 56) : F(i, 58, 57), ext);
+
+    if (take <= 0) {
+        return take == 0 || sgx_stop(s, t, "predicate pn", i);
+    }
+    unsigned b1 = src12_banks[F(i, 49, 49)][F(i, 31, 30)], b2 = src12_banks[F(i, 48, 48)][F(i, 29, 28)];
+
+    if (!sgx_get(s, t, src0_banks[ext ? F(i, 47, 47) : 0][F(i, 34, 34)], F(i, 20, 14), &g0) ||
+        !sgx_get(s, t, b1, F(i, 13, 7), &g1) || !sgx_get(s, t, b2, F(i, 6, 0), &g2)) {
+        return sgx_stop(s, t, "multiply-add source", i);
+    }
+    /*
+     * A source the instruction takes as signed holds a 7-bit two's complement immediate,
+     * -64..63.
+     * i32mad's source 2 is signed in its 32-bit and sign-extended forms, source 1 when the
+     * instruction is signed; i32mad2's sources when it is signed. The microkernel counts a
+     * render context's kicks down with `i32mad rN, rN, #1, #0x7f` (A 0x05ae, 0x09a0, 0x1cec,
+     * 0x1ed2): taken as +127 the count stayed at 0x80, and the context's cleanup never
+     * completed. i16mad's lanes are left alone: how an immediate reaches the high lane is
+     * unmeasured.
+     */
+    if (op1 != 0x14) {
+        bool sgn1 = op1 == 0x15 ? F(i, 43, 43) : F(i, 41, 41);
+        bool sgn2 = op1 == 0x15 ? F(i, 39, 38) != 0 : F(i, 41, 41);
+
+        g1 = b1 == B_IMM && sgn1 ? (uint32_t)sext32(g1, 7) : g1;
+        g2 = b2 == B_IMM && sgn2 ? (uint32_t)sext32(g2, 7) : g2;
+    }
+    switch (op1) {
+    case 0x15:                                  /* i32mad: 16 x 16 + 32 */
+        if (F(i, 46, 44) || F(i, 42, 42) || F(i, 56, 56) || F(i, 53, 52) || F(i, 39, 38) != 2) {
+            return sgx_stop(s, t, "i32mad variant", i);
+        }
+        s0 = F(i, 43, 43) ? (int16_t)g0 : (int32_t)(g0 & 0xffff);
+        s1 = F(i, 43, 43) ? (int16_t)g1 : (int32_t)(g1 & 0xffff);
+        v = (uint32_t)((int64_t)s0 * s1) + g2;
+        break;
+    case 0x14:                                  /* i16mad; assumed: src2_neg subtracts */
+        if (F(i, 46, 44) || (F(i, 43, 42) & 1) || F(i, 41, 38) || F(i, 56, 56)) {
+            return sgx_stop(s, t, "i16mad variant", i);
+        }
+        if (F(i, 43, 42) == 2) {
+            s0 = (int16_t)g0, s1 = (int16_t)g1, s2 = (int16_t)g2;
+        } else {
+            s0 = g0 & 0xffff, s1 = g1 & 0xffff, s2 = g2 & 0xffff;
+        }
+        v = (uint32_t)(F(i, 53, 53) ? (int64_t)s0 * s1 - s2 : (int64_t)s0 * s1 + s2) & 0xffff;
+        break;
+    default:                                    /* i32mad2 */
+        if (F(i, 53, 52) || F(i, 46, 44) || F(i, 40, 40)) {
+            return sgx_stop(s, t, "i32mad2 variant", i);
+        }
+        v = g0 * g1 + (F(i, 39, 39) ? -g2 : g2);
+        break;
+    }
+    if (!sgx_put(s, t, dest_banks[F(i, 51, 51)][F(i, 33, 32)], F(i, 27, 21), v)) {
+        return sgx_stop(s, t, "multiply-add destination", i);
+    }
+    if (F(i, 50, 50)) {
+        sgx_end_phase(s, t);
+    }
+    return true;
+}
+
+/* The special class, op1 = 0x1F. */
+static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
+{
+    uint32_t hi = i >> 32, lo = (uint32_t)i;
+    unsigned cat = F(hi, 21, 20), sub = F(hi, 26, 24);
+    uint32_t v, s0, s1, s2, index;
+    unsigned b1, b2;
+    int take;
+
+    if (cat == 0 && !F(hi, 22, 22)) {                         /* flow control */
+        unsigned flow = F(hi, 8, 6);
+
+        if (flow == 5) {                                        /* nop */
+            if (F(hi, 18, 18)) {
+                sgx_end_phase(s, t);
+            }
+            return true;
+        }
+        take = sgx_pred(t, sub, true);
+        if (take <= 0) {
+            return take == 0 || sgx_stop(s, t, "predicate pn", i);
+        }
+        switch (flow) {
+        case 0:
+        case 1:
+            if (F(hi, 19, 19)) {
+                return sgx_stop(s, t, "branch exception", i);
+            }
+            if (F(hi, 9, 9)) {
+                t->lnk = here + 1;
+            }
+            t->pc = flow == 0 ? lo & 0xfffff : (here + sext32(lo & 0xfffff, 20)) & 0xfffff;
+            return true;
+        case 2:                                                 /* lapc */
+            t->pc = t->lnk;
+            return true;
+        case 3:                                                 /* setl: link = source 1 */
+            if (!sgx_get(s, t, src12_banks[F(hi, 17, 17)][F(lo, 31, 30)], F(lo, 13, 7), &t->lnk)) {
+                return sgx_stop(s, t, "setl source", i);
+            }
+            return true;
+        case 4:                                                 /* savl: destination = link */
+            if (!sgx_put(s, t, dest_banks[F(hi, 19, 19)][F(hi, 1, 0)], F(lo, 27, 21), t->lnk)) {
+                return sgx_stop(s, t, "savl destination", i);
+            }
+            return true;
+        }
+        return sgx_stop(s, t, "flow control operation", i);
+    }
+    if (cat == 0) {                                             /* OTHER2: phas */
+        if (sub != 2) {
+            return sgx_stop(s, t, "OTHER2 operation", i);
+        }
+        if (F(hi, 23, 23)) {
+            /*
+             * sprvv: the next phase is the supervisor vector. Assumed to be core 0's USE_SPRV, the
+             * core whose pipe runs the microkernel; its code returns with a phas.end whose address
+             * gpuinit patched to the instruction after the sprvv.
+             */
+            t->next_phase = s->regs[(SGX_CORE_BANK(0) + SGX_USE_SPRV) / 4] & 0xfffff;
+        } else if (F(hi, 18, 18)) {
+            t->next_phase = F(hi, 10, 8) == 7 ? -1 : (int32_t)(lo & 0xfffff);
+        } else {
+            return sgx_stop(s, t, "phas with register operands", i);
+        }
+        if (F(hi, 19, 19)) {
+            sgx_end_phase(s, t);
+        }
+        return true;
+    }
+    if (cat == 1) {
+        return true;                    /* MOE control: affects repeats only, none are used */
+    }
+    if (cat != 2) {
+        return sgx_stop(s, t, "visibility test operation", i);
+    }
+    switch (sub) {
+    case 0:                             /* idf: memory access here is immediate */
+    case 1:                             /* wdf */
+    case 5:                             /* lock / release: one thread runs at a time */
+    case 7:                             /* wop */
+        return true;
+    case 2:                             /* setm: attach a monitor to the task just emitted */
+        if (s->pds_count) {
+            s->pds_monitor[(s->pds_head + s->pds_count - 1) % SGX_MAX_PDS] = F(lo, 3, 0);
+        } else {
+            qemu_log_mask(LOG_UNIMP, "psp2.sgx: setm #%u with no task queued\n", F(lo, 3, 0));
+        }
+        return true;
+    case 3:                             /* emit */
+        if (F(hi, 15, 14) == 0) {       /* SGX543 unified-store EMITPIX */
+            unsigned banks[3] = {
+                src0_banks[F(hi, 19, 19)][F(hi, 2, 2)],
+                src12_banks[F(hi, 17, 17)][F(lo, 31, 30)],
+                src12_banks[F(hi, 16, 16)][F(lo, 29, 28)]
+            };
+            unsigned numbers[3] = { F(lo, 20, 14), F(lo, 13, 7), F(lo, 6, 0) };
+            uint32_t words[6];
+
+            if (s->pbe_pending) {
+                return sgx_stop(s, t, "PBE command awaits pixel writeback", i);
+            }
+            for (unsigned k = 0; k < 3; k++) {
+                if (banks[k] == B_IMM) {
+                    /* Only zero immediate pairs are established by the EOR
+                     * program. Do not guess extension rules for other values. */
+                    if (numbers[k]) {
+                        return sgx_stop(s, t, "nonzero immediate PBE pair", i);
+                    }
+                    words[k * 2] = words[k * 2 + 1] = 0;
+                } else if (numbers[k] >= SGX_NREG / 2 ||
+                           !sgx_get(s, t, banks[k], numbers[k] * 2, &words[k * 2]) ||
+                           !sgx_get(s, t, banks[k], numbers[k] * 2 + 1, &words[k * 2 + 1])) {
+                    return sgx_stop(s, t, "PBE source pair", i);
+                }
+            }
+            memcpy(s->pbe_words, words, sizeof(words));
+            s->pbe_sideband = (F(hi, 23, 22) << 12) | (F(hi, 8, 3) << 6) | F(lo, 27, 22);
+            s->pbe_flags = F(lo, 21, 21) | (F(hi, 1, 0) << 1);
+            s->pbe_pending = 1;
+            TRACE(s, "SGX PBE pending words=%08x/%08x/%08x/%08x/%08x/%08x sideband=%x flags=%x\n",
+                  words[0], words[1], words[2], words[3], words[4], words[5],
+                  s->pbe_sideband, s->pbe_flags);
+            /* FREEP releases a pixel partition, not the USSE task. END is
+             * independent and ends the phase only when explicitly encoded. */
+            if (F(hi, 18, 18)) {
+                sgx_end_phase(s, t);
+            }
+            return true;
+        }
+        if (s->ta_executing && F(hi, 15, 14) == 1 && !F(hi, 12, 12)) {
+            if (!s->ta_export_words || s->ta_export_words > SGX_NREG) {
+                return sgx_stop(s, t, "invalid MTE state export size", i);
+            }
+            if (t->o[0] == 0x2000) {
+                /* Terminate state is consumed by the stream boundary, never a
+                 * material update for subsequent geometry. */
+            } else if (!sgx_merge_mte(s, t->o, s->ta_export_words)) {
+                return sgx_stop(s, t, "unsupported MTE state update", i);
+            }
+            if (F(hi, 16, 16)) {
+                sgx_end_phase(s, t);
+            }
+            return true;
+        }
+        if (F(hi, 15, 14) != 2) {
+            return sgx_stop(s, t, "emit to a target other than the PDS", i);
+        }
+        /* Emit sources count in halves on the SGX543. */
+        b1 = src12_banks[F(hi, 17, 17)][F(lo, 31, 30)];
+        b2 = src12_banks[F(hi, 16, 16)][F(lo, 29, 28)];
+        if (!sgx_get(s, t, src0_banks[F(hi, 19, 19)][F(hi, 2, 2)], F(lo, 20, 14) * 2, &s0) ||
+            !sgx_get(s, t, b1, F(lo, 13, 7) * (b1 == B_IMM ? 1 : 2), &s1) ||
+            !sgx_get(s, t, b2, F(lo, 6, 0) * (b2 == B_IMM ? 1 : 2), &s2)) {
+            return sgx_stop(s, t, "emit source", i);
+        }
+        TRACE(s, "SGX      EMITPDS exec 0x%x data %u IR0 0x%x (task word 0x%x)\n",
+              s1 << 4, (s0 >> 23) & 0x1f, s2, s0);
+        unsigned thread = t >= s->thread && t < s->thread + SGX_MAX_THREADS ?
+                          t - s->thread : SGX_MAX_THREADS;
+        unsigned core = thread < SGX_MAX_THREADS ? s->thread_core[thread] : 0;
+
+        sgx_queue_pds(s, s1 << 4, (s0 >> 23) & 0x1f, s2, 0, core);
+        return true;
+    case 4:                             /* limm */
+        take = sgx_pred(t, F(hi, 11, 9), true);
+        if (take <= 0) {
+            return take == 0 || sgx_stop(s, t, "predicate pn", i);
+        }
+        v = (((((hi & 0x1f0) << 3) | (hi & 0xfffff000)) << 14) | (lo & 0x1fffff));
+        if (!sgx_put(s, t, dest_banks[F(hi, 19, 19)][F(hi, 1, 0)], F(lo, 27, 21), v)) {
+            return sgx_stop(s, t, "limm destination", i);
+        }
+        if (F(hi, 18, 18)) {
+            sgx_end_phase(s, t);
+        }
+        return true;
+    case 6:                             /* ldr / str: SGX control registers */
+        if (F(hi, 15, 12)) {
+            return sgx_stop(s, t, "ldr/str repeat", i);
+        }
+        if (F(hi, 16, 16) && F(lo, 29, 28) == 2) {
+            index = F(lo, 6, 0) | F(lo, 20, 14) << 7 | F(hi, 5, 2) << 14;
+        } else if (!sgx_get(s, t, src12_banks[F(hi, 16, 16)][F(lo, 29, 28)], F(lo, 6, 0), &index)) {
+            return sgx_stop(s, t, "ldr/str register number", i);
+        }
+        if (index * 4 >= SGX_SIZE) {
+            return sgx_stop(s, t, "ldr/str register out of range", i);
+        }
+        if (F(hi, 19, 19)) {
+            take = sgx_pred(t, F(hi, 10, 9), false);
+            if (!take) {
+                return true;
+            }
+            if (!sgx_get(s, t, src12_banks[F(hi, 17, 17)][F(lo, 31, 30)], F(lo, 13, 7), &v)) {
+                return sgx_stop(s, t, "str source", i);
+            }
+            sgx_reg_write(s, index * 4, v, false);
+            return true;
+        }
+        v = s->regs[index];
+        TRACE2(s, "SGX      REG RD 0x%05x -> 0x%x (usse)\n", index * 4, v);
+        if (!sgx_put(s, t, F(hi, 7, 7) ? B_PA : B_R, F(lo, 27, 21), v)) {
+            return sgx_stop(s, t, "ldr destination", i);
+        }
+        return true;
+    }
+    return sgx_stop(s, t, "special operation", i);
+}
+
+void sgx_step(Psp2Sgx *s, SgxThread *t)
+{
+    uint32_t base = (s->regs[(SGX_USE_CODE_BASE0 + t->cbase * 4) / 4] & 0x03ffffff) << 6;
+    uint32_t lo, hi, here = t->pc;
+    uint64_t insn;
+    unsigned op1;
+
+    if (!sgx_vread(s, base + here * 8, 4, &lo, "USSE fetch") ||
+        !sgx_vread(s, base + here * 8 + 4, 4, &hi, "USSE fetch")) {
+        sgx_stop(s, t, "fetch outside the SGX MMU", 0);
+        return;
+    }
+    insn = (uint64_t)hi << 32 | lo;
+    t->pc = here + 1;
+    op1 = insn >> 59;
+    switch (op1) {
+    case 0x01:
+        sgx_vec_nonmad(s, t, insn);
+        break;
+    case 0x09:
+        sgx_vtst(s, t, insn);
+        break;
+    case 0x0a ... 0x0e:
+        sgx_vbw(s, t, insn);
+        break;
+    case 0x14:
+        sgx_imad(s, t, insn, op1);
+        break;
+    case 0x15:
+        if ((insn & 0xf800833800000000ULL) != 0xa800000000000000ULL) {
+            sgx_stop(s, t, "unmatched instruction", insn);
+            break;
+        }
+        sgx_imad(s, t, insn, op1);
+        break;
+    case 0x1a:
+        if ((insn & 0xf8000c7800000000ULL) != 0xd000000000000000ULL) {
+            sgx_stop(s, t, "unmatched instruction", insn);
+            break;
+        }
+        sgx_imad(s, t, insn, op1);
+        break;
+    case 0x07:
+        sgx_vec_mov(s, t, insn);
+        break;
+    case 0x1d:
+    case 0x1e:
+        sgx_vldst(s, t, insn);
+        break;
+    case 0x1f:
+        sgx_special(s, t, insn, here);
+        break;
+    default:
+        sgx_stop(s, t, "instruction class not modelled", insn);
+        break;
+    }
+}

@@ -629,6 +629,10 @@ typedef struct Psp2Syscon {
 
 static int psp2_syscon_reply(uint16_t cmd, const uint8_t *req, int req_len, uint8_t *data)
 {
+    if (getenv("PSP2_SYSCON_TRACE")) {
+        fprintf(stderr, "SYSCON cmd=%04x len=%d sub=%02x\n", cmd, req_len,
+                req_len ? req[0] : 0);
+    }
     qemu_log_mask(LOG_UNIMP, "psp2.syscon: cmd 0x%04x len %d\n", cmd, req_len);
     switch (cmd) {
     case 0x0001:    /* Ernie firmware version */
@@ -653,7 +657,11 @@ static int psp2_syscon_reply(uint16_t cmd, const uint8_t *req, int req_len, uint
             memset(data, 0xff, MIN(n, 64));
             return MIN(n, 64);
         }
-    case 0x0100:    /* controls: buttons are active low */
+    case 0x0100:    /* runtime controls: buttons are active low */
+        if (getenv("PSP2_SYSCON_TRACE")) {
+            fprintf(stderr, "SYSCON controls=%08x now=%" PRId64 "\n",
+                    0x74ffbfffu, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        }
         stl_le_p(data, 0x74ffbfff);
         return 4;
     case 0x0103:    /* multi-connector state: nothing connected */
