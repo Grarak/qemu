@@ -499,6 +499,7 @@ static void psp2_init(MachineState *machine)
     create_unimplemented_device("psp2.mmio", PSP2_MMIO_BASE, PSP2_MMIO_SIZE);
 
     psp2_add_secmon(sysmem);
+    psp2_add_vfpint(pic);
     psp2_add_io(sysmem, pic, syscon_nvs_path, syscon_input, syscon_touch,
                 psp2_dtype == 0x0101, !psp2_pch1000);
     psp2_add_udcs(sysmem, pic);

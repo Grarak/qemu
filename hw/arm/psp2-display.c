@@ -103,7 +103,7 @@ static uint64_t psp2_dsi_read(void *opaque, hwaddr addr, unsigned size)
     case 0x050: return d->status;
     case 0x054: return d->mask;
     case 0x410: return 1u << 20;            /* LP transmitter ready */
-    case 0x414: return 0;                   /* HS sequence done, no errors */
+    case 0x414: return d->regs[addr / 4];   /* sequencer completion/error status */
     default:    return d->regs[addr / 4];
     }
 }
@@ -131,8 +131,23 @@ static void psp2_dsi_write(void *opaque, hwaddr addr, uint64_t value, unsigned s
         d->mask = value;
         psp2_dsi_update_irq(d);
         return;
-    case 0x500: case 0x508: case 0x50c: case 0x510: case 0x514: case 0x518: case 0x51c:
-        return;                             /* sequencer FIFOs and kicks */
+    case 0x500:
+        d->regs[addr / 4] = value;
+        return;
+    case 0x508:
+        d->regs[addr / 4] = value;
+        d->regs[0x414 / 4] |= 1u << 24;     /* HS packet sequence sent */
+        return;
+    case 0x510:
+        d->regs[addr / 4] = value;
+        d->regs[0x414 / 4] |= 1;            /* LP command completed */
+        return;
+    case 0x50c:
+        d->regs[0x414 / 4] &= ~(uint32_t)value;
+        return;
+    case 0x514: case 0x518: case 0x51c:
+        d->regs[addr / 4] = value;
+        return;
     default:
         d->regs[addr / 4] = value;
         return;

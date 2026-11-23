@@ -268,9 +268,11 @@ static void psp2_cp_add_sdio_card(Psp2CpState *s, DeviceState *host,
 {
     DeviceState *card = qdev_new(TYPE_PSP2_DEBUG_SDIO_CARD);
     MemoryRegion *function = sysbus_mmio_get_region(SYS_BUS_DEVICE(controller), 1);
+    MemoryRegion *fifo = sysbus_mmio_get_region(SYS_BUS_DEVICE(controller), 2);
 
     object_property_set_link(OBJECT(card), "function", OBJECT(function),
                              &error_abort);
+    object_property_set_link(OBJECT(card), "fifo", OBJECT(fifo), &error_abort);
     qdev_realize_and_unref(card, qdev_get_child_bus(host, "sd-bus"), &error_fatal);
     qdev_connect_gpio_out_named(controller, "card-irq", 0,
                                 qdev_get_gpio_in_named(card, "function-irq", 0));

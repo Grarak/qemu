@@ -563,15 +563,17 @@ static void psp2_gpio_update_irq(Psp2Gpio *g)
     }
 }
 
-/* An input pin event: latch it in gate `gate` and raise its interrupt if unmasked. */
-static void psp2_gpio_input_event(Psp2Gpio *g, int port, int gate, bool level)
+/* A physical input edge is visible to every interrupt-routing gate. */
+static void psp2_gpio_input_event_all_gates(Psp2Gpio *g, int port, bool level)
 {
     if (level) {
         g->in |= 1u << port;
     } else {
         g->in &= ~(1u << port);
     }
-    g->status[gate] |= 1u << port;
+    for (int gate = 0; gate < PSP2_GPIO_GATES; gate++) {
+        g->status[gate] |= 1u << port;
+    }
     psp2_gpio_update_irq(g);
 }
 
@@ -1273,7 +1275,7 @@ static void psp2_syscon_transact(Psp2Syscon *sc)
     for (i = 0; i < (5 + n + 1) / 2; i++) {
         psp2_spi_push_rx(spi, rsp[2 * i] | (rsp[2 * i + 1] << 8));
     }
-    psp2_gpio_input_event(sc->gpio, PSP2_GPIO_SYSCON_IN, 0, true);
+    psp2_gpio_input_event_all_gates(sc->gpio, PSP2_GPIO_SYSCON_IN, true);
 }
 
 static void psp2_syscon_gpio_changed(Psp2Gpio *g, uint32_t old, uint32_t new)

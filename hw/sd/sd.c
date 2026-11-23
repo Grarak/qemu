@@ -3648,7 +3648,8 @@ static void robin_wlan_hs_event_locked(Psp2RobinState *s)
     memset(event, 0, 8);
     stw_le_p(event, 8);
     stw_le_p(event + 2, ROBIN_PKT_EVENT);
-    stl_le_p(event + 4, 0x47); /* host-sleep activation requested */
+    /* SceWlanBt treats power-save sleep as host-sleep completion. */
+    stl_le_p(event + 4, 0x0b);
     robin_upload_locked(s, ROBIN_WLAN_FUNC, 8);
 }
 
@@ -4825,12 +4826,13 @@ static void robin_class_init(ObjectClass *klass, const void *data)
 #define DSDIO_FN_CIS_OCR        0x496       /* TPLFE_OCR of function 1 */
 #define DSDIO_FN_SIZE           0x10000
 #define DSDIO_R5_FUNCTION       (1 << 9)
-
 typedef struct Psp2DebugSdioCardState {
     SDState parent_obj;
 
     MemoryRegion *function;
+    MemoryRegion *fifo;
     AddressSpace as;
+    AddressSpace fifo_as;
     qemu_irq sdio_irq;
     bool function_irq;
 
@@ -4845,6 +4847,7 @@ typedef struct Psp2DebugSdioCardState {
     uint32_t xfer_remaining;
     bool xfer_increment;
     bool xfer_write;
+
 } Psp2DebugSdioCardState;
 
 OBJECT_DECLARE_SIMPLE_TYPE(Psp2DebugSdioCardState, PSP2_DEBUG_SDIO_CARD)
@@ -5049,6 +5052,9 @@ static size_t dsdio_card_write_data(SDState *sd, const void *buf, size_t len)
     if (s->xfer_func == 1 && s->xfer_increment) {
         address_space_write(&s->as, s->xfer_addr, MEMTXATTRS_UNSPECIFIED, data, n);
         s->xfer_addr += n;
+    } else if (s->xfer_func == 1) {
+        address_space_write(&s->fifo_as, s->xfer_addr,
+                            MEMTXATTRS_UNSPECIFIED, data, n);
     } else {
         for (i = 0; i < n; i++) {
             dsdio_card_write_reg(s, s->xfer_func, s->xfer_addr, data[i]);
@@ -5073,6 +5079,9 @@ static size_t dsdio_card_read_data(SDState *sd, void *buf, size_t len)
     if (s->xfer_func == 1 && s->xfer_increment) {
         address_space_read(&s->as, s->xfer_addr, MEMTXATTRS_UNSPECIFIED, data, n);
         s->xfer_addr += n;
+    } else if (s->xfer_func == 1) {
+        address_space_read(&s->fifo_as, s->xfer_addr,
+                           MEMTXATTRS_UNSPECIFIED, data, n);
     } else {
         for (i = 0; i < n; i++) {
             data[i] = dsdio_card_read_reg(s, s->xfer_func, s->xfer_addr);
@@ -5128,7 +5137,12 @@ static void dsdio_card_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "psp2-debug-sdio-card: no function region linked");
         return;
     }
+    if (!s->fifo) {
+        error_setg(errp, "psp2-debug-sdio-card: no FIFO region linked");
+        return;
+    }
     address_space_init(&s->as, s->function, "psp2-debug-sdio-card");
+    address_space_init(&s->fifo_as, s->fifo, "psp2-debug-sdio-card-fifo");
 }
 
 static void dsdio_card_instance_init(Object *obj)
@@ -5162,6 +5176,8 @@ static const VMStateDescription vmstate_dsdio_card = {
 
 static const Property dsdio_card_properties[] = {
     DEFINE_PROP_LINK("function", Psp2DebugSdioCardState, function,
+                     TYPE_MEMORY_REGION, MemoryRegion *),
+    DEFINE_PROP_LINK("fifo", Psp2DebugSdioCardState, fifo,
                      TYPE_MEMORY_REGION, MemoryRegion *),
 };
 

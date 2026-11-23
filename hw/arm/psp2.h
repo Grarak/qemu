@@ -81,6 +81,8 @@ bool psp2_gpu_in_reset(void);
 /* Legacy direct-NSKBL fallback: an SMC trampoline into the C stand-in device.
  * Full SKBL installs and owns its own MVBAR table. */
 void psp2_add_secmon(MemoryRegion *sysmem);
+/* Four per-CPU VFP/NEON exception capture banks, GIC INTIDs 36..39. */
+void psp2_add_vfpint(qemu_irq *pic);
 /* Long-range and word timers; unit 5 of the long-range block is the system time. */
 void psp2_add_timers(MemoryRegion *sysmem, qemu_irq *pic);
 /*

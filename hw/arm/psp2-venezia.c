@@ -85,6 +85,20 @@ OBJECT_DECLARE_SIMPLE_TYPE(Psp2VeneziaState, PSP2_VENEZIA)
 #define VNZ_INTERNAL_SIZE   0x00200000
 
 /*
+ * The two first-fit heaps are protected by read-to-acquire hardware
+ * semaphores.  The allocator at 0x00805474 disables interrupts, reads
+ * 0x004FD024 + heap * 4 until it gets zero, performs the allocation, then
+ * releases with a 32-bit store of zero.  These are not ordinary RAM words:
+ * the successful zero read atomically makes subsequent readers see busy.
+ */
+#define VNZ_HEAP_SEMAPHORE_BASE   0x004FD024
+#define VNZ_HEAP_SEMAPHORE_COUNT  2
+
+/* Cache maintenance is coherent in QEMU; hardware clears the command busy bits. */
+#define VNZ_CACHE_COMMAND_REG     0x004F0004
+#define VNZ_CACHE_BUSY_MASK       0x7
+
+/*
  * Per-MPE register block inside that window, 0x20 apart per core, with a second
  * bank 0x800 higher that is only ever initialised. Each core's init (0x00802048)
  * writes its own +0x00 = 0, +0x08 = 0xff, +0x10 = 0.
@@ -140,7 +154,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(Psp2VeneziaState, PSP2_VENEZIA)
 #define VNZ_OPT             0x03FD0371
 
 #define VNZ_MAX_CORES       8
-/* Rounds, of one instruction per core, between checks for reset and stop. */
+/*
+ * Deterministic, equal-average slice jitter models independently clocked MPEs
+ * without preserving an impossible instruction-for-instruction phase lock.
+ */
+#define VNZ_CORE_SLICE_MIN  16
+#define VNZ_CORE_SLICE_MASK 31
+/* Rounds, of one slice per core, between checks for reset and stop. */
 #define VNZ_QUANTUM         4096
 
 typedef struct Psp2VeneziaCore {
@@ -165,6 +185,7 @@ struct Psp2VeneziaState {
     uint8_t *internal_ptr;
     uint8_t *local_ptr;         /* host RAM behind VNZ_LOCAL_PA, found on first use */
     bool local_looked;
+    uint8_t heap_semaphore_held;
 
 
     Psp2VeneziaCore cores[VNZ_MAX_CORES];
@@ -221,145 +242,23 @@ static uint8_t *venezia_direct(Psp2VeneziaState *s, uint32_t addr, unsigned size
     return NULL;
 }
 
-/*
- * PSP2_VNZ_PCWATCH=lo:hi[:n] logs every instruction fetch an MPE makes inside
- * that address range, which is how you tell whether a routine is reached at
- * all - fetches come through venezia_read(), so a fetch is proof of execution.
- * With the optional third field, the first hit also arms an n-instruction
- * trace of that same core, which gives the whole path out of a point in one
- * run instead of hopping function by function.
- */
-extern int mep_trace_budget;
-extern int mep_trace_core;
-
-/*
- * Whether any of the PSP2_VNZ_*WATCH hooks below is enabled at all, settled at
- * realize: every MPE memory access asks, and a call per access to check the
- * environment cost as much as the access itself.
- */
-static bool venezia_watch;
-
-static inline bool venezia_watching(void)
-{
-    return venezia_watch;
-}
-
-static void venezia_pcwatch(Psp2VeneziaCore *c, uint32_t addr)
-{
-    static uint32_t lo, hi;
-    static int on = -1, trace_insns, armed;
-    static unsigned long n;
-
-    if (on < 0) {
-        const char *e = getenv("PSP2_VNZ_PCWATCH");
-        on = 0;
-        if (e && sscanf(e, "%x:%x:%d", &lo, &hi, &trace_insns) >= 2) {
-            on = 1;
-        }
-    }
-    if (!on || addr < lo || addr > hi) {
-        return;
-    }
-    if (trace_insns && !armed) {
-        armed = 1;
-        __atomic_store_n(&mep_trace_core, (int)c->index, __ATOMIC_RELEASE);
-        __atomic_store_n(&mep_trace_budget, trace_insns, __ATOMIC_RELEASE);
-    }
-    if (n < 100) {
-        n++;
-        fprintf(stderr, "PCW mpe%u %08x\n", c->index, addr);
-    }
-}
-
-/*
- * PSP2_VNZ_REGWATCH=<pc> prints the general registers each time a core fetches
- * that address. Register values are what settle questions an address trace
- * leaves ambiguous - which task id a create returned, which entry it was for -
- * and guessing at them from surrounding stores has been unreliable here.
- */
-static void venezia_regwatch(Psp2VeneziaCore *c, uint32_t addr)
-{
-    static uint32_t want;
-    static int on = -1;
-    static unsigned long n;
-
-    /*
-     * Eight core threads race through this. Publish `want` *before* `on`, with
-     * release/acquire, or a core can observe the watch as enabled while still
-     * seeing a stale target and silently match nothing - which is exactly the
-     * false negative this produced at 0x008026d4.
-     */
-    if (__atomic_load_n(&on, __ATOMIC_ACQUIRE) < 0) {
-        const char *e = getenv("PSP2_VNZ_REGWATCH");
-        uint32_t w = 0;
-        int v = (e && sscanf(e, "%x", &w) == 1) ? 1 : 0;
-
-        want = w;
-        __atomic_store_n(&on, v, __ATOMIC_RELEASE);
-    }
-    if (__atomic_load_n(&on, __ATOMIC_ACQUIRE) <= 0 || addr != want) {
-        return;
-    }
-    if (__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 4000) {
-        return;
-    }
-    /*
-     * One fprintf, not seventeen: eight core threads printing a field at a
-     * time interleave into unreadable soup, and a corrupted register dump is
-     * worse than none.
-     */
-    {
-        char line[320];
-        int len = snprintf(line, sizeof(line), "REGS mpe%u @%08x",
-                           c->index, addr);
-        for (unsigned i = 0; i < 16 && len < (int)sizeof(line); i++) {
-            len += snprintf(line + len, sizeof(line) - len, " r%u=%08x",
-                            i, c->cpu.gpr.r[i]);
-        }
-        fprintf(stderr, "%s\n", line);
-    }
-}
-
-/*
- * PSP2_VNZ_MEMWATCH=lo:hi logs every MPE data access in that range **with the
- * value**, reads included - the read value is captured after the load, not
- * guessed. Instruction fetches in range are filtered out by comparing against
- * the PC.
- */
-static void venezia_memwatch(Psp2VeneziaCore *c, const char *op,
-                             uint32_t addr, uint64_t val)
-{
-    static uint32_t lo, hi;
-    static int on = -1;
-    static unsigned long n;
-
-    if (on < 0) {
-        const char *e = getenv("PSP2_VNZ_MEMWATCH");
-        on = 0;
-        if (e && sscanf(e, "%x:%x", &lo, &hi) == 2) {
-            on = 1;
-        }
-    }
-    if (!on || addr < lo || addr > hi || n >= 20000) {
-        return;
-    }
-    if (op[0] == 'r' && addr + 16 >= c->cpu.control.pc
-        && addr <= c->cpu.control.pc + 16) {
-        return;
-    }
-    n++;
-    fprintf(stderr, "MEM mpe%u %s %08x = %08x (pc %08x)\n",
-            c->index, op, addr, (unsigned)val, c->cpu.control.pc);
-}
-
 static uint64_t venezia_read(void *opaque, uint32_t addr, unsigned size)
 {
-    Psp2VeneziaState *s = ((Psp2VeneziaCore *)opaque)->s;
+    Psp2VeneziaCore *c = opaque;
+    Psp2VeneziaState *s = c->s;
     uint8_t *host = venezia_direct(s, addr, size);
     uint64_t val;
 
-    venezia_pcwatch((Psp2VeneziaCore *)opaque, addr);
-    venezia_regwatch((Psp2VeneziaCore *)opaque, addr);
+    if (size == 4 && addr >= VNZ_HEAP_SEMAPHORE_BASE &&
+        addr < VNZ_HEAP_SEMAPHORE_BASE + VNZ_HEAP_SEMAPHORE_COUNT * 4 &&
+        !(addr & 3)) {
+        unsigned index = (addr - VNZ_HEAP_SEMAPHORE_BASE) / 4;
+        uint8_t mask = 1u << index;
+
+        val = (s->heap_semaphore_held & mask) != 0;
+        s->heap_semaphore_held |= mask;
+        return val;
+    }
     if (host) {
         switch (size) {
         case 1:  val = ldub_p(host); break;
@@ -367,9 +266,6 @@ static uint64_t venezia_read(void *opaque, uint32_t addr, unsigned size)
         case 4:  val = (uint32_t)ldl_le_p(host); break;
         default: val = ldq_le_p(host); break;
         }
-        if (unlikely(venezia_watching())) {
-        venezia_memwatch((Psp2VeneziaCore *)opaque, "rd", addr, val);
-    }
         return val;
     }
 
@@ -384,7 +280,6 @@ static uint64_t venezia_read(void *opaque, uint32_t addr, unsigned size)
      * venezia_direct(), so a watch placed only on that fast path would see
      * writes but no reads. Log here too.
      */
-    venezia_memwatch((Psp2VeneziaCore *)opaque, "rd", addr, val);
     return val;
 }
 
@@ -424,10 +319,25 @@ static void venezia_mpereg_write(Psp2VeneziaCore *c, uint32_t addr, uint64_t val
 
 static void venezia_write(void *opaque, uint32_t addr, unsigned size, uint64_t value)
 {
-    Psp2VeneziaState *s = ((Psp2VeneziaCore *)opaque)->s;
+    Psp2VeneziaCore *c = opaque;
+    Psp2VeneziaState *s = c->s;
     uint8_t *host = venezia_direct(s, addr, size);
 
-    venezia_memwatch((Psp2VeneziaCore *)opaque, "WR", addr, value);
+    if (size == 4 && addr == VNZ_CACHE_COMMAND_REG) {
+        value &= ~VNZ_CACHE_BUSY_MASK;
+    }
+    if (size == 4 && addr >= VNZ_HEAP_SEMAPHORE_BASE &&
+        addr < VNZ_HEAP_SEMAPHORE_BASE + VNZ_HEAP_SEMAPHORE_COUNT * 4 &&
+        !(addr & 3)) {
+        unsigned index = (addr - VNZ_HEAP_SEMAPHORE_BASE) / 4;
+        uint8_t mask = 1u << index;
+
+        if (value) {
+            s->heap_semaphore_held |= mask;
+        } else {
+            s->heap_semaphore_held &= ~mask;
+        }
+    }
     if (host) {
         switch (size) {
         case 1:  stb_p(host, value); break;
@@ -437,7 +347,7 @@ static void venezia_write(void *opaque, uint32_t addr, unsigned size, uint64_t v
         }
         if (addr >= VNZ_MPEREG_BASE &&
             addr < VNZ_MPEREG_BASE + VNZ_MAX_CORES * VNZ_MPEREG_STRIDE) {
-            venezia_mpereg_write((Psp2VeneziaCore *)opaque, addr, value);
+            venezia_mpereg_write(c, addr, value);
         }
         return;
     }
@@ -554,11 +464,15 @@ static void *psp2_venezia_thread(void *opaque)
             bool awake = false;
 
             for (unsigned i = 0; i < VNZ_MAX_CORES; i++) {
-                MepCpu *cpu = &s->cores[i].cpu;
+                Psp2VeneziaCore *core = &s->cores[i];
+                MepCpu *cpu = &core->cpu;
 
                 if (cpu->state != MEP_RESET && cpu->state != MEP_HALTED) {
-                    mep_step(cpu);  /* a sleeping core only checks for an interrupt */
-                    awake |= cpu->state == MEP_RUNNING;
+                    unsigned slice = VNZ_CORE_SLICE_MIN +
+                        ((round * 13 + i * 7) & VNZ_CORE_SLICE_MASK);
+
+                    /* A sleeping core only checks for an interrupt. */
+                    awake |= mep_run(cpu, slice) != 0;
                 }
             }
             if (!awake) {
@@ -694,6 +608,9 @@ void psp2_venezia_set_reset(DeviceState *dev, bool assert_reset)
         s->held_in_reset = true;
         qemu_mutex_unlock(&s->mutex);
         psp2_venezia_wait_parked(s);
+        qemu_mutex_lock(&s->mutex);
+        s->heap_semaphore_held = 0;
+        qemu_mutex_unlock(&s->mutex);
         return;
     }
     /*
@@ -809,13 +726,14 @@ static const VMStateDescription vmstate_psp2_venezia_core = {
  */
 static const VMStateDescription vmstate_psp2_venezia = {
     .name = TYPE_PSP2_VENEZIA,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .pre_save = psp2_venezia_pre_save,
     .pre_load = psp2_venezia_pre_load,
     .post_load = psp2_venezia_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_BOOL(held_in_reset, Psp2VeneziaState),
+        VMSTATE_UINT8_V(heap_semaphore_held, Psp2VeneziaState, 2),
         VMSTATE_STRUCT_ARRAY(cores, Psp2VeneziaState, VNZ_MAX_CORES, 1,
                              vmstate_psp2_venezia_core, Psp2VeneziaCore),
         VMSTATE_END_OF_LIST()

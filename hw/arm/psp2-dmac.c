@@ -49,6 +49,7 @@
  *   DMAC2 0xE5000000 IRQ 0x74/0x75   DMAC3 0xE5010000 IRQ 0x76/0x77  (CDRAM copies)
  *   DMAC4 0xE0400000 IRQ 0x78..0x7B  (16 channels, one interrupt per group of four)
  *   DMAC5 0xE0410000 IRQ 0x7C/0x7D   (crypto, hashing, RNG; key ring at 0xE04E0000)
+ *   DMAC6 0xE50C0000 IRQ 0x7E/0x7F   (development units; debug SDIO DMA)
  *
  * Channel registers, 0x80 bytes each: +0x00 src, +0x04 dst (or key ring slot when the command
  * has KEYRING_DST), +0x08 len, +0x0c command, +0x10 source key ring slot, +0x14 IV or SHA
@@ -783,6 +784,7 @@ static void psp2_dmac_run_chain(Psp2DmacChan *c, uint32_t ref)
 static uint64_t psp2_dmac_read(void *opaque, hwaddr addr, unsigned size)
 {
     Psp2Dmac *d = opaque;
+    uint64_t value = 0;
 
     if (addr < (hwaddr)d->nchan * PSP2_DMAC_CH_SIZE) {
         Psp2DmacChan *c = &d->ch[addr / PSP2_DMAC_CH_SIZE];
@@ -790,19 +792,23 @@ static uint64_t psp2_dmac_read(void *opaque, hwaddr addr, unsigned size)
 
         switch (off) {
         case 0x24:
-            return c->regs[0x24 / 4] | (c->busy ? PSP2_DMAC_STAT_BUSY : 0);
+            value = c->regs[0x24 / 4] | (c->busy ? PSP2_DMAC_STAT_BUSY : 0);
+            break;
         case 0x28:
-            return c->intr_status;
+            value = c->intr_status;
+            break;
         case 0x3c:
             if (d->crypto) {
-                uint32_t v;
-                qemu_guest_getrandom_nofail(&v, sizeof(v));
-                return v;
+                qemu_guest_getrandom_nofail(&value, sizeof(uint32_t));
+            } else {
+                value = 0;
             }
-            return 0;
+            break;
         default:
-            return c->regs[off / 4];
+            value = c->regs[off / 4];
+            break;
         }
+        return value;
     }
     if (d->nchan == 16 && addr >= 0x900 && addr < 0x920 &&
         ((addr - 0x900) & 7) == 0) {
@@ -814,6 +820,7 @@ static uint64_t psp2_dmac_read(void *opaque, hwaddr addr, unsigned size)
 static void psp2_dmac_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
 {
     Psp2Dmac *d = opaque;
+
 
     if (addr < (hwaddr)d->nchan * PSP2_DMAC_CH_SIZE) {
         Psp2DmacChan *c = &d->ch[addr / PSP2_DMAC_CH_SIZE];
@@ -1020,5 +1027,6 @@ void psp2_add_dmacs(MemoryRegion *sysmem, qemu_irq *pic)
     psp2_add_dmac(sysmem, "psp2.dmac3", 3, 0xE5010000, pic, 0x76, 2, 1, false);
     psp2_add_dmac(sysmem, "psp2.dmac4", 4, 0xE0400000, pic, 0x78, 16, 4, false);
     psp2_add_dmac(sysmem, "psp2.dmac5", 5, 0xE0410000, pic, 0x7c, 2, 1, true);
+    psp2_add_dmac(sysmem, "psp2.dmac6", 6, 0xE50C0000, pic, 0x7e, 2, 1, false);
     psp2_add_dmac5_keyring(sysmem);
 }
