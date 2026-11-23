@@ -1,0 +1,1973 @@
+/*
+ * Vita SGX software 3D back end: the ISP, the TSP's iterators and texture issues, and the
+ * PBE, per 32x32-sample tile.
+ *
+ * The ISP rasterises each tile's primitives into a depth, stencil and tag buffer: opaque
+ * objects only update depth, stencil and the tag of the object visible at each sample, and
+ * the tags are shaded when the tile ends, or before a translucent or punch-through object
+ * needs what is under it (the hardware's deferred shading). Shading a pixel quad runs the
+ * object's pixel PDS programs, whose DOUTI and DOUTT issues this file iterates and samples
+ * into the primary attributes, and the pixel program itself as real USSE threads on the
+ * tile's core and the partition's pipe (psp2-sgx-usse.c). The output registers of a pixel
+ * instance are its samples' entries in the tile's output buffer: o0 holds the colour
+ * already there when the program starts, and what the program leaves there is the new one.
+ * A tile ends with the pixel event program once per partition; the PBE packet its EMITPIX
+ * leaves stores that partition of the output buffer to memory.
+ *
+ * The scene still comes from the retained draws (SgxScene): the parameter buffer the TA
+ * writes is not read yet.
+ *
+ * Unknowns are marked "Open" with the reading implemented.
+ */
+#include "qemu/osdep.h"
+#include <math.h>
+#include "qapi/error.h"
+#include "qemu/error-report.h"
+#include "qemu/log.h"
+#include "qemu/bswap.h"
+#include "psp2-sgx-internal.h"
+#include "psp2-sgx-tex.h"
+#include "psp2-sgx-isp.h"
+#include "psp2-frame-stream.h"
+
+#define ISP_TILE            32                      /* samples on a side */
+#define ISP_TILE_SAMPLES    (ISP_TILE * ISP_TILE)
+#define ISP_OWORDS          4                       /* output buffer words of a sample */
+#define ISP_TAG_NONE        0
+#define ISP_TAG_PRIM        1                       /* tag n + ISP_TAG_PRIM is prim n */
+#define ISP_DRAW_BG         UINT32_MAX
+#define ISP_STEPS           (1u << 20)              /* instructions a pixel thread may run */
+#define ISP_PARTITIONS      8                       /* output partitions of a tile */
+/*
+ * The TA's guard band: 16.4 positions
+ * biased by 1024 pixels. Open: whether a multisampled render's band counts samples.
+ */
+#define ISP_GUARD_MIN       (-1024.0)
+#define ISP_GUARD_MAX       (3072.0 - 1.0 / 16)
+
+#define ZLS_FORCEZLOAD      0x00000002
+#define ZLS_FORCEZSTORE     0x00000004
+#define ZLS_LOADTILED       0x00001000
+#define ZLS_SLOADEN         0x00002000
+#define ZLS_ZLOADEN         0x00004000
+#define ZLS_STORETILED      0x00010000
+#define ZLS_SSTOREEN        0x00020000
+#define ZLS_ZSTOREEN        0x00040000
+#define RGN_EMPTY           0x00000400
+#define RGN_ZLOADENABLE     0x20000000
+#define RGN_ZSTOREENABLE    0x40000000
+
+/* The PBE sideband's TILERELATIVE and SCALE_AA. */
+#define PBESB_SCALE_AA      0x1
+#define PBESB_TILERELATIVE  0x4
+
+typedef struct IspVertex {
+    int64_t x, y;                       /* device position in 1/16 pixel */
+    float z;                            /* device depth */
+    float rhw;                          /* 1 / clip w */
+    float out[SGX_VERTEX_VARYINGS];     /* the output words from o4 on */
+} IspVertex;
+
+typedef struct IspPrim {
+    uint32_t v[3];
+    uint32_t draw;                      /* retained draw, or ISP_DRAW_BG */
+    bool back;                          /* counter-clockwise: the back words apply */
+    unsigned edges;                     /* 3, or 4 for the background's parallelogram */
+    SgxIspEdge edge[4];
+    double area;                        /* E_01(v2) of v[] as given, in 1/256 px^2 */
+    double zx, zy, zc;                  /* device depth over 1/16-pixel positions */
+    int64_t x0, y0, x1, y1;             /* bounding box, 1/16 pixel */
+} IspPrim;
+
+typedef struct IspDraw {
+    const uint32_t *state;              /* SGX_DRAW_STATE words */
+    SgxVertexLayout layout;
+    bool layout_ok;
+} IspDraw;
+
+typedef struct IspQuad {
+    uint32_t prim;
+    unsigned px, py;                    /* tile-relative pixel of the top-left pixel */
+    unsigned core, sideband;
+    double b[4][3];                     /* each pixel's barycentrics at its iteration point */
+    double x[4], y[4];                  /* the iteration point, in pixels */
+    bool valid[4];                      /* the object covers some sample of the pixel */
+    SgxThread *t[4];
+    bool emitted;
+} IspQuad;
+
+typedef struct Isp {
+    Psp2Sgx *s;
+    SgxTaContext ta;
+    SgxScene *scene;
+    SgxRegionLayout l;
+    uint32_t regions[SGX_NCORES];
+    unsigned sx, sy;                    /* samples per pixel along x and y */
+    uint8_t sample_pos[4][2];           /* each sample's position in its pixel, 1/16 */
+    uint8_t iter_pos[2];
+    IspDraw *draws;
+    IspDraw bg_draw;
+    uint32_t bg_state[SGX_DRAW_STATE];
+    GArray *vertices, *prims;
+    unsigned tiles_x, tiles_y;
+    uint32_t *bin_start, *bin;
+    bool bg_tag;
+    uint32_t bg_prim;
+    float bg_depth;
+    uint8_t bg_stencil;
+    uint32_t zls;
+    /* the tile */
+    unsigned tx, ty, owner;
+    float depth[ISP_TILE_SAMPLES];
+    uint8_t stencil[ISP_TILE_SAMPLES];
+    uint32_t tag[ISP_TILE_SAMPLES];
+    uint32_t o[ISP_TILE_SAMPLES][ISP_OWORDS];
+    bool pending;                       /* some tag waits to be shaded */
+    /* the secondary PDS program each core's pipes last ran for the pixel data master */
+    uint64_t secondary[SGX_NCORES][SGX_NPIPES];
+    IspQuad *quad;
+    /* statistics */
+    uint64_t quads, instances, failed_quads, steps;
+    uint64_t invalid_writes;            /* invalid instances whose writes changed a pixel */
+} Isp;
+
+/* Diagnostics: say what went wrong the first few times, not for every pixel. */
+static void G_GNUC_PRINTF(2, 3) isp_warn(Isp *isp, const char *fmt, ...)
+{
+    static unsigned reported;
+    va_list ap;
+
+    if (reported >= 64) {
+        return;
+    }
+    reported++;
+    va_start(ap, fmt);
+    fprintf(stderr, "psp2.sgx: software ISP: ");
+    vfprintf(stderr, fmt, ap);
+    fprintf(stderr, "\n");
+    va_end(ap);
+}
+
+bool psp2_sgx_vulkan;
+
+bool sgx_isp_soft(void)
+{
+    return !psp2_sgx_vulkan;
+}
+
+/* Lets due timers and USSE work run between tiles, in the TA's context and the EDM's MMU. */
+static void isp_service(Isp *isp)
+{
+    Psp2Sgx *s = isp->s;
+
+    s->isp_executing = false;
+    sgx_isp_service(s, &isp->ta);
+    sgx_isp_tlb_flush(s);
+    s->isp_executing = true;
+}
+
+static bool isp_write(Psp2Sgx *s, uint32_t va, const uint8_t *data, unsigned length,
+                      const char *what)
+{
+    while (length) {
+        const unsigned count = MIN(length, 4096 - (va & 4095));
+        hwaddr pa;
+
+        if (!sgx_xlate(s, va, &pa, what)) {
+            return false;
+        }
+        sgx_phys_write(pa, data, count, SGX_SLC_PIXEL);
+        va += count;
+        data += count;
+        length -= count;
+    }
+    return true;
+}
+
+static const IspDraw *isp_draw(const Isp *isp, uint32_t draw)
+{
+    return draw == ISP_DRAW_BG ? &isp->bg_draw : &isp->draws[draw];
+}
+
+static IspVertex *isp_vertex(const Isp *isp, uint32_t n)
+{
+    return &g_array_index(isp->vertices, IspVertex, n);
+}
+
+static IspPrim *isp_prim(const Isp *isp, uint32_t n)
+{
+    return &g_array_index(isp->prims, IspPrim, n);
+}
+
+/* ------------------------------------------------------------------ *
+ * Primitive setup
+ * ------------------------------------------------------------------ */
+
+typedef struct IspClipVertex {
+    double c[4];                        /* clip x, y, z, w */
+    float out[SGX_VERTEX_VARYINGS];
+} IspClipVertex;
+
+/* A triangle or the background's parallelogram of vertices already in isp->vertices. */
+static void isp_add_prim(Isp *isp, uint32_t draw, const uint32_t v[3], bool rect, bool cull,
+                         unsigned cull_mode)
+{
+    IspPrim p = { .v = { v[0], v[1], v[2] }, .draw = draw };
+    const IspVertex *a = isp_vertex(isp, v[0]), *b = isp_vertex(isp, v[1]);
+    const IspVertex *c = isp_vertex(isp, v[2]);
+    const int64_t area = (b->x - a->x) * (c->y - a->y) - (c->x - a->x) * (b->y - a->y);
+    const IspVertex *order[4];
+    IspVertex d;
+
+    if (!area) {
+        return;
+    }
+    /*
+     * Culling and facing follow the winding on the screen, x right and y down, where a
+     * positive area is clockwise: MTECTRL CULLMODE 1 (gxm's SCE_GXM_CULL_CW) culls it, 2 a
+     * counterclockwise one. The shell's 64x64 composites submit a strip whose first
+     * triangle is (0,0) (0,64) (64,0), area -4096, under CULLMODE 1, and must be drawn.
+     * (which gives the positions with Y negated). The back
+     * words are taken for the culled sense of CULL_CW, clockwise.
+     * Open: which winding selects the ISP's back-face words.
+     */
+    if (cull && ((cull_mode == 1 && area > 0) || (cull_mode == 2 && area < 0))) {
+        return;
+    }
+    p.back = area > 0;
+    p.area = area;
+    order[0] = a;
+    order[1] = area > 0 ? b : c;
+    order[2] = area > 0 ? c : b;
+    if (rect) {
+        /* The fourth corner completes the parallelogram: v1 + v2 - v0. */
+        d = *a;
+        d.x = b->x + c->x - a->x;
+        d.y = b->y + c->y - a->y;
+        /* a, b, d, c in the same winding as a, b, c. */
+        const IspVertex *ring[4] = { a, area > 0 ? b : c, &d, area > 0 ? c : b };
+
+        for (unsigned e = 0; e < 4; e++) {
+            sgx_isp_edge(&p.edge[e], ring[e]->x, ring[e]->y, ring[(e + 1) % 4]->x,
+                         ring[(e + 1) % 4]->y);
+        }
+        p.edges = 4;
+        p.x0 = MIN(MIN(a->x, b->x), MIN(c->x, d.x));
+        p.x1 = MAX(MAX(a->x, b->x), MAX(c->x, d.x));
+        p.y0 = MIN(MIN(a->y, b->y), MIN(c->y, d.y));
+        p.y1 = MAX(MAX(a->y, b->y), MAX(c->y, d.y));
+    } else {
+        for (unsigned e = 0; e < 3; e++) {
+            sgx_isp_edge(&p.edge[e], order[e]->x, order[e]->y, order[(e + 1) % 3]->x,
+                         order[(e + 1) % 3]->y);
+        }
+        p.edges = 3;
+        p.x0 = MIN(MIN(a->x, b->x), c->x);
+        p.x1 = MAX(MAX(a->x, b->x), c->x);
+        p.y0 = MIN(MIN(a->y, b->y), c->y);
+        p.y1 = MAX(MAX(a->y, b->y), c->y);
+    }
+    /*
+     * Depth is a plane over the snapped positions, evaluated per sample in double
+     * precision and rounded to a float. Open: the ISP's depth precision.
+     */
+    {
+        const IspVertex *w[3] = { a, b, c };
+        double zx = 0, zy = 0;
+
+        for (unsigned k = 0; k < 3; k++) {
+            const IspVertex *e0 = w[(k + 1) % 3], *e1 = w[(k + 2) % 3];
+
+            zx += w[k]->z * -(double)(e1->y - e0->y) / area;
+            zy += w[k]->z * (double)(e1->x - e0->x) / area;
+        }
+        p.zx = zx;
+        p.zy = zy;
+        p.zc = a->z - zx * a->x - zy * a->y;
+    }
+    g_array_append_val(isp->prims, p);
+}
+
+/* Sutherland-Hodgman against plane . (x, y, z, w) + plane[4] >= 0. */
+static unsigned isp_clip_plane(const IspClipVertex *in, unsigned count, IspClipVertex *out,
+                               const double plane[5])
+{
+    unsigned n = 0;
+
+    for (unsigned k = 0; k < count; k++) {
+        const IspClipVertex *a = &in[k], *b = &in[(k + 1) % count];
+        const double da = plane[0] * a->c[0] + plane[1] * a->c[1] + plane[2] * a->c[2] +
+                          plane[3] * a->c[3] + plane[4];
+        const double db = plane[0] * b->c[0] + plane[1] * b->c[1] + plane[2] * b->c[2] +
+                          plane[3] * b->c[3] + plane[4];
+
+        if (da >= 0) {
+            out[n++] = *a;
+        }
+        if ((da >= 0) != (db >= 0)) {
+            const double t = da / (da - db);
+            IspClipVertex *v = &out[n++];
+
+            for (unsigned c = 0; c < 4; c++) {
+                v->c[c] = a->c[c] + (b->c[c] - a->c[c]) * t;
+            }
+            for (unsigned w = 0; w < SGX_VERTEX_VARYINGS; w++) {
+                v->out[w] = a->out[w] + (b->out[w] - a->out[w]) * (float)t;
+            }
+        }
+    }
+    return n;
+}
+
+/*
+ * One triangle of a draw, in clip space: the TA clips it to -w <= z <= w (gxm's viewport
+ * transform takes depth = zOffset + zScale * z / w) and to its guard band, and the
+ * viewport transform snaps the positions to 16.4 fixed point.
+ * DevKit probe: the snap's rounding (nearest, ties to even, here).
+ */
+static void isp_triangle(Isp *isp, uint32_t draw, const IspClipVertex *tri, bool cull)
+{
+    const uint32_t *state = isp->draws[draw].state;
+    float vp[6], wclamp;
+    IspClipVertex a[16], b[16];
+    unsigned count = 3, planes = 6;
+    /* x_device = xoff + xscale * x / w in the guard band: xscale * x + (xoff - min) w >= 0. */
+    double plane[7][5] = {
+        { 0, 0, 1, 1, 0 },
+        { 0, 0, -1, 1, 0 },
+        { 0, 0, 0, 0, 0 },
+        { 0, 0, 0, 0, 0 },
+        { 0, 0, 0, 0, 0 },
+        { 0, 0, 0, 0, 0 },
+        { 0, 0, 0, 1, 0 },
+    };
+
+    memcpy(vp, state + 12, sizeof(vp));
+    plane[2][0] = vp[1];
+    plane[2][3] = vp[0] - ISP_GUARD_MIN;
+    plane[3][0] = -vp[1];
+    plane[3][3] = ISP_GUARD_MAX - vp[0];
+    plane[4][1] = vp[3];
+    plane[4][3] = vp[2] - ISP_GUARD_MIN;
+    plane[5][1] = -vp[3];
+    plane[5][3] = ISP_GUARD_MAX - vp[2];
+    /*
+     * MTECTRL WCLAMPEN (bit 15) with MTE_WCLAMP (state word 20): W below the clamp is
+     * clipped away (w - wclamp >= 0). Open: whether the MTE clamps such W instead.
+     */
+    memcpy(&wclamp, &state[20], sizeof(wclamp));
+    if ((state[21] & (1u << 15)) && isfinite(wclamp)) {
+        plane[6][4] = -(double)wclamp;
+        planes = 7;
+    }
+    memcpy(a, tri, 3 * sizeof(*tri));
+    for (unsigned p = 0; p < planes && count >= 3; p++) {
+        count = isp_clip_plane(a, count, b, plane[p]);
+        memcpy(a, b, count * sizeof(*a));
+    }
+    if (count < 3) {
+        return;
+    }
+    {
+        const uint32_t first = isp->vertices->len;
+
+        for (unsigned k = 0; k < count; k++) {
+            IspVertex v;
+            const double w = a[k].c[3];
+
+            if (!(w > 0)) {
+                g_array_set_size(isp->vertices, first);
+                return;
+            }
+            v.x = llrint(((double)vp[0] + (double)vp[1] * (a[k].c[0] / w)) * 16);
+            v.y = llrint(((double)vp[2] + (double)vp[3] * (a[k].c[1] / w)) * 16);
+            v.z = (float)((double)vp[4] + (double)vp[5] * (a[k].c[2] / w));
+            v.rhw = (float)(1 / w);
+            memcpy(v.out, a[k].out, sizeof(v.out));
+            g_array_append_val(isp->vertices, v);
+        }
+        for (unsigned k = 1; k + 1 < count; k++) {
+            const uint32_t v[3] = { first, first + k, first + k + 1 };
+
+            isp_add_prim(isp, draw, v, false, cull, state[21] & 3);
+        }
+    }
+}
+
+static void isp_clip_vertex(const SgxScene *scene, unsigned draw, unsigned n, IspClipVertex *v)
+{
+    const uint32_t *vertex = sgx_draw_vertex(scene, draw, n);
+
+    for (unsigned k = 0; k < 4; k++) {
+        float f;
+
+        memcpy(&f, &vertex[k], sizeof(f));
+        v->c[k] = f;
+    }
+    /* The vertex task's own output (sgx_usse_vertices): the viewport below is gxm's. */
+    memcpy(v->out, vertex + 4, sizeof(v->out));
+}
+
+/*
+ * Line and point lists: a line is the quad 'width' pixels across its minor axis,
+ * as OpenGL's non-antialiased lines are, and a point the square 'width' pixels on a side,
+ * each new corner keeping its source's W and outputs (as the host raster expands them).
+ * Open: which pixels the ISP's line and point objects cover at their edges.
+ */
+static void isp_expand(Isp *isp, unsigned draw, const IspClipVertex *a, const IspClipVertex *b,
+                       bool line, double width)
+{
+    const float *vp = (const float *)(isp->draws[draw].state + 12);
+    double ox[2] = { width / 2, width / 2 }, oy[2] = { width / 2, -width / 2 };
+    IspClipVertex corner[4];
+
+    if (line) {
+        const double dx = vp[1] * (b->c[0] / b->c[3] - a->c[0] / a->c[3]);
+        const double dy = vp[3] * (b->c[1] / b->c[3] - a->c[1] / a->c[3]);
+
+        if (fabs(dx) >= fabs(dy)) {
+            ox[0] = ox[1] = 0;
+            oy[1] = oy[0];
+        } else {
+            oy[0] = oy[1] = 0;
+        }
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        const IspClipVertex *p = line && k >= 2 ? b : a;
+        const double sign = k & 1 ? -1 : 1;
+
+        corner[k] = *p;
+        corner[k].c[0] += sign * ox[k / 2] / vp[1] * p->c[3];
+        corner[k].c[1] += sign * oy[k / 2] / vp[3] * p->c[3];
+    }
+    {
+        const IspClipVertex t0[3] = { corner[0], corner[line ? 1 : 2], corner[line ? 2 : 1] };
+        const IspClipVertex t1[3] = { corner[line ? 2 : 0], corner[1], corner[3] };
+
+        isp_triangle(isp, draw, t0, false);
+        isp_triangle(isp, draw, t1, false);
+    }
+}
+
+static void isp_setup_draw(Isp *isp, unsigned draw)
+{
+    const SgxScene *scene = isp->scene;
+    IspDraw *d = &isp->draws[draw];
+    const unsigned vertices = scene->vertices[draw], primitive = scene->primitive[draw];
+    Error *err = NULL;
+    IspClipVertex t[3];
+
+    d->state = sgx_draw_state(scene, draw);
+    d->layout_ok = sgx_vertex_layout(d->state[19], d->state[22], &d->layout, &err);
+    if (!d->layout_ok) {
+        isp_warn(isp, "draw %u: %s; its outputs iterate as zeros", draw,
+                 error_get_pretty(err));
+        error_free(err);
+    }
+    if (primitive == 0) {
+        for (unsigned n = 0; n + 2 < vertices; n += 3) {
+            for (unsigned k = 0; k < 3; k++) {
+                isp_clip_vertex(scene, draw, n + k, &t[k]);
+            }
+            isp_triangle(isp, draw, t, true);
+        }
+    } else if (primitive == 3) {
+        /* Strip triangles alternate their first two vertices to keep one winding. */
+        for (unsigned n = 0; n + 2 < vertices; n++) {
+            isp_clip_vertex(scene, draw, n + (n & 1), &t[0]);
+            isp_clip_vertex(scene, draw, n + 1 - (n & 1), &t[1]);
+            isp_clip_vertex(scene, draw, n + 2, &t[2]);
+            isp_triangle(isp, draw, t, true);
+        }
+    } else if (primitive == 4) {
+        /* A triangle fan: every triangle starts at the first vertex. */
+        for (unsigned n = 1; n + 1 < vertices; n++) {
+            isp_clip_vertex(scene, draw, 0, &t[0]);
+            isp_clip_vertex(scene, draw, n, &t[1]);
+            isp_clip_vertex(scene, draw, n + 1, &t[2]);
+            isp_triangle(isp, draw, t, true);
+        }
+    } else if (primitive == 1 || primitive == 2) {
+        /* ISPA PLWIDTH (bits 31..28) as the width less one, as the host raster reads it. */
+        const unsigned width = (d->state[1] >> 28) + 1;
+
+        for (unsigned n = 0; n + (primitive == 1) < vertices; n += primitive == 1 ? 2 : 1) {
+            double size = width;
+
+            isp_clip_vertex(scene, draw, n, &t[0]);
+            if (primitive == 1) {
+                isp_clip_vertex(scene, draw, n + 1, &t[1]);
+            } else if (d->layout_ok && d->layout.point_size >= 4) {
+                size = t[0].out[d->layout.point_size - 4];
+            }
+            if (!(t[0].c[3] > 0) || (primitive == 1 && !(t[1].c[3] > 0)) || !(size > 0)) {
+                continue;
+            }
+            isp_expand(isp, draw, &t[0], primitive == 1 ? &t[1] : &t[0], primitive == 1, size);
+        }
+    }
+}
+
+/*
+ * The background object (EUR_CR_ISP_BGOBJTAG, gpu_es4 0x8100c008): an opaque rectangle
+ * at the BGOBJDEPTH depth behind everything, shaded through its own PDS programs wherever
+ * no other object covers it. Its record lies VERTEXPTR 16-byte units into the 3D request
+ * base: the PDS state words (secondary pointer, DMS info, primary pointer) as a draw's
+ * words 7..9, TSPDATASIZE varying words for each of three corners, two words, then each
+ * corner's 16.4 X and Y (biased by 1024 pixels) and Z. The corners are the rectangle's
+ * origin and the ends of its two sides.
+ */
+static bool isp_setup_background(Isp *isp)
+{
+    Psp2Sgx *s = isp->s;
+    const uint32_t bgobj = s->regs[0x4bc / 4], tag = s->regs[0x4c4 / 4];
+    const unsigned tsp = MIN((tag >> 24) & 63, 4u);
+    const uint32_t record = (s->regs[0xcac / 4] & 0xfff00000) + (tag & 0xffffff) * 16;
+    uint32_t words[3 + 12 + 2 + 6];
+    uint32_t v[3];
+
+    memcpy(&isp->bg_depth, &s->regs[0x4b8 / 4], sizeof(isp->bg_depth));
+    isp->bg_stencil = bgobj & 0xff;
+    isp->bg_tag = bgobj & 0x200;
+    isp->bg_prim = UINT32_MAX;
+    if (!isp->bg_tag) {
+        return true;
+    }
+    if (!sgx_vread_words(s, record, words, 3 + tsp * 3 + 2 + 6, "ISP background")) {
+        return false;
+    }
+    memset(isp->bg_state, 0, sizeof(isp->bg_state));
+    isp->bg_state[1] = 0x01c00000;          /* opaque, DCMPMODE ALWAYS */
+    isp->bg_state[3] = 0x0e000000;
+    memcpy(&isp->bg_state[7], words, 3 * sizeof(uint32_t));
+    isp->bg_draw.state = isp->bg_state;
+    isp->bg_draw.layout = (SgxVertexLayout){ .words = 4 + tsp, .base = -1, .base_set = -1,
+                                             .point_size = -1 };
+    for (unsigned n = 0; n < SGX_TEXCOORDS; n++) {
+        isp->bg_draw.layout.texcoord[n] = -1;
+    }
+    if (tsp) {
+        isp->bg_draw.layout.texcoord[0] = 4;
+        isp->bg_draw.layout.lanes[0] = tsp;
+    }
+    isp->bg_draw.layout_ok = true;
+    for (unsigned k = 0; k < 3; k++) {
+        const uint32_t xy = words[3 + tsp * 3 + 2 + k * 2];
+        IspVertex vertex = {
+            .x = (int64_t)(xy >> 16) - 0x4000,
+            .y = (int64_t)(xy & 0xffff) - 0x4000,
+            .z = isp->bg_depth,
+            .rhw = 1,
+        };
+
+        memcpy(vertex.out, words + 3 + k * tsp, tsp * sizeof(uint32_t));
+        v[k] = isp->vertices->len;
+        g_array_append_val(isp->vertices, vertex);
+    }
+    isp_add_prim(isp, ISP_DRAW_BG, v, true, false, 0);
+    if (isp->prims->len) {
+        isp->bg_prim = isp->prims->len - 1;
+    }
+    return true;
+}
+
+/* Each tile's primitives in submission order. */
+static void isp_bin(Isp *isp)
+{
+    const unsigned tiles = isp->tiles_x * isp->tiles_y;
+    uint32_t *count = g_new0(uint32_t, tiles + 1);
+    const int64_t tile_w = ISP_TILE / isp->sx * 16, tile_h = ISP_TILE / isp->sy * 16;
+
+    for (unsigned pass = 0; pass < 2; pass++) {
+        if (pass) {
+            uint32_t total = 0;
+
+            for (unsigned t = 0; t < tiles; t++) {
+                const uint32_t n = count[t];
+
+                count[t] = total;
+                isp->bin_start[t] = total;
+                total += n;
+            }
+            isp->bin_start[tiles] = total;
+            isp->bin = g_new(uint32_t, MAX(total, 1u));
+        }
+        for (uint32_t n = 0; n < isp->prims->len; n++) {
+            const IspPrim *p = isp_prim(isp, n);
+            int64_t x0, x1, y0, y1;
+
+            if (n == isp->bg_prim) {
+                continue;
+            }
+            x0 = MAX(p->x0 / tile_w - (p->x0 < 0), 0);
+            y0 = MAX(p->y0 / tile_h - (p->y0 < 0), 0);
+            x1 = MIN(p->x1 / tile_w, (int64_t)isp->tiles_x - 1);
+            y1 = MIN(p->y1 / tile_h, (int64_t)isp->tiles_y - 1);
+            for (int64_t ty = y0; ty <= y1; ty++) {
+                for (int64_t tx = x0; tx <= x1; tx++) {
+                    const unsigned t = ty * isp->tiles_x + tx;
+
+                    if (pass) {
+                        isp->bin[count[t]++] = n;
+                    } else {
+                        count[t]++;
+                    }
+                }
+            }
+        }
+    }
+    g_free(count);
+}
+
+/* ------------------------------------------------------------------ *
+ * Iteration
+ * ------------------------------------------------------------------ */
+
+/* A sample's position in 1/16 pixel, from its index in the tile. */
+static inline void isp_sample_xy(const Isp *isp, unsigned sample, int64_t *x, int64_t *y)
+{
+    const unsigned col = sample % ISP_TILE, row = sample / ISP_TILE;
+    const unsigned i = col % isp->sx + (row % isp->sy) * isp->sx;
+
+    *x = ((int64_t)isp->tx * (ISP_TILE / isp->sx) + col / isp->sx) * 16 + isp->sample_pos[i][0];
+    *y = ((int64_t)isp->ty * (ISP_TILE / isp->sy) + row / isp->sy) * 16 + isp->sample_pos[i][1];
+}
+
+/* The tile's sample that is sample i of tile-relative pixel (px, py). */
+static inline unsigned isp_sample(const Isp *isp, unsigned px, unsigned py, unsigned i)
+{
+    return (py * isp->sy + i / isp->sx) * ISP_TILE + px * isp->sx + i % isp->sx;
+}
+
+/* Barycentrics of the prim's v[0..2] at a 1/16-pixel point. */
+static void isp_barycentric(const Isp *isp, const IspPrim *p, double x, double y, double b[3])
+{
+    const IspVertex *v[3] = { isp_vertex(isp, p->v[0]), isp_vertex(isp, p->v[1]),
+                              isp_vertex(isp, p->v[2]) };
+
+    for (unsigned k = 0; k < 3; k++) {
+        const IspVertex *a = v[(k + 1) % 3], *c = v[(k + 2) % 3];
+
+        b[k] = ((double)(c->x - a->x) * (y - a->y) - (double)(c->y - a->y) * (x - a->x)) /
+               p->area;
+    }
+}
+
+/*
+ * The TITR iterates texture coordinates at 32 bits and quantises them to 24 bits before the
+ * perspective division (GPU User's Guide, "TITR"). The 24-bit format is not documented; a
+ * float with a 16-bit mantissa, as FP24 formats of the time had, is taken.
+ * Open: the 24-bit format.
+ */
+static double isp_fp24(double value)
+{
+    int exponent;
+    const double mantissa = frexp(value, &exponent);
+
+    return isfinite(value) && value ? ldexp(nearbyint(ldexp(mantissa, 17)), exponent - 17) : value;
+}
+
+/* The output word and lanes a DOUTI set names for a draw; -1 for none. */
+static int isp_set_word(const IspDraw *d, unsigned use, unsigned *lanes)
+{
+    const SgxVertexLayout *l = &d->layout;
+
+    if (!d->layout_ok) {
+        return -1;
+    }
+    if (use == 10) {
+        /* USEISSUE V0, the base colour. */
+        *lanes = 4;
+        return l->base >= 4 ? l->base - 4 : -1;
+    }
+    if (use >= SGX_VERTEX_SETS) {
+        return -1;
+    }
+    /*
+     * A vertex's sets are packed in set order, so an absent set has no words and its
+     * offset is the next present set's: an iterator of it reads that one (Settings' DOUTI
+     * 0x2ec01900, a TC1 iterator under TEXSIZE 0x1c1, as the host raster reads it).
+     */
+    while (use < SGX_VERTEX_SETS - 1 && l->texcoord[use] < 0) {
+        use++;
+    }
+    if (l->texcoord[use] < 4) {
+        return -1;
+    }
+    *lanes = l->lanes[use];
+    return l->texcoord[use] - 4;
+}
+
+/*
+ * Lane values of a set for quad pixel k: perspective-correct, the vertex values weighted
+ * by 1/w, or linear in screen space. Lanes past the set's own are zero, as the host raster
+ * iterates them; what the hardware iterates there is not known.
+ */
+static void isp_attribute(const Isp *isp, const IspQuad *q, unsigned k, const IspDraw *d,
+                          unsigned use, unsigned lanes, bool perspective, bool quantise,
+                          double value[4])
+{
+    const IspPrim *p = isp_prim(isp, q->prim);
+    const IspVertex *v[3] = { isp_vertex(isp, p->v[0]), isp_vertex(isp, p->v[1]),
+                              isp_vertex(isp, p->v[2]) };
+    const double *b = q->b[k];
+    unsigned set_lanes = 0;
+    const int word = isp_set_word(d, use, &set_lanes);
+    double rhw = 0;
+
+    for (unsigned c = 0; c < 4; c++) {
+        value[c] = 0;
+    }
+    if (use == 13) {
+        /*
+         * USEISSUE POSITION: the pixel's position at its iteration point,
+         * its depth there and 1/w, as psp2cgc's WPOS reads it.
+         */
+        value[0] = q->x[k];
+        value[1] = q->y[k];
+        value[2] = p->zc + p->zx * q->x[k] * 16 + p->zy * q->y[k] * 16;
+        for (unsigned i = 0; i < 3; i++) {
+            value[3] += b[i] * v[i]->rhw;
+        }
+        return;
+    }
+    if (word < 0) {
+        return;
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        rhw += b[i] * v[i]->rhw;
+    }
+    for (unsigned c = 0; c < MIN(lanes, set_lanes); c++) {
+        double sum = 0;
+
+        if (word + c >= SGX_VERTEX_VARYINGS) {
+            break;
+        }
+        for (unsigned i = 0; i < 3; i++) {
+            sum += b[i] * v[i]->out[word + c] * (perspective ? v[i]->rhw : 1);
+        }
+        if (quantise) {
+            sum = isp_fp24(sum);
+        }
+        value[c] = perspective ? sum / (quantise ? isp_fp24(rhw) : rhw) : sum;
+    }
+}
+
+/* Lanes into words: one F32 lane a word, or two F16 lanes, an odd last one alone. */
+static void isp_pack_lanes(const double value[4], unsigned lanes, bool f16, uint32_t *words,
+                           unsigned count)
+{
+    for (unsigned w = 0; w < count; w++) {
+        words[w] = 0;
+        if (f16) {
+            for (unsigned h = 0; h < 2; h++) {
+                if (w * 2 + h < lanes) {
+                    words[w] |= (uint32_t)sgx_float_to_half(value[w * 2 + h]) << (16 * h);
+                }
+            }
+        } else if (w < lanes) {
+            const float f = value[w];
+
+            memcpy(&words[w], &f, sizeof(f));
+        }
+    }
+}
+
+/*
+ * The PDS program's DOUTU: each of the quad's four pixels becomes a data instance of the
+ * task, a USSE thread whose PA holds the issues in PDS order (a DOUTI's USE iterator words,
+ * then its texture result), and whose output registers are the pixel's entry in the output
+ * buffer. A pixel the object does not cover is an invalid instance (SgxThread.invalid).
+ * A DOUTA in a pixel primary program writes dword AO of the task's attribute chunk, which
+ * is instance-major: USEATTRIBUTESIZE x 4 dwords an instance, instance 1 the pixel right of
+ * instance 0. On the DevKit only one task per primitive and tile read those words back;
+ * every other instance read stale unified-store words. Which task is not settled, so pa, the program's own attribute writes, is not
+ * used: the words the program's issues leave alone start at zero, standing in for stale.
+ * Open: which task reads the words, and DOUTD in a pixel primary.
+ */
+static bool isp_emit(void *opaque, SgxPixelInputs *pixel, const uint32_t *pa,
+                     const uint32_t *doutu)
+{
+    Isp *isp = opaque;
+    Psp2Sgx *s = isp->s;
+    IspQuad *q = isp->quad;
+    const IspDraw *d = isp_draw(isp, isp_prim(isp, q->prim)->draw);
+    uint32_t words[4][SGX_NREG] = { { 0 } };
+    unsigned at = 0, unit = 0;
+    static bool warned_pa;
+
+    if (pixel->pa_written && !warned_pa) {
+        warned_pa = true;
+        isp_warn(isp, "a pixel primary PDS program writes attributes with DOUTA or DOUTD; "
+                 "on the DevKit most instances read stale words there, here zero");
+    }
+    for (unsigned i = 0; i < MIN(pixel->iterators, SGX_PIXEL_ITERATORS); i++) {
+        const uint32_t douti = pixel->douti[i];
+        const unsigned use = (douti >> 12) & 15, texture = douti & 15;
+
+        if (use != 15) {
+            /* USEDIM counts lanes less one; USEFORMAT 0 iterates F32 lanes, 2 F16 ones. */
+            const unsigned lanes = ((douti >> 22) & 3) + 1;
+            const bool f16 = ((douti >> 28) & 3) == 2;
+            const unsigned count = pixel->itr_size[i];
+
+            for (unsigned k = 0; k < 4; k++) {
+                double value[4];
+
+                isp_attribute(isp, q, k, d, use, lanes, douti & (1u << 24), false, value);
+                if (at + count <= SGX_NREG) {
+                    isp_pack_lanes(value, lanes, f16, words[k] + at, count);
+                }
+            }
+            at += count;
+        }
+        if (texture != 15) {
+            /*
+             * The n-th issuing DOUTI takes the n-th DOUTT's state words; TEXISSUE names the
+             * coordinate set. TEXPROJ RHW (1) iterates perspective-correct coordinates, T (2)
+             * also divides them by the set's fourth lane. The result takes TAGSIZE words of
+             * the FCONV conversion: 0 the texel's format (one word for bytes), 2 F16 (two words),
+             * 3 F32 (four), fewer under MINPACK.
+             */
+            const unsigned u = unit++;
+            const unsigned projection = (douti >> 8) & 3;
+            const unsigned count = pixel->tag_size[i];
+            float coord[4][3] = { { 0 } };
+            SgxTexture *tex;
+            Error *err = NULL;
+            float lod = -INFINITY;
+
+            if (u >= MIN(pixel->textures, SGX_PIXEL_TEXTURES)) {
+                isp_warn(isp, "DOUTI %08x issues texture %u of %u", douti, u, pixel->textures);
+                return false;
+            }
+            tex = sgx_tex_get(s, pixel->texture[u], &err);
+            if (!tex) {
+                isp_warn(isp, "texture %08x/%08x/%08x/%08x: %s", pixel->texture[u][0],
+                         pixel->texture[u][1], pixel->texture[u][2], pixel->texture[u][3],
+                         error_get_pretty(err));
+                error_free(err);
+                return false;
+            }
+            for (unsigned k = 0; k < 4; k++) {
+                double value[4];
+
+                isp_attribute(isp, q, k, d, texture, 4, projection != 0, true, value);
+                if (projection == 2) {
+                    for (unsigned c = 0; c < 3; c++) {
+                        value[c] /= value[3];
+                    }
+                }
+                for (unsigned c = 0; c < 3; c++) {
+                    coord[k][c] = value[c];
+                }
+            }
+            if (!tex->layout.cube) {
+                lod = sgx_tex_lod(tex, coord[1][0] - coord[0][0], coord[1][1] - coord[0][1],
+                                  coord[2][0] - coord[0][0], coord[2][1] - coord[0][1]);
+            } else {
+                float fu[3], fv[3];
+
+                for (unsigned k = 0; k < 3; k++) {
+                    sgx_tex_cube_face(coord[k], &fu[k], &fv[k]);
+                }
+                lod = sgx_tex_lod(tex, fu[1] - fu[0], fv[1] - fv[0], fu[2] - fu[0], fv[2] - fv[0]);
+            }
+            for (unsigned k = 0; k < 4; k++) {
+                float rgba[4];
+                uint32_t result[4] = { 0 };
+
+                sgx_tex_sample(tex, coord[k], lod, rgba);
+                sgx_tex_result(tex, rgba, pixel->conversion[u], result);
+                for (unsigned w = 0; w < count && at + w < SGX_NREG; w++) {
+                    words[k][at + w] = w < 4 ? result[w] : 0;
+                }
+            }
+            at += count;
+        }
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        SgxThread *t = sgx_start_thread(s, q->core, q->sideband, doutu, 0, words[k]);
+        const unsigned sample = isp_sample(isp, q->px + (k & 1), q->py + (k >> 1), 0);
+
+        if (!t) {
+            return false;
+        }
+        t->invalid = !q->valid[k];
+        memcpy(t->o, isp->o[sample], sizeof(isp->o[sample]));
+        q->t[k] = t;
+    }
+    q->emitted = true;
+    return true;
+}
+
+/* ------------------------------------------------------------------ *
+ * Output partitions
+ * ------------------------------------------------------------------ */
+
+/*
+ * The output buffer is eight partitions of 128 words (16x16 pixels a pipe, two
+ * partitions a pipe for one-word pixels). The DevKit
+ * shows a partition as the end-of-tile task's o0..o127: of a one-word format, a 16x8
+ * block whose word n is at x = n0 n2 n3 n5, y = n1 n4 n6 (bit 0 first), in every 16x8
+ * block of the tile. Here pipe p takes the 16x16-sample quarter (p & 1, p >> 1) and its
+ * partitions 2p and 2p + 1 the upper and lower halves.
+ * Open: which pipe takes which quarter, the partition order, and the layout of a
+ * two-word format and of a multisampled tile (samples are taken for pixels here).
+ */
+static unsigned isp_pipe(unsigned sample_x, unsigned sample_y)
+{
+    return (sample_x >= 16) | (sample_y >= 16) << 1;
+}
+
+static unsigned isp_partition_sample(unsigned partition, unsigned n)
+{
+    return sgx_partition_sample(partition, n);
+}
+
+/* ------------------------------------------------------------------ *
+ * Shading
+ * ------------------------------------------------------------------ */
+
+/* Steps new threads (ids after first) to their end; false when one did not end. */
+static bool isp_run_new_threads(Isp *isp, uint32_t first, const char *what)
+{
+    Psp2Sgx *s = isp->s;
+    bool ok = true;
+
+    for (unsigned n = 0; n < SGX_MAX_THREADS; n++) {
+        SgxThread *t = &s->thread[n];
+
+        if (t->active && t->id > first) {
+            const uint64_t stops = s->usse_stops;
+            unsigned steps = 0;
+
+            while (t->active && steps++ < ISP_STEPS) {
+                sgx_step(s, t);
+            }
+            if (t->active) {
+                isp_warn(isp, "%s thread %u did not end at %u:0x%05x", what, t->id, t->cbase,
+                         t->pc);
+                sgx_thread_end(s, t);
+                sgx_service_end(s, t);
+                ok = false;
+            } else if (s->usse_stops != stops) {
+                isp_warn(isp, "%s thread stopped at %u:0x%05x: %s", what, t->cbase, t->pc - 1,
+                         s->usse_stop_why);
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
+/*
+ * The secondary PDS program of a draw on the pipe a pixel task runs on: a task emitted with
+ * USEATTRIBUTEPERSISTENCE, whose PA becomes the pipe's pixel SA. Each pipe has its own SA
+ * (DevKit: sa0 held one value per 16x16 quadrant). The words the program loads reach SA
+ * only within SECATTRSIZE, bits 17..21 of the size word (d->state[8]), in 32-dword chunks
+ * (sgx_run_pds). It runs again only when the program or its size differs from what the
+ * pipe ran last, as the TSP issues a secondary task for a state change. Open:
+ * whether the ISP reissues it for every object, and the secondary's IR0.
+ */
+static bool isp_secondary(Isp *isp, const IspDraw *d, unsigned pipe)
+{
+    Psp2Sgx *s = isp->s;
+    const uint32_t word = d->state[7], dms = d->state[8];
+    const uint64_t key = (uint64_t)word << 32 | (dms & 0x3e4000) | 1;
+    const uint32_t va = (word & 0x7ffffff) << 4 | (dms & 0x4000 ? 0x80000000u : 0);
+    const uint32_t first = s->next_id;
+    bool ok;
+
+    if (isp->secondary[isp->owner][pipe] == key) {
+        return true;
+    }
+    isp->secondary[isp->owner][pipe] = key;
+    if (!(word & 0x7ffffff)) {
+        return true;
+    }
+    s->pixel_sa_words = ((dms >> 17) & 31) * 32;
+    ok = sgx_run_pds(s, va, word >> 27, 0, 0, 0, isp->owner + 1,
+                     SGX_PDSSB3_DM_PIXEL | pipe << SGX_PDSSB3_PIPE_SHIFT | SGX_PDSSB3_PERSISTENCE,
+                     false, false, NULL, NULL);
+    s->pixel_sa_words = SGX_NREG;
+    if (!ok) {
+        isp_warn(isp, "secondary PDS program at %08x failed", va);
+        return false;
+    }
+    return isp_run_new_threads(isp, first, "secondary");
+}
+
+/*
+ * Runs one pixel quad of an object: covered[k] are the samples of quad pixel k whose output
+ * words the instance writes. A pixel with none is an invalid instance: it runs too, skips
+ * the SKIPINV instructions, and what it writes to its output words reaches its pixel.
+ * killed[k] reports an instance its ATST8 failed, or one that did not run to its end;
+ * neither writes. The instances run in lockstep, and an SMP the four reach together
+ * samples as one quad (sgx_smp_quad).
+ */
+static bool isp_shade(Isp *isp, uint32_t prim, unsigned px, unsigned py, const uint8_t covered[4],
+                      bool killed[4])
+{
+    Psp2Sgx *s = isp->s;
+    const IspPrim *p = isp_prim(isp, prim);
+    const IspDraw *d = isp_draw(isp, p->draw);
+    /* The pipe whose partitions hold the quad (isp_pipe). */
+    const unsigned pipe = isp_pipe(px * isp->sx, py * isp->sy);
+    const uint32_t word = d->state[9], dms = d->state[8];
+    const uint32_t va = (word & 0x7ffffff) << 4 | (dms & 0x2000 ? 0x80000000u : 0);
+    /*
+     * IR0 is the tile's origin in 16-pixel units, X in bits 0..7 and Y in 8..15 (DevKit:
+     * 0, 2, 0x200 and 0x202 for the four tiles of a 64x64 render). Open: under
+     * multisampling, where a tile covers fewer pixels.
+     */
+    const uint32_t ir0 = (isp->tx * (ISP_TILE / isp->sx) / 16) |
+                         (isp->ty * (ISP_TILE / isp->sy) / 16) << 8;
+    IspQuad q = {
+        .prim = prim, .px = px, .py = py, .core = isp->owner + 1,
+        .sideband = SGX_PDSSB3_DM_PIXEL | pipe << SGX_PDSSB3_PIPE_SHIFT,
+    };
+    SgxPixelInputs pixel = { .emit = isp_emit, .opaque = isp };
+    uint64_t stops;
+    bool failed[4] = { false };
+
+    for (unsigned k = 0; k < 4; k++) {
+        killed[k] = true;
+        q.valid[k] = covered[k] != 0;
+    }
+    if (!isp_secondary(isp, d, pipe)) {
+        return false;
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        const int64_t x = ((int64_t)isp->tx * (ISP_TILE / isp->sx) + px + (k & 1)) * 16 +
+                          isp->iter_pos[0];
+        const int64_t y = ((int64_t)isp->ty * (ISP_TILE / isp->sy) + py + (k >> 1)) * 16 +
+                          isp->iter_pos[1];
+
+        q.x[k] = x / 16.0;
+        q.y[k] = y / 16.0;
+        isp_barycentric(isp, p, x, y, q.b[k]);
+    }
+    isp->quad = &q;
+    stops = s->usse_stops;
+    if (!sgx_run_pds(s, va, word >> 27, ir0, 0, 0, q.core, q.sideband, false, false, NULL, &pixel) ||
+        !q.emitted) {
+        isp->quad = NULL;
+        for (unsigned k = 0; k < 4; k++) {
+            if (q.t[k] && q.t[k]->active) {
+                sgx_thread_end(s, q.t[k]);
+                sgx_service_end(s, q.t[k]);
+            }
+        }
+        isp_warn(isp, "pixel PDS program at %08x (draw %d) emitted no task", va,
+                 p->draw == ISP_DRAW_BG ? -1 : (int)p->draw);
+        return false;
+    }
+    isp->quad = NULL;
+    for (unsigned steps = 0; steps < ISP_STEPS; steps++) {
+        SgxThread *group[4] = { NULL };
+        unsigned active = 0, together = 0;
+        int lead = -1;
+
+        for (unsigned k = 0; k < 4; k++) {
+            if (q.t[k]->active) {
+                active++;
+                if (lead < 0) {
+                    lead = k;
+                }
+                if (q.t[k]->pc == q.t[lead]->pc && q.t[k]->cbase == q.t[lead]->cbase) {
+                    together++;
+                }
+            }
+        }
+        if (!active) {
+            break;
+        }
+        /* Instances at one instruction fetch it once, and an SMP samples as a quad. */
+        if (together == active) {
+            uint64_t insn;
+
+            if (!sgx_fetch(s, q.t[lead], &insn)) {
+                /* Each thread's own fetch fails and stops it below. */
+            } else if ((insn >> 59) == 0x1c) {
+                for (unsigned k = 0; k < 4; k++) {
+                    group[k] = q.t[k]->active ? q.t[k] : NULL;
+                }
+                stops = s->usse_stops;
+                sgx_smp_quad(s, group, insn);
+                if (s->usse_stops != stops) {
+                    for (unsigned k = 0; k < 4; k++) {
+                        failed[k] |= group[k] && !group[k]->active;
+                    }
+                }
+                continue;
+            } else {
+                for (unsigned k = 0; k < 4; k++) {
+                    if (q.t[k]->active) {
+                        stops = s->usse_stops;
+                        sgx_step_insn(s, q.t[k], insn);
+                        failed[k] |= s->usse_stops != stops;
+                    }
+                }
+                continue;
+            }
+        }
+        for (unsigned k = 0; k < 4; k++) {
+            if (q.t[k]->active) {
+                stops = s->usse_stops;
+                sgx_step(s, q.t[k]);
+                failed[k] |= s->usse_stops != stops;
+            }
+        }
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        SgxThread *t = q.t[k];
+
+        if (t->active) {
+            sgx_thread_end(s, t);
+            sgx_service_end(s, t);
+            failed[k] = true;
+        }
+        if (failed[k] && covered[k]) {
+            isp_warn(isp, "pixel program of draw %d did not complete at %u:0x%05x: %s",
+                     p->draw == ISP_DRAW_BG ? -1 : (int)p->draw, t->cbase, t->pc - 1,
+                     s->usse_stop_why);
+        }
+        killed[k] = failed[k] || s->thread_killed[t - s->thread];
+        if (killed[k]) {
+            continue;
+        }
+        if (covered[k]) {
+            for (unsigned i = 0; i < isp->sx * isp->sy; i++) {
+                if (covered[k] & (1u << i)) {
+                    memcpy(isp->o[isp_sample(isp, px + (k & 1), py + (k >> 1), i)], t->o,
+                           sizeof(isp->o[0]));
+                }
+            }
+            continue;
+        }
+        /*
+         * An invalid instance's output words are its pixel's too: the words it changed
+         * reach the pixel. DevKit probe: which samples they reach in a multisampled tile
+         * (all of the pixel's here).
+         */
+        {
+            const unsigned first = isp_sample(isp, px + (k & 1), py + (k >> 1), 0);
+            bool changed = false;
+
+            for (unsigned w = 0; w < ISP_OWORDS; w++) {
+                if (t->o[w] != isp->o[first][w]) {
+                    changed = true;
+                    for (unsigned i = 0; i < isp->sx * isp->sy; i++) {
+                        isp->o[isp_sample(isp, px + (k & 1), py + (k >> 1), i)][w] = t->o[w];
+                    }
+                }
+            }
+            isp->invalid_writes += changed;
+        }
+    }
+    return true;
+}
+
+/*
+ * Shades every tag waiting in the tile: each object visible in a quad runs once for the
+ * quad, and writes the samples it is visible at, the background object first and then the
+ * primitives in submission order. An invalid instance's writes make that order visible:
+ * on the DevKit, a quad a SKIPINV-less triangle covered only partly took the triangle's
+ * colour in all four pixels, although the triangle held the quad's first sample, so the
+ * background ran before it. The order
+ * among primitives is inferred from that.
+ */
+static uint64_t isp_tag_order(const Isp *isp, uint32_t tag)
+{
+    return tag - ISP_TAG_PRIM == isp->bg_prim ? 0 : (uint64_t)tag - ISP_TAG_PRIM + 1;
+}
+
+static void isp_flush(Isp *isp)
+{
+    const unsigned width = ISP_TILE / isp->sx, height = ISP_TILE / isp->sy;
+    const unsigned samples = isp->sx * isp->sy;
+
+    if (!isp->pending) {
+        return;
+    }
+    for (unsigned py = 0; py < height; py += 2) {
+        for (unsigned px = 0; px < width; px += 2) {
+            uint32_t order[16];
+            unsigned count = 0;
+
+            for (unsigned k = 0; k < 4 * samples; k++) {
+                const unsigned pixel = k / samples, i = k % samples;
+                const uint32_t tag =
+                    isp->tag[isp_sample(isp, px + (pixel & 1), py + (pixel >> 1), i)];
+                unsigned n = count;
+
+                if (tag == ISP_TAG_NONE) {
+                    continue;
+                }
+                for (unsigned m = 0; m < count && n == count; m++) {
+                    n = order[m] == tag ? m : n;
+                }
+                if (n < count) {
+                    continue;
+                }
+                while (n && isp_tag_order(isp, order[n - 1]) > isp_tag_order(isp, tag)) {
+                    order[n] = order[n - 1];
+                    n--;
+                }
+                order[n] = tag;
+                count++;
+            }
+            for (unsigned n = 0; n < count; n++) {
+                const uint32_t tag = order[n];
+                uint8_t covered[4] = { 0 };
+                bool killed[4];
+
+                for (unsigned m = 0; m < 4 * samples; m++) {
+                    const unsigned pm = m / samples, im = m % samples;
+
+                    if (isp->tag[isp_sample(isp, px + (pm & 1), py + (pm >> 1), im)] == tag) {
+                        covered[pm] |= 1u << im;
+                    }
+                }
+                isp_shade(isp, tag - ISP_TAG_PRIM, px, py, covered, killed);
+            }
+        }
+    }
+    for (unsigned n = 0; n < ISP_TILE_SAMPLES; n++) {
+        isp->tag[n] = ISP_TAG_NONE;
+    }
+    isp->pending = false;
+}
+
+/* ------------------------------------------------------------------ *
+ * Depth and stencil
+ * ------------------------------------------------------------------ */
+
+/*
+ * The TA's region clip in 32-pixel units, inclusive, as the
+ * host raster reads it: MODE 2 keeps the inside of the rectangle, 3 the outside, 0 all.
+ * DevKit probe: whether a multisampled render's clip counts 32-sample tiles instead.
+ */
+static bool isp_region_clip(const uint32_t *state, int64_t x, int64_t y)
+{
+    const unsigned mode = state[10] >> 30;
+    const int64_t px = x >> 4, py = y >> 4;
+    const bool inside = px >= ((state[10] >> 16) & 0x1ff) * 32 &&
+                        px < ((state[10] & 0x1ff) + 1) * 32 &&
+                        py >= ((state[11] >> 16) & 0x1ff) * 32 &&
+                        py < ((state[11] & 0x1ff) + 1) * 32;
+
+    return mode == 2 ? inside : mode == 3 ? !inside : true;
+}
+
+/*
+ * One primitive over the tile. The ISP state words are the front words, or the back words
+ * (4..6) for a back-facing primitive of a draw whose front ISPA sets 2SIDED (bit 11). BPRES
+ * (bit 9) only says ISP word B follows, and a driver can set it on every draw;
+ * it emits back words for two-sided
+ * stencil alone, with 2SIDED, and otherwise the feedback state duplicates the front words.
+ * gxm sends back words with every draw, opaque LE without 2SIDED: taking them for SceShell's
+ * back-facing translucent quads drew those opaque over what lay under them, as black.
+ * PASSTYPE (27..25) decides when it is shaded: an opaque object only updates depth, stencil
+ * and the tag; a translucent one has what is under it shaded first and is shaded at once; a
+ * punch-through one is shaded at once too, and only the samples its program keeps update
+ * depth, stencil and, for FASTPT, the colour behind later objects.
+ */
+static void isp_prim_tile(Isp *isp, uint32_t index)
+{
+    const IspPrim *p = isp_prim(isp, index);
+    const IspDraw *d = isp_draw(isp, p->draw);
+    const uint32_t *words = p->back && (d->state[1] & (1u << 11)) ? d->state + 4 : d->state + 1;
+    const uint32_t ispa = words[0];
+    const uint32_t ispc = ispa & (1u << 8) ? words[2] : SGX_ISPC_DEFAULT;
+    const unsigned pass = (ispa >> 25) & 7;
+    const bool tag_write = !(ispa & (1u << 21)), depth_write = !(ispa & (1u << 20));
+    const int64_t tile_x0 = (int64_t)isp->tx * (ISP_TILE / isp->sx) * 16;
+    const int64_t tile_y0 = (int64_t)isp->ty * (ISP_TILE / isp->sy) * 16;
+    const int64_t tile_x1 = tile_x0 + ISP_TILE / isp->sx * 16;
+    const int64_t tile_y1 = tile_y0 + ISP_TILE / isp->sy * 16;
+    /* PASSTYPE: 0 OPAQUE, 1 TRANS, 2 TRANSPT, 4 FASTPT, 5 DEPTHFEEDBACK punch through. */
+    const bool punch = pass == 2 || pass == 4 || pass == 5;
+    const unsigned samples = isp->sx * isp->sy;
+    const unsigned width = ISP_TILE / isp->sx, height = ISP_TILE / isp->sy;
+    static bool warned_pass[8];
+    float z_at[ISP_TILE_SAMPLES];
+    uint32_t *mark = isp->tag;
+    unsigned hits = 0;
+
+    if (p->x1 < tile_x0 || p->x0 >= tile_x1 || p->y1 < tile_y0 || p->y0 >= tile_y1) {
+        return;
+    }
+    if ((pass == 3 || pass > 5) && !warned_pass[pass]) {
+        warned_pass[pass] = true;
+        isp_warn(isp, "PASSTYPE %u not modelled; drawn as translucent", pass);
+    }
+    /*
+     * A translucent or punch-through object needs what lies under it shaded first: its
+     * program reads the colour there, and its visibility decides what later objects hide.
+     */
+    if (pass != 0) {
+        isp_flush(isp);
+    }
+    for (unsigned n = 0; n < ISP_TILE_SAMPLES; n++) {
+        int64_t x, y;
+        bool in = true;
+        float z;
+
+        isp_sample_xy(isp, n, &x, &y);
+        if (x < p->x0 || x > p->x1 || y < p->y0 || y > p->y1) {
+            continue;
+        }
+        for (unsigned e = 0; e < p->edges && in; e++) {
+            in = sgx_isp_inside(&p->edge[e], x, y);
+        }
+        if (!in || !isp_region_clip(d->state, x, y)) {
+            continue;
+        }
+        /*
+         * Open: the ISP's depth format and whether it clamps the interpolated
+         * depth to [0, 1]; a float compare of the unclamped plane is taken.
+         */
+        z = p->zc + p->zx * x + p->zy * y;
+        if (!sgx_isp_test(ispa, ispc, z, isp->depth[n], &isp->stencil[n], !punch)) {
+            continue;
+        }
+        if (!punch && depth_write) {
+            isp->depth[n] = z;
+        }
+        z_at[n] = z;
+        if (pass == 0) {
+            if (tag_write) {
+                mark[n] = index + ISP_TAG_PRIM;
+                isp->pending = true;
+            }
+        } else {
+            /* After the flush the tag buffer is empty: it marks this object's samples. */
+            mark[n] = index + ISP_TAG_PRIM;
+            hits++;
+        }
+    }
+    if (pass == 0 || !hits) {
+        return;
+    }
+    for (unsigned py = 0; py < height; py += 2) {
+        for (unsigned px = 0; px < width; px += 2) {
+            uint8_t covered[4] = { 0 };
+            bool killed[4] = { false }, any = false;
+
+            for (unsigned m = 0; m < 4 * samples; m++) {
+                const unsigned pm = m / samples, im = m % samples;
+
+                if (mark[isp_sample(isp, px + (pm & 1), py + (pm >> 1), im)] != ISP_TAG_NONE) {
+                    covered[pm] |= 1u << im;
+                    any = true;
+                }
+            }
+            if (!any) {
+                continue;
+            }
+            /* TAGWRITEDIS: the object is not shaded, only tested. */
+            if (tag_write) {
+                isp_shade(isp, index, px, py, covered, killed);
+            }
+            if (!punch) {
+                continue;
+            }
+            /* A punch-through object's survivors take SOP3 and its depth. */
+            for (unsigned m = 0; m < 4 * samples; m++) {
+                const unsigned pm = m / samples, im = m % samples;
+                const unsigned n = isp_sample(isp, px + (pm & 1), py + (pm >> 1), im);
+
+                if ((covered[pm] & (1u << im)) && !killed[pm]) {
+                    isp->stencil[n] = sgx_isp_stencil_pass(ispa, ispc, isp->stencil[n]);
+                    if (depth_write) {
+                        isp->depth[n] = z_at[n];
+                    }
+                }
+            }
+        }
+    }
+    for (unsigned n = 0; n < ISP_TILE_SAMPLES; n++) {
+        mark[n] = ISP_TAG_NONE;
+    }
+}
+
+/* ------------------------------------------------------------------ *
+ * Depth and stencil loads and stores
+ * ------------------------------------------------------------------ */
+
+/*
+ * ZLS (EUR_CR_ISP_ZLSCTL): a tile's depth and stencil come from, and go to, a buffer of
+ * ZLSEXTENT + 1 tiles a row, in samples: rows of samples (LOADTILED/STORETILED clear) or
+ * 32x32-sample tiles one after another. The base registers are offsets from
+ * BIF_ZLS_REQ_BASE (0x0cb0), as the 3D and PDS requestors' addresses are from theirs: a
+ * DevKit store faulted at the sum of the two. A tile loads or stores with ZLSCTL's FORCE bit
+ * or its region header's ZLOAD/ZSTOREENABLE. The formats, as measured on a DevKit:
+ * - F32Z: float words, their stencil bytes in the STENCIL_LOAD/STORE buffer laid out alike.
+ *   A load keeps all but the sign: -0.25 comes back as 0.25, 1.5 as 1.5.
+ * - I24ZI8S: depth as a 24-bit fraction under the stencil byte.
+ * - I16ZI16Z: 16-bit fractions, two samples to a word.
+ * The fractions load as v / 2^24 or v / 2^16, the top value as 1.0, and store truncated,
+ * trunc(z * 2^24) or trunc(z * 2^16), clamped to the top value, so 1.0 goes back as it came.
+ * The separate stencil buffer (libgxm's DF32_S8, S8, DF32M_S8) is a byte a sample in the
+ * depth buffer's layout, and loads or stores only with its base register's ENABLE (bit 0).
+ * Not modelled: DF32M's mask (MLOADEN/MSTOREEN, bit 31
+ * of the F32 word; a sample with mask 0 rejects fragments, an unloaded one has mask 1) and
+ * F32ZI8S, which hung the DevKit in every bare-metal run and which libgxm never selects.
+ * Open: the sample order of a multisampled buffer.
+ */
+static void isp_zls(Isp *isp, uint32_t header, bool store)
+{
+    Psp2Sgx *s = isp->s;
+    const uint32_t zls = isp->zls;
+    const unsigned format = store ? (zls >> 24) & 7 : (zls >> 21) & 7;
+    const bool tiled = zls & (store ? ZLS_STORETILED : ZLS_LOADTILED);
+    const bool depth = zls & (store ? ZLS_ZSTOREEN : ZLS_ZLOADEN);
+    const bool stencil = zls & (store ? ZLS_SSTOREEN : ZLS_SLOADEN);
+    const bool enabled = (zls & (store ? ZLS_FORCEZSTORE : ZLS_FORCEZLOAD)) ||
+                         (header & (store ? RGN_ZSTOREENABLE : RGN_ZLOADENABLE));
+    const unsigned extent = ((zls >> 3) & 0xff) + 1;
+    const uint32_t window = s->regs[0xcb0 / 4] & 0xfff00000;
+    const uint32_t base = window + (s->regs[(store ? 0x488 : 0x484) / 4] & ~15u);
+    const uint32_t sbase_reg = s->regs[(store ? 0x490 : 0x48c) / 4];
+    const uint32_t sbase = window + (sbase_reg & ~15u);
+    const bool separate = format == 0 && stencil && (sbase_reg & 1);
+    const unsigned size = format == 2 ? 2 : 4;
+    static bool warned[2][8];
+
+    if (!enabled || (!depth && !stencil) || (format == 2 && !depth)) {
+        return;
+    }
+    if (format > 2) {
+        if (!warned[store][format]) {
+            warned[store][format] = true;
+            isp_warn(isp, "depth %s format %u (ZLSCTL %08x) not modelled", store ? "store" :
+                     "load", format, zls);
+        }
+        return;
+    }
+    for (unsigned row = 0; row < ISP_TILE; row++) {
+        const uint32_t offset = tiled ?
+            ((isp->ty * extent + isp->tx) * ISP_TILE_SAMPLES + row * ISP_TILE) :
+            ((isp->ty * ISP_TILE + row) * extent * ISP_TILE + isp->tx * ISP_TILE);
+        uint8_t data[ISP_TILE * 4];
+        uint8_t bytes[ISP_TILE];
+
+        if (!store) {
+            if (!sgx_vread_bytes(s, base + offset * 4, words, sizeof(words), "ISP depth load") ||
+                (separate && !sgx_vread_bytes(s, (sbase_reg & ~15u) + offset, bytes,
+                                              sizeof(bytes), "ISP stencil load"))) {
+                return;
+            }
+            for (unsigned c = 0; c < ISP_TILE; c++) {
+                const unsigned n = row * ISP_TILE + c;
+                const uint32_t w = format == 2 ? lduw_le_p(data + c * 2) : ldl_le_p(data + c * 4);
+
+                if (format == 2) {
+                    isp->depth[n] = w == 0xffff ? 1.0f : w / 65536.0f;
+                } else if (format == 1) {
+                    if (depth) {
+                        isp->depth[n] = (w & 0xffffff) == 0xffffff ? 1.0f :
+                                        (w & 0xffffff) / 16777216.0f;
+                    }
+                    if (stencil) {
+                        isp->stencil[n] = w >> 24;
+                    }
+                } else {
+                    const uint32_t magnitude = w & 0x7fffffff;
+
+                    if (depth) {
+                        memcpy(&isp->depth[n], &magnitude, sizeof(magnitude));
+                    }
+                    if (separate) {
+                        isp->stencil[n] = bytes[c];
+                    }
+                }
+            }
+            continue;
+        }
+        for (unsigned c = 0; c < ISP_TILE; c++) {
+            const unsigned n = row * ISP_TILE + c;
+            const float z = MIN(MAX(isp->depth[n], 0.0f), 1.0f);
+            uint32_t w;
+
+            if (format == 2) {
+                stw_le_p(data + c * 2, MIN((uint32_t)(z * 65536.0f), 0xffff));
+            } else if (format == 1) {
+                stl_le_p(data + c * 4, MIN((uint32_t)(z * 16777216.0f), 0xffffff) |
+                                       (uint32_t)isp->stencil[n] << 24);
+            } else {
+                memcpy(&w, &isp->depth[n], sizeof(w));
+                stl_le_p(data + c * 4, w);
+                bytes[c] = isp->stencil[n];
+            }
+        }
+        if (depth || format == 1) {
+            isp_write(s, base + offset * 4, (const uint8_t *)words, sizeof(words),
+                      "ISP depth store");
+        }
+        if (separate) {
+            isp_write(s, (sbase_reg & ~15u) + offset, bytes, sizeof(bytes), "ISP stencil store");
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ *
+ * Pixel back end
+ * ------------------------------------------------------------------ */
+
+/*
+ * The PBE packet an EMITPIX left (sgx_special): source 0's format, COUNT and MEMLAYOUT
+ * (26..27, 0 linear, 1 tiled), the surface address, the stride in two-pixel units less one,
+ * and the inclusive clip; the sideband's TILERELATIVE, SCALE_AA and GAMMACORRECT. It stores
+ * one partition of the tile, a 16x8-sample block (isp_partition_sample), from the output
+ * buffer; a COUNT of 0 stores nothing.
+ * Open: a COUNT of 256, a pipe's pixels, would be two partitions.
+ */
+static bool isp_pbe(Isp *isp, unsigned partition)
+{
+    Psp2Sgx *s = isp->s;
+    const uint32_t *w = s->pbe_words;
+    const uint32_t format = w[0] & 0xf3fe0000;
+    const unsigned layout = (w[0] >> 26) & 3;
+    const uint32_t address = w[1] & ~3u;
+    const unsigned stride = ((w[2] & 0x3fff) + 1) * 2;
+    const unsigned clip_x = w[5] & 0xfff, clip_y = (w[5] >> 12) & 0xfff;
+    const bool scale = s->pbe_sideband & PBESB_SCALE_AA;
+    const bool gamma = (s->pbe_sideband & 0x3000) == SGX_PBESB_GAMMA;
+    const unsigned bx = scale ? isp->sx : 1, by = scale ? isp->sy : 1;
+    const unsigned out_w = ISP_TILE / bx;
+    const unsigned origin = isp_partition_sample(partition, 0);
+    const unsigned col0 = origin % ISP_TILE / bx, row0 = origin / ISP_TILE / by;
+    static uint32_t warned_format = UINT32_MAX;
+    uint8_t line[16 * 8];
+
+    if (!sgx_pbe_bytes(format) || layout > 1) {
+        if (warned_format != w[0]) {
+            warned_format = w[0];
+            isp_warn(isp, "PBE format %08x layout %u not modelled", w[0], layout);
+        }
+        return true;
+    }
+    if (!(s->pbe_sideband & PBESB_TILERELATIVE)) {
+        isp_warn(isp, "PBE sideband %x without TILERELATIVE not modelled", s->pbe_sideband);
+        return true;
+    }
+    if (!((w[0] >> 8) & 0x1ff)) {
+        return true;
+    }
+    for (unsigned row = row0; row < row0 + 8 / by; row++) {
+        const unsigned y = isp->ty * (ISP_TILE / by) + row;
+        const unsigned x0 = isp->tx * out_w + col0;
+        unsigned bytes = 0, bpp = 0, count;
+
+        if (y > clip_y || x0 > clip_x) {
+            continue;
+        }
+        count = MIN(16 / bx, clip_x + 1 - x0);
+        for (unsigned c = 0; c < count; c++) {
+            unsigned samples[4], n = 0;
+
+            for (unsigned sy = 0; sy < by; sy++) {
+                for (unsigned sx = 0; sx < bx; sx++) {
+                    samples[n++] = (row * by + sy) * ISP_TILE + (col0 + c) * bx + sx;
+                }
+            }
+            bpp = sgx_pbe_pack(format, gamma, isp->o, samples, n, line + bytes);
+            bytes += bpp;
+        }
+        if (!bpp) {
+            continue;
+        }
+        if (layout == 1) {
+            /* 32x32-pixel tiles, row by row across the stride, each row-major. */
+            for (unsigned c = 0; c < count;) {
+                const unsigned x = x0 + c, end = MIN(count, c + (32 - x % 32));
+                const uint32_t at = sgx_pbe_offset(true, stride, x, y);
+
+                if (!isp_write(s, address + at * bpp, line + c * bpp, (end - c) * bpp,
+                               "PBE store")) {
+                    return false;
+                }
+                c = end;
+            }
+        } else if (!isp_write(s, address + (y * stride + x0) * bpp, line, bytes, "PBE store")) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Source words a pixel of PBE format takes in the output buffer (sgx_pbe_pack). */
+static unsigned isp_pbe_words(uint32_t format)
+{
+    switch (format) {
+    case SGX_PBE_F16F16F16F16_ABGR:
+    case SGX_PBE_F16F16F16F16_RGBA:
+    case SGX_PBE_U8U8U8U8_ABGR_F16:
+    case SGX_PBE_U2F10F10F10_ABGR_F16:
+    case SGX_PBE_F32F32_GR:
+        return 2;
+    default:
+        return 1;
+    }
+}
+
+/*
+ * The pixel event program for a tile (EVENT_PIXEL_PDS_EXEC/DATA), run on the tile's core
+ * for each partition with IF0, or with IF1 for the end of the render. Its EMITPIX leaves
+ * the PBE packet. An end-of-tile task's o0..o127 are the partition (isp_partition_sample):
+ * it starts with the pixels' first words there, and what it writes there is what the PBE
+ * stores. EVENT_PIXEL_PDS_INFO names no pipe; a partition's task runs on the pipe that
+ * holds it. Open: the pipe, how many end-of-tile tasks a tile runs, and a
+ * two-word format's partition, whose writes are not kept here.
+ */
+static bool isp_pixel_event(Isp *isp, unsigned tx, unsigned ty, unsigned partition, bool eor)
+{
+    Psp2Sgx *s = isp->s;
+    const unsigned owner = (tx & 1) | ((ty & 1) << 1);
+    const uint32_t first = s->next_id;
+    SgxThread *task[SGX_MAX_THREADS];
+    unsigned tasks = 0;
+    static bool warned_wide;
+    bool ok;
+
+    if (!sgx_run_pds(s, s->regs[0xa5c / 4] & ~15u, s->regs[0xa60 / 4] & 31, tx | (ty << 9), 0, 0,
+                     owner + 1, SGX_PDSSB3_DM_PIXEL | (partition / 2) << SGX_PDSSB3_PIPE_SHIFT,
+                     !eor, eor, NULL, NULL)) {
+        return false;
+    }
+    for (unsigned n = 0; n < SGX_MAX_THREADS && !eor; n++) {
+        SgxThread *t = &s->thread[n];
+
+        if (t->active && t->id > first) {
+            for (unsigned w = 0; w < SGX_NREG; w++) {
+                t->o[w] = isp->o[isp_partition_sample(partition, w)][0];
+            }
+            task[tasks++] = t;
+        }
+    }
+    ok = isp_run_new_threads(isp, first, eor ? "end-of-render" : "end-of-tile") &&
+         s->pbe_pending;
+    for (unsigned k = 0; k < tasks && ok; k++) {
+        const bool wide = isp_pbe_words(s->pbe_words[0] & 0xf3fe0000) > 1;
+
+        for (unsigned w = 0; w < SGX_NREG; w++) {
+            uint32_t *word = &isp->o[isp_partition_sample(partition, w)][0];
+
+            if (task[k]->o[w] == *word) {
+                continue;
+            }
+            if (!wide) {
+                *word = task[k]->o[w];
+            } else if (!warned_wide) {
+                warned_wide = true;
+                isp_warn(isp, "end-of-tile task writes the partition of PBE format %08x; "
+                         "not modelled", s->pbe_words[0]);
+            }
+        }
+    }
+    return ok;
+}
+
+/* ------------------------------------------------------------------ *
+ * The render
+ * ------------------------------------------------------------------ */
+
+static bool isp_tile(Isp *isp, unsigned tx, unsigned ty)
+{
+    Psp2Sgx *s = isp->s;
+    const unsigned owner = (tx & 1) | ((ty & 1) << 1);
+    const unsigned t = ty * isp->tiles_x + tx;
+    uint32_t header = 0;
+
+    isp->tx = tx;
+    isp->ty = ty;
+    isp->owner = owner;
+    if (!sgx_vread(s, isp->regions[owner] + sgx_region_index(&isp->l, tx, ty) * 12, 4, &header,
+                   "ISP region")) {
+        return false;
+    }
+    /*
+     * TE_RGNHDR_INIT marks every tile EMPTY in all four cores' arrays, and a TA clears it
+     * in the array of the TE core it ran on for the tiles its geometry touches. A tile
+     * EMPTY in all four is skipped whole: no background, depth load or store, or pixels,
+     * and the target keeps its bytes.
+     */
+    isp->empty = header & RGN_EMPTY;
+    for (unsigned core = 0; core < SGX_NCORES && isp->empty; core++) {
+        uint32_t other;
+
+        if (core != owner &&
+            !sgx_vread(s, isp->regions[core] + sgx_region_index(&isp->l, tx, ty) * 12, 4,
+                       &other, "ISP region")) {
+            return false;
+        }
+        isp->empty = core == owner || (other & RGN_EMPTY);
+    }
+    if (isp->empty) {
+        return true;
+    }
+    for (unsigned n = 0; n < ISP_TILE_SAMPLES; n++) {
+        isp->depth[n] = isp->bg_depth;
+        isp->stencil[n] = isp->bg_stencil;
+        isp->tag[n] = ISP_TAG_NONE;
+        memset(isp->o[n], 0, sizeof(isp->o[n]));
+    }
+    isp_zls(isp, header, false);
+    if (isp->bg_prim != UINT32_MAX) {
+        const IspPrim *p = isp_prim(isp, isp->bg_prim);
+
+        for (unsigned n = 0; n < ISP_TILE_SAMPLES; n++) {
+            int64_t x, y;
+            bool in = true;
+
+            isp_sample_xy(isp, n, &x, &y);
+            for (unsigned e = 0; e < p->edges && in; e++) {
+                in = sgx_isp_inside(&p->edge[e], x, y);
+            }
+            if (in) {
+                isp->tag[n] = isp->bg_prim + ISP_TAG_PRIM;
+                isp->pending = true;
+            }
+        }
+    }
+    for (uint32_t n = isp->bin_start[t]; n < isp->bin_start[t + 1]; n++) {
+        isp_prim_tile(isp, isp->bin[n]);
+    }
+    isp_flush(isp);
+    isp_zls(isp, header, true);
+    for (unsigned partition = 0; partition < ISP_PARTITIONS; partition++) {
+        if (!isp_pixel_event(isp, tx, ty, partition, false)) {
+            isp_warn(isp, "tile %u,%u partition %u: no PBE packet", tx, ty, partition);
+            return false;
+        }
+        if (!isp_pbe(isp, partition)) {
+            return false;
+        }
+        s->pbe_pending = 0;
+    }
+    /*
+     * The tile's core goes into its region header's RENDERCORE (bits 24..25): the DevKit's
+     * 2x2-tile render reads back cores 0 to 3 for tiles (0,0), (1,0), (0,1) and (1,1).
+     * DevKit probe: when in the tile the ISP writes it, and whether through the SLC.
+     */
+    header = cpu_to_le32((header & ~0x03000000u) | owner << 24);
+    return isp_write(s, isp->regions[owner] + sgx_region_index(&isp->l, tx, ty) * 12,
+                     (const uint8_t *)&header, 4, "ISP region header");
+}
+
+/* The rendered surface read back as the PBE stored it, for the frame stream. */
+static void isp_frame_record(Isp *isp, uint32_t packet0, uint32_t address, unsigned stride,
+                            unsigned width, unsigned height)
+{
+    Psp2Sgx *s = isp->s;
+    const uint32_t format = packet0 & 0xf3fe0000;
+    const bool tiled = ((packet0 >> 26) & 3) == 1;
+    const unsigned bpp = sgx_pbe_bytes(format);
+    g_autofree uint8_t *pixels = NULL;
+    g_autofree uint8_t *rgba = NULL;
+    const uint8_t *src;
+
+    if (!psp2_frame_stream_enabled() || !width || !height || width > 4096 ||
+        height > 4096 || !bpp) {
+        return;
+    }
+    pixels = g_malloc0((size_t)width * height * bpp);
+    for (unsigned y = 0; y < height; y++) {
+        for (unsigned x = 0; x < width; x += tiled ? 32 - x % 32 : width) {
+            const unsigned run = tiled ? MIN(width - x, 32 - x % 32) : width;
+            const uint32_t at = sgx_pbe_offset(tiled, stride, tiled ? x : 0, y);
+
+            sgx_vread_bytes(s, address + at * bpp, pixels + ((size_t)y * width + x) * bpp,
+                            run * bpp, "ISP frame readback");
+        }
+    }
+    src = pixels;
+    if (bpp != 4 || format == SGX_PBE_F32_R || format == SGX_PBE_U8U8U8U8_ABGR_F16 ||
+        format == SGX_PBE_U2F10F10F10_ABGR_F16) {
+        if (bpp != 4 || format == SGX_PBE_F32_R) {
+            rgba = g_malloc((size_t)width * height * 4);
+            sgx_frame_preview(pixels, rgba, width * height, format);
+            src = rgba;
+        }
+    }
+    {
+        const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        g_autofree char *meta = g_strdup_printf("{\"gpu_address\":%u,\"format\":%u,"
+                                                "\"renderer\":\"software\"}", address, format);
+
+        psp2_frame_stream_write(PSP2_FRAME_SGX, now, src, width, height, address, true, meta);
+    }
+}
+
+void sgx_isp_soft_tick(Psp2Sgx *s)
+{
+    const uint32_t directory = (s->regs[SGX_BIF_BANK0 / 4] >> 12) & 15;
+    Isp *isp;
+    uint32_t word = 0, packet[6] = { 0 }, packet_sideband = 0;
+    const char *failure = NULL;
+    bool ok = false;
+
+    if (s->isp_status != 1) {
+        return;
+    }
+    s->isp_status = 2;
+    if (directory > 7 || !sgx_scenes_owned(s) || s->pbe_pending) {
+        return;
+    }
+    isp = g_new0(Isp, 1);
+    isp->s = s;
+    isp->vertices = g_array_new(false, false, sizeof(IspVertex));
+    isp->prims = g_array_new(false, false, sizeof(IspPrim));
+    /* The ISP's own context: not the TA's, which isp->ta keeps meanwhile. */
+    sgx_ta_context_swap(s, &isp->ta);
+    s->isp_directory = s->regs[(directory ? SGX_BIF_DIR_LIST_BASE1 + (directory - 1) * 4 :
+                                SGX_BIF_DIR_LIST_BASE0) / 4];
+    sgx_isp_tlb_flush(s);
+    s->isp_executing = true;
+    sgx_tex_invalidate(s);
+
+    failure = "region layout";
+    if (!sgx_isp_regions(s, &isp->l, isp->regions)) {
+        goto done;
+    }
+    /*
+     * An on-screen region header's second word points to the control stream to render,
+     * which names one of the waiting scenes.
+     */
+    failure = "retained scene";
+    if (!sgx_vread(s, isp->regions[0] + sgx_region_index(&isp->l, 0, 0) * 12 + 4, 4, &word,
+                   "ISP control")) {
+        goto done;
+    }
+    for (unsigned n = 0; n < SGX_MAX_SCENES && !isp->scene; n++) {
+        if (s->scene[n].owned &&
+            word == s->scene[n].pages[0] * 4096 + sgx_scene_control(&s->scene[n])) {
+            isp->scene = &s->scene[n];
+        }
+    }
+    if (!isp->scene) {
+        goto done;
+    }
+    isp->sx = isp->l.samples_x;
+    isp->sy = isp->l.samples_y;
+    isp->tiles_x = isp->l.xmax + 1;
+    isp->tiles_y = isp->l.ymax + 1;
+    /*
+     * ISP_MULTISAMPLECTL (0x4c8) holds sample i's position in its pixel in sixteenths, x
+     * in nibble 2i and y in 2i + 1; sample i is the (i % samples_x, i / samples_x) sample of
+     * the pixel in the tile. MULTISAMPLECTL2's XY4 (0x4cc, enabled by bit 8) is the point
+     * the iterators evaluate at, otherwise sample 0's.
+     * Open: the sample order within a pixel, and where a pixel iterates.
+     */
+    {
+        const uint32_t ctl = s->regs[0x4c8 / 4], ctl2 = s->regs[0x4cc / 4];
+
+        for (unsigned i = 0; i < 4; i++) {
+            isp->sample_pos[i][0] = (ctl >> (8 * i)) & 15;
+            isp->sample_pos[i][1] = (ctl >> (8 * i + 4)) & 15;
+        }
+        isp->iter_pos[0] = ctl2 & 0x100 ? ctl2 & 15 : isp->sample_pos[0][0];
+        isp->iter_pos[1] = ctl2 & 0x100 ? (ctl2 >> 4) & 15 : isp->sample_pos[0][1];
+    }
+    isp->zls = s->regs[0x480 / 4];
+    memset(isp->secondary, 0, sizeof(isp->secondary));
+    failure = "background object";
+    if (!isp_setup_background(isp)) {
+        goto done;
+    }
+    isp->draws = g_new0(IspDraw, MAX(isp->scene->draw_count, 1u));
+    for (unsigned draw = 0; draw < isp->scene->draw_count; draw++) {
+        isp_setup_draw(isp, draw);
+    }
+    isp->bin_start = g_new0(uint32_t, isp->tiles_x * isp->tiles_y + 1);
+    isp_bin(isp);
+    EVENTLOG(s, "render start exec=%08x/%08x software draws=%u prims=%u", s->regs[0xa5c / 4],
+             s->regs[0xa60 / 4], isp->scene->draw_count, isp->prims->len);
+    for (unsigned ty = 0; ty < isp->tiles_y; ty++) {
+        for (unsigned tx = 0; tx < isp->tiles_x; tx++) {
+            isp_service(isp);
+            if (!isp_tile(isp, tx, ty)) {
+                failure = "tile";
+                goto done;
+            }
+            if (tx == 0 && ty == 0) {
+                memcpy(packet, s->pbe_words, sizeof(packet));
+                packet_sideband = s->pbe_sideband;
+            }
+        }
+    }
+    failure = "end-of-render event";
+    if (!isp_pixel_event(isp, isp->l.xmax, isp->l.ymax, 0, true) || s->pbe_words[0]) {
+        goto done;
+    }
+    s->pbe_pending = 0;
+    s->isp_status = 3;
+    ok = true;
+    failure = NULL;
+
+done:
+    s->isp_executing = false;
+    sgx_isp_tlb_flush(s);
+    sgx_ta_context_swap(s, &isp->ta);
+    if (ok) {
+        const unsigned width = MIN((packet[5] & 0xfff) + 1,
+                                   isp->tiles_x * (ISP_TILE / isp->sx));
+        const unsigned height = MIN(((packet[5] >> 12) & 0xfff) + 1,
+                                    isp->tiles_y * (ISP_TILE / isp->sy));
+        bool reclaimed;
+
+        if (PSP2_ENV_SET("PSP2_SGX_TIMING")) {
+            fprintf(stderr, "psp2.sgx software render %ux%u at %08x format %08x sideband %x "
+                    "draws=%u prims=%u quads=%" PRIu64
+                    " instances=%" PRIu64 " failed=%" PRIu64 " steps=%" PRIu64
+                    " invalid-writes=%" PRIu64 " %.1f ms\n",
+                    width, height, packet[1], packet[0] | (packet[2] & 0) | (packet[5] & 0),
+                    packet_sideband,
+                    isp->scene->draw_count, isp->prims->len, isp->quads,
+                    isp->instances, isp->failed_quads, isp->steps, isp->invalid_writes,
+                    (g_get_monotonic_time() - started) / 1000.0);
+        }
+        s->isp_executing = true;
+        s->isp_directory = s->isp_directory;
+        isp_diagnostics(isp, packet[0], packet[1] & ~3u, ((packet[2] & 0x3fff) + 1) * 2,
+                        width, height);
+        s->isp_executing = false;
+        failure = s->pds_count == SGX_MAX_PDS ? "PDS queue full" :
+                  (s->regs[0x4a58 / 4] & 0x40001) != 0x40001 ? "event enable" : NULL;
+        /*
+         * The render returns its pages to the 3D free list in its own memory context,
+         * BIF_BANK0 INDEX_3D (isp_directory), the one it read its control stream in.
+         * DPM_3D_PAGE_TABLE_BASE is a device address in the parameter buffer's context:
+         * a libgxm render ran with BIF_BANK0 0x1017 (3D and TA directory 1, EDM 7) and
+         * its table at 0x24fa2000, the TA's table. With the TA's context back in place and
+         * no TA running, the reclaim translated through the EDM's directory 7, read the
+         * free head's link as 0 and withheld the render's completion.
+         */
+        reclaimed = !failure && sgx_scene_reclaim(s, isp->scene, &failure);
+        s->exec.isp_executing = false;
+        if (reclaimed) {
+            s->regs[SGX_EVENT_STATUS / 4] |= 0x40001;
+            s->regs[(0x4000 + SGX_EVENT_STATUS) / 4] |= 0x40001;
+            sgx_queue_pds(s, s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_EXEC) / 4] & ~15u,
+                          s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_DATA) / 4] & 31,
+                          0xc, 0, 1, sgx_event_sideband(s, SGX_CORE_BANK(0)));
+            sgx_update_irq(s);
+            s->isp_status = 0;
+        } else {
+            isp_warn(isp, "render completion withheld: %s", failure ? failure : "reclaim");
+        }
+    } else {
+        isp_warn(isp, "render failed: %s (tile %u,%u)", failure ? failure : "?", isp->tx,
+                 isp->ty);
+        s->pbe_pending = 0;
+    }
+    g_array_free(isp->vertices, true);
+    g_array_free(isp->prims, true);
+    g_free(isp->draws);
+    g_free(isp->bin_start);
+    g_free(isp->bin);
+    g_free(isp);
+}

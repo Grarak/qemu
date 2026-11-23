@@ -44,7 +44,7 @@ bool sgx_region_layout(Psp2Sgx *s, SgxRegionLayout *layout)
  * the numbering gpu_es4 gives its render targets with two samples in Y only
  * and in each axis; MASTER_ISP_RGN must then hold the scaled array.
  */
-static bool sgx_isp_regions(Psp2Sgx *s, SgxRegionLayout *l, uint32_t bases[SGX_NCORES])
+bool sgx_isp_regions(Psp2Sgx *s, SgxRegionLayout *l, uint32_t bases[SGX_NCORES])
 {
     uint32_t x = s->regs[0x520 / 4], y = s->regs[0x524 / 4], stride = s->regs[0x528 / 4];
     uint32_t size = s->regs[0x451c / 4], mode = s->regs[0x42c / 4];
@@ -783,6 +783,88 @@ void sgx_vertex_drop(Psp2Sgx *s)
     sgx_vertex_clear(s);
 }
 
+/*
+ * Takes the running TA's next draw in its scene: its state words now, its vertices
+ * when they are stored. False when the scene cannot hold it.
+ */
+static bool sgx_scene_reserve_draw(Psp2Sgx *s, unsigned *draw_out)
+{
+    SgxScene *scene = &s->scene[s->ta_scene];
+    const unsigned draw = scene->draw_count;
+    const uint64_t words = scene->draw_words + SGX_DRAW_STATE +
+                           (uint64_t)s->ta_index_count * SGX_DRAW_VERTEX;
+
+    QEMU_BUILD_BUG_ON(sizeof(SgxVertexOutput) != SGX_DRAW_VERTEX * 4);
+    if (s->ta_index_count < (s->ta_primitive == 2 ? 1 : s->ta_primitive == 1 ? 2 : 3) ||
+        s->ta_draw_state_count != SGX_DRAW_STATE ||
+        draw >= SGX_MAX_DRAWS || words > SGX_MAX_DRAW_WORDS) {
+        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: host vertices: unsupported draw "
+                      "vertices=%u state=%u draws=%u words=%" PRIu64 "\n",
+                      s->ta_index_count, s->ta_draw_state_count, draw, words);
+        return false;
+    }
+    if (draw == scene->draw_capacity) {
+        scene->draw_capacity = MAX(draw * 2, 16);
+        scene->offset = g_renew(uint32_t, scene->offset, scene->draw_capacity);
+        scene->vertices = g_renew(uint32_t, scene->vertices, scene->draw_capacity);
+        scene->primitive = g_renew(uint32_t, scene->primitive, scene->draw_capacity);
+    }
+    if (words > scene->word_capacity) {
+        scene->word_capacity = MIN(MAX(words, (uint64_t)scene->word_capacity * 2),
+                                   SGX_MAX_DRAW_WORDS);
+        scene->draw = g_renew(uint32_t, scene->draw, scene->word_capacity);
+    }
+    scene->offset[draw] = scene->draw_words;
+    scene->vertices[draw] = s->ta_index_count;
+    scene->primitive[draw] = s->ta_primitive;
+    memcpy(sgx_draw_state(scene, draw), s->ta_draw_state, SGX_DRAW_STATE * 4);
+    scene->draw_words = words;
+    scene->draw_count++;
+    *draw_out = draw;
+    return true;
+}
+
+/*
+ * The vertex tasks on the USSE: each vertex's task a thread with the PA words the TA's
+ * PDS program loaded and the TA's secondary attributes, run until it ends; its EMITVTX
+ * hands the MTE the output buffer, the position in o0..o3 and the outputs after it.
+ * Open: what an output buffer word the program does not write holds when the MTE
+ * takes it. Zero is taken, but w, which gxm's 2D programs leave unwritten, as 1.
+ */
+#define SGX_VERTEX_STEPS (1u << 20)
+
+static bool sgx_usse_vertices(Psp2Sgx *s, uint32_t task, SgxVertexOutput *out, Error **errp)
+{
+    for (unsigned n = 0; n < s->ta_vertex_count; n++) {
+        SgxThread t = { .active = 1, .next_phase = -1, .cbase = task & 15,
+                        .pc = (task >> 4) & 0xfffff, .id = ++s->next_id };
+        const uint64_t stops = s->usse_stops;
+        const float one = 1.0f;
+        unsigned steps = 0;
+
+        memcpy(t.pa, s->ta_vertex_pa + (size_t)n * SGX_NREG, sizeof(t.pa));
+        memcpy(&t.o[3], &one, sizeof(one));
+        s->ta_vertex_emitted = false;
+        while (t.active && !s->ta_failed && steps++ < SGX_VERTEX_STEPS) {
+            sgx_step(s, &t);
+        }
+        if (t.active || s->ta_failed || s->usse_stops != stops || !s->ta_vertex_emitted) {
+            error_setg(errp, "vertex %u of task %08x %s at %u:0x%05x%s%s", n, task,
+                       t.active ? "did not end" : s->usse_stops != stops ? "stopped" :
+                       !s->ta_vertex_emitted ? "ended without EMITVTX" : "failed the TA",
+                       t.cbase, t.pc, s->usse_stops != stops ? ": " : "",
+                       s->usse_stops != stops ? s->usse_stop_why : "");
+            if (t.active) {
+                sgx_thread_end(s, &t);
+            }
+            return false;
+        }
+        memcpy(out[n].position, s->ta_vertex_out, sizeof(out[n].position));
+        memcpy(out[n].varying, s->ta_vertex_out + 4, sizeof(out[n].varying));
+    }
+    return true;
+}
+
 /* Host vertex execution is synchronous: host load delays execution, not guest
  * GPU time. It never writes guest memory or events.
  */
@@ -815,6 +897,27 @@ static bool sgx_host_vertices(Psp2Sgx *s)
                           s->ta_vertex_task[1], s->ta_vertex_task[2]);
             return false;
         }
+    }
+    if (sgx_isp_soft()) {
+        unsigned draw;
+
+        positions = g_new(SgxVertexOutput, s->ta_vertex_count);
+        if (!sgx_usse_vertices(s, task, positions, &err)) {
+            static unsigned reported;
+
+            /* The TA stops at this draw, so the GPU locks up: say why, the first times. */
+            if (reported++ < 16) {
+                error_report("psp2.sgx: %s", error_get_pretty(err));
+            }
+            error_free(err);
+            return false;
+        }
+        if (!sgx_scene_reserve_draw(s, &draw)) {
+            return false;
+        }
+        sgx_vertex_store(s, s->ta_scene, draw, positions, s->ta_vertex_remap,
+                         s->ta_index_count, true);
+        return true;
     }
     /* PHAS successors are absolute within the selected USE code heap, so the
      * task's instruction index goes with its code. The window may run past the
@@ -871,37 +974,11 @@ static bool sgx_host_vertices(Psp2Sgx *s)
             return sgx_host_vertices_failed(s, task, code, err);
         }
     }
-    SgxScene *scene = &s->scene[s->ta_scene];
-    const unsigned draw = scene->draw_count;
-    const uint64_t words = scene->draw_words + SGX_DRAW_STATE +
-                           (uint64_t)s->ta_index_count * SGX_DRAW_VERTEX;
+    unsigned draw;
 
-    QEMU_BUILD_BUG_ON(sizeof(SgxVertexOutput) != SGX_DRAW_VERTEX * 4);
-    if (s->ta_index_count < (s->ta_primitive == 2 ? 1 : s->ta_primitive == 1 ? 2 : 3) ||
-        s->ta_draw_state_count != SGX_DRAW_STATE ||
-        draw >= SGX_MAX_DRAWS || words > SGX_MAX_DRAW_WORDS) {
-        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: host vertices: unsupported draw "
-                      "vertices=%u state=%u draws=%u words=%" PRIu64 "\n",
-                      s->ta_index_count, s->ta_draw_state_count, draw, words);
+    if (!sgx_scene_reserve_draw(s, &draw)) {
         return false;
     }
-    if (draw == scene->draw_capacity) {
-        scene->draw_capacity = MAX(draw * 2, 16);
-        scene->offset = g_renew(uint32_t, scene->offset, scene->draw_capacity);
-        scene->vertices = g_renew(uint32_t, scene->vertices, scene->draw_capacity);
-        scene->primitive = g_renew(uint32_t, scene->primitive, scene->draw_capacity);
-    }
-    if (words > scene->word_capacity) {
-        scene->word_capacity = MIN(MAX(words, (uint64_t)scene->word_capacity * 2),
-                                   SGX_MAX_DRAW_WORDS);
-        scene->draw = g_renew(uint32_t, scene->draw, scene->word_capacity);
-    }
-    scene->offset[draw] = scene->draw_words;
-    scene->vertices[draw] = s->ta_index_count;
-    scene->primitive[draw] = s->ta_primitive;
-    memcpy(sgx_draw_state(scene, draw), s->ta_draw_state, SGX_DRAW_STATE * 4);
-    scene->draw_words = words;
-    scene->draw_count++;
     if (!device) {
         sgx_vertex_store(s, s->ta_scene, draw, positions, s->ta_vertex_remap,
                          s->ta_index_count, true);
@@ -1419,7 +1496,7 @@ void sgx_ta_tick(Psp2Sgx *s)
             }
             s->ta_draw_state_count = s->ta_state_count;
             memcpy(s->ta_draw_state, s->ta_state, sizeof(s->ta_state));
-            if (!s->renderer || !sgx_host_vertices(s)) {
+            if ((!s->renderer && !sgx_isp_soft()) || !sgx_host_vertices(s)) {
                 s->ta_status = 2;
                 goto done;
             }
@@ -1462,10 +1539,6 @@ void sgx_ta_tick(Psp2Sgx *s)
                               s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_DATA) / 4] & 31,
                               0x10, 0, 1, sgx_event_sideband(s, SGX_CORE_BANK(0)));
                 sgx_update_irq(s);
-                TRACE(s, "SGX experimental native scene TA finished; page retained for ISP\n");
-            }
-            for (unsigned r = 0; r < SGX_NREG; r++) {
-                TRACE2(s, "SGX TA EDM sa[%u]=%08x\n", r, s->sa[r]);
             }
             goto done;
         }
@@ -1634,7 +1707,12 @@ static SgxRenderProgressResult sgx_tile_pass_progress(void *opaque)
     return sgx_tile_pass_tile(p) ? SGX_PROGRESS_WORKED : SGX_PROGRESS_IDLE;
 }
 
-static bool sgx_scene_reclaim(Psp2Sgx *s, SgxScene *scene, const char **failure)
+/*
+ * The render's DPM deallocation. It reads and links the page table through the render's
+ * memory context (BIF_BANK0 INDEX_3D), which the caller has in place: the ISP's borrowed
+ * TA context in sgx_isp_tick, isp_executing in sgx_isp_soft_tick.
+ */
+bool sgx_scene_reclaim(Psp2Sgx *s, SgxScene *scene, const char **failure)
 {
     uint32_t table = s->regs[0x600 / 4] & ~15u;
     uint32_t status = s->regs[0x70c / 4], head = status & 65535;
@@ -1844,18 +1922,6 @@ static Psp2SgxTargetFormat sgx_frame_target(uint32_t format, unsigned bpp, bool 
            bpp == 8 || converted ? PSP2_SGX_TARGET_RGBA16F : PSP2_SGX_TARGET_RGBA8;
 }
 
-/* A half float as an unsigned 10-bit float, rounded to nearest even; negatives are 0. */
-static uint32_t sgx_f10_from_half(uint16_t h)
-{
-    if (h & 0x8000) {
-        return (h & 0x7fff) > 0x7c00 ? 0x3ff : 0;       /* a NaN stays one */
-    }
-    if (h >= 0x7c00) {
-        return h > 0x7c00 ? 0x3ff : 0x3e0;
-    }
-    return (h + 0xf + ((h >> 5) & 1)) >> 5;
-}
-
 /*
  * Guest U2F10F10F10 pixels to the renderer's RGBA16F ones, or back. The F10
  * fields share the half float's exponent bias, so they widen by a shift.
@@ -1949,6 +2015,12 @@ static bool sgx_frame_span(const hwaddr *pages, unsigned origin, uint8_t *data,
     return true;
 }
 
+/* A ZLS base register's address: an offset from BIF_ZLS_REQ_BASE (psp2-sgx-isp.c isp_zls). */
+static uint32_t sgx_zls_address(Psp2Sgx *s, unsigned reg)
+{
+    return (s->regs[0x0cb0 / 4] & 0xfff00000) + (s->regs[reg / 4] & ~15u);
+}
+
 /*
  * A linear depth-stencil buffer's rows between zs and GPU virtual memory: each
  * row is ZLSEXTENT tiles of I24ZI8S words, of which the frame's width are used.
@@ -1981,7 +2053,7 @@ static bool sgx_zls_rows(Psp2Sgx *s, uint32_t zls, uint32_t base, uint32_t *zs,
 }
 
 /* Diagnostic recording only: RGBA F16 or RG F32 guest pixels clamped to RGBA8. */
-static void sgx_frame_preview(const uint8_t *src, uint8_t *rgba, unsigned pixels, uint32_t format)
+void sgx_frame_preview(const uint8_t *src, uint8_t *rgba, unsigned pixels, uint32_t format)
 {
     if (format == SGX_PBE_U8_R) {
         for (unsigned n = 0; n < pixels; n++) {
@@ -2053,6 +2125,10 @@ void sgx_isp_tick(Psp2Sgx *s)
     Error *err = NULL;
     const char *failure = "entry state";
 
+    if (sgx_isp_soft()) {
+        sgx_isp_soft_tick(s);
+        return;
+    }
     if (s->isp_status != 1) {
         return;
     }
@@ -2210,7 +2286,7 @@ void sgx_isp_tick(Psp2Sgx *s)
     if (zloads && (zls & 0x00e0d002) == 0x00204002 && samples == 1 &&
         (((zls >> 3) & 0xff) + 1) * 32 >= width) {
         zload = g_new(uint32_t, (size_t)width * height);
-        if (!sgx_zls_rows(s, zls, s->regs[0x0484 / 4] & ~15u, zload, width, height, false)) {
+        if (!sgx_zls_rows(s, zls, sgx_zls_address(s, 0x0484), zload, width, height, false)) {
             failure = "depth load mapping";
             goto done;
         }
@@ -2340,7 +2416,7 @@ void sgx_isp_tick(Psp2Sgx *s)
         sgx_frame_f10(pixels, converted, width * height, false);
     }
     /* ZSTORE_BASE is a GPU virtual address. */
-    if (zstore && !sgx_zls_rows(s, zls, s->regs[0x0488 / 4] & ~15u, zstore, width, height,
+    if (zstore && !sgx_zls_rows(s, zls, sgx_zls_address(s, 0x0488), zstore, width, height,
                                 true)) {
         failure = "depth store mapping";
         goto done;
@@ -2386,6 +2462,7 @@ void sgx_isp_tick(Psp2Sgx *s)
         static struct { uint32_t address; unsigned renders; } targets[32];
         static unsigned used;
         unsigned t = 0;
+        g_autofree char *stem = sgx_target_dump_stem(framebuffer, width, height);
 
         while (t < used && targets[t].address != framebuffer) {
             t++;
@@ -2393,12 +2470,10 @@ void sgx_isp_tick(Psp2Sgx *s)
         if (t == used && used < ARRAY_SIZE(targets)) {
             targets[used++].address = framebuffer;
         }
-        if (t < ARRAY_SIZE(targets) && !(targets[t].renders++ % 64)) {
-            const char *dir = g_getenv("PSP2_SGX_TARGETDUMP");
-            g_autofree char *name = g_strdup_printf("%s/target-%08x-%ux%u.ppm", dir,
-                                                    framebuffer, width, height);
-            g_autofree char *alpha_name = g_strdup_printf("%s/target-%08x-%ux%u-a.pgm", dir,
-                                                          framebuffer, width, height);
+        if (t < ARRAY_SIZE(targets) && stem &&
+            (!(targets[t].renders++ % 64) || PSP2_ENV_SET("PSP2_SGX_TARGETDUMP_FIRST"))) {
+            g_autofree char *name = g_strdup_printf("%s.ppm", stem);
+            g_autofree char *alpha_name = g_strdup_printf("%s-a.pgm", stem);
             g_autofree uint8_t *rgba = NULL;
             const uint8_t *src = pixels;
             GString *ppm = g_string_new(NULL);

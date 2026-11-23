@@ -1,0 +1,180 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-only
+ * Copyright (c) 2026 Willi Ye
+ */
+/*
+ * Vita SGX software 3D back end: the ISP's per-sample rules and the PBE's pixel packing,
+ * kept apart from the render so the unit tests can check them.
+ */
+#ifndef HW_ARM_PSP2_SGX_ISP_H
+#define HW_ARM_PSP2_SGX_ISP_H
+
+/*
+ * Sony's GXM colour formats are the PBE source 0 format bits. A packed pixel
+ * lists its components high to low in swizzle order (gxm/constants.h:
+ * U5U5U5U1_RGBA is U1U5U5U5 with the RGBA swizzle), so an RGBA F16F16F16F16
+ * pixel stores half-float words A, B, G, R.
+ */
+#define SGX_PBE_U8U8U8U8_ABGR     0x00000000
+#define SGX_PBE_F16F16F16F16_ABGR 0x01000000
+#define SGX_PBE_F16F16F16F16_RGBA 0x01200000
+/* Base F32F32 with swizzle GR: the low float is red, as VK_FORMAT_R32G32_SFLOAT stores it. */
+#define SGX_PBE_F32F32_GR         0x11000000
+/*
+ * Pack mode 4 of PMODEEXT mode 2, EXTMODE2_A2F10F10F10 (gxm U2F10F10F10 ABGR,
+ * 0x41000000), with SRCFORM_F16 (bit 25): the shader hands over half floats and
+ * the PBE packs red, green and blue into 10-bit unsigned floats (five exponent
+ * bits biased by 15, five mantissa bits) from bit 0 up, under a 2-bit alpha.
+ */
+#define SGX_PBE_U2F10F10F10_ABGR_F16 0x43000000
+/*
+ * Pack mode 1 of PMODEEXT mode 1, EXTMODE1_F32 (gxm F32 R, 0x10000000 under the
+ * extension bit): one float a pixel, the shader's o0. A game renders a 32x32
+ * luminance-sized target this way.
+ */
+#define SGX_PBE_F32_R             0x10800000
+/*
+ * U8U8U8U8 ABGR with SRCFORM_F16 (bit 25): the shader hands over half floats and the
+ * PBE rounds them to bytes. Under the sideband's GAMMACORRECT (bits 13..12, value 1)
+ * it encodes red, green and blue as sRGB on the way,
+ * as a game's final 768x384 pass stores its image.
+ */
+#define SGX_PBE_U8U8U8U8_ABGR_F16 0x02000000
+/*
+ */
+#define SGX_PBE_U8_R              0x80800000
+#define SGX_PBESB_GAMMA           0x1000
+
+/*
+ * An edge of a primitive in 1/16-pixel device coordinates, y down, directed so the inside
+ * lies to its right on the screen (f > 0 below).
+ */
+typedef struct SgxIspEdge {
+    int64_t ax, ay, dx, dy;
+    bool top_left;
+} SgxIspEdge;
+
+static inline void sgx_isp_edge(SgxIspEdge *e, int64_t ax, int64_t ay, int64_t bx, int64_t by)
+{
+    e->ax = ax;
+    e->ay = ay;
+    e->dx = bx - ax;
+    e->dy = by - ay;
+    /*
+     * The top-left rule: a sample exactly on an edge is inside when the edge is a top edge
+     * (horizontal, the inside below it) or a left edge (the inside to its right on the
+     * screen). With the winding used here, a top edge runs towards +x and a left edge
+     * towards -y. The ISP's own rule for samples on an edge is not documented.
+     */
+    e->top_left = e->dy < 0 || (e->dy == 0 && e->dx > 0);
+}
+
+static inline bool sgx_isp_inside(const SgxIspEdge *e, int64_t x, int64_t y)
+{
+    const int64_t f = e->dx * (y - e->ay) - e->dy * (x - e->ax);
+
+    return f > 0 || (f == 0 && e->top_left);
+}
+
+/* ISPA DCMPMODE and ISPC SCMP: NEVER, LT, EQ, LE, GT, NE, GE, ALWAYS of a to b. */
+static inline bool sgx_isp_compare(unsigned mode, double a, double b)
+{
+    switch (mode & 7) {
+    case 0: return false;
+    case 1: return a < b;
+    case 2: return a == b;
+    case 3: return a <= b;
+    case 4: return a > b;
+    case 5: return a != b;
+    case 6: return a >= b;
+    default: return true;
+    }
+}
+
+/* The ISPC stencil operations: KEEP, ZERO, REPLACE, INCSAT, DECSAT, INVERT, INC, DEC. */
+static inline uint8_t sgx_isp_stencil_op(unsigned op, uint8_t value, uint8_t ref)
+{
+    switch (op & 7) {
+    case 0: return value;
+    case 1: return 0;
+    case 2: return ref;
+    case 3: return value == 255 ? 255 : value + 1;
+    case 4: return value ? value - 1 : 0;
+    case 5: return ~value;
+    case 6: return value + 1;
+    default: return value - 1;
+    }
+}
+
+/* ISPC with no ISPA CPRES: stencil ALWAYS, every operation KEEP, no masks. */
+#define SGX_ISPC_DEFAULT 0x0e000000
+
+/*
+ * One sample's stencil and depth tests under an object's ISPA and ISPC words: the stencil
+ * compares ISPA SREF and the stored value, both under SCMPMASK, with SCMP; the depth z
+ * compares with the stored depth under DCMPMODE when the stencil test passed. The stencil
+ * takes SOP1 (stencil fail) or SOP2 (depth fail), or SOP3 (pass) when apply_pass; the
+ * result writes only the SWMASK bits. Returns whether both tests passed.
+ */
+static inline bool sgx_isp_test(uint32_t ispa, uint32_t ispc, float z, float depth,
+                                uint8_t *stencil, bool apply_pass)
+{
+    const uint8_t ref = ispa & 0xff, cmp_mask = ispc >> 8, write_mask = ispc;
+    const uint8_t stored = *stencil;
+    const bool stencil_pass = sgx_isp_compare(ispc >> 25, ref & cmp_mask, stored & cmp_mask);
+    const bool pass = stencil_pass && sgx_isp_compare(ispa >> 22, z, depth);
+    const unsigned op = !stencil_pass ? ispc >> 22 : !pass ? ispc >> 19 : ispc >> 16;
+
+    if (!pass || apply_pass) {
+        *stencil = (stored & ~write_mask) | (sgx_isp_stencil_op(op, stored, ref) & write_mask);
+    }
+    return pass;
+}
+
+/* A passing sample's stencil after SOP3, for an object whose pass waited on its shader. */
+static inline uint8_t sgx_isp_stencil_pass(uint32_t ispa, uint32_t ispc, uint8_t stored)
+{
+    const uint8_t write_mask = ispc;
+
+    return (stored & ~write_mask) |
+           (sgx_isp_stencil_op(ispc >> 16, stored, ispa & 0xff) & write_mask);
+}
+
+/*
+ * One stored pixel of PBE format (SGX_PBE_*) from count samples' output words (four words
+ * a sample, samples[] indexing o): the downscale box-filters them and GAMMACORRECT encodes
+ * the average. Returns the bytes written to out, 0 for a format not modelled.
+ */
+unsigned sgx_pbe_pack(uint32_t format, bool gamma, const uint32_t (*o)[4],
+                      const unsigned *samples, unsigned count, uint8_t *out);
+
+/* Bytes a pixel of PBE format takes in memory. */
+unsigned sgx_pbe_bytes(uint32_t format);
+
+/*
+ * The tile sample (row-major, 32 a row) that word n of output partition p holds for a
+ * one-word format (psp2-sgx-isp.c, "Output partitions"): n's bits 0, 2, 3, 5 are x and
+ * 1, 4, 6 are y within the partition's 16x8 block, as the DevKit's end-of-tile writes
+ * land; partitions 2q and 2q + 1 are the upper and lower halves of quarter q = (q & 1,
+ * q >> 1), which is the modelled order.
+ */
+static inline unsigned sgx_partition_sample(unsigned p, unsigned n)
+{
+    const unsigned x = (n & 1) | ((n >> 1) & 6) | ((n >> 2) & 8);
+    const unsigned y = ((n >> 1) & 1) | ((n >> 3) & 2) | ((n >> 4) & 4);
+    const unsigned q = p / 2;
+
+    return ((q >> 1) * 16 + (p & 1) * 8 + y) * 32 + (q & 1) * 16 + x;
+}
+
+/*
+ * A pixel's index in a PBE surface of stride pixels a row: linear, or 32x32-pixel tiles
+ * row by row across the stride, each row-major (MEMLAYOUT 1).
+ */
+static inline uint32_t sgx_pbe_offset(bool tiled, unsigned stride, unsigned x, unsigned y)
+{
+    return tiled ? ((y / 32) * (stride / 32) + x / 32) * 1024 + (y % 32) * 32 + x % 32 :
+                   y * stride + x;
+}
+
+#endif

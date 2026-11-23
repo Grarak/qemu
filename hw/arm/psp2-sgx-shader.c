@@ -65,15 +65,7 @@ static bool vec_constant_value(const SgxVecOperand *op, unsigned channel, float 
                                Error **errp);
 
 /* A decoded texture sample; see smp_decode(). */
-typedef struct SmpInsn {
-    uint8_t dest_bank;          /* SGX_VEC_TEMP or SGX_VEC_PRIMARY */
-    uint8_t dest;               /* first result word */
-    bool f32;                   /* FCONV F32: four result words, otherwise two F16 words */
-    uint8_t lod_mode;
-    uint8_t drc;                /* the dependent read counter a WDF waits on */
-    bool cube;                  /* CDIM UVS: three coordinates, a cube map direction */
-    SgxVecOperand coord, state, lod;
-} SmpInsn;
+typedef SgxSmpInsn SmpInsn;
 
 static bool smp_decode(uint64_t insn, SmpInsn *smp, Error **errp);
 static void smp_quirks(const uint64_t *code, unsigned index, const SmpInsn *smp);
@@ -4024,6 +4016,20 @@ static bool vertex_test(const VertexTest *test, const SgxVecRegisters *regs, boo
     return true;
 }
 
+bool sgx_vec_test(uint64_t insn, const SgxVecRegisters *regs, unsigned *predicate,
+                  bool *condition, Error **errp)
+{
+    VertexTest test;
+    float result[4] = { 0 };
+
+    if (!vertex_test_decode(insn, &test, errp) || !vec_compute(&test.alu, regs, result, errp)) {
+        return false;
+    }
+    *predicate = test.predicate;
+    *condition = vec_condition(test.zero, test.sign, test.crcomb_and, result[test.channel]);
+    return true;
+}
+
 /*
  * An LD of 32-bit words:
  * absolute addressing without increment, a unified-store
@@ -6566,4 +6572,37 @@ void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
             }
         }
     }
+}
+
+float sgx_half_to_float(uint16_t half)
+{
+    return vec_from_half(half);
+}
+
+uint16_t sgx_float_to_half(float value)
+{
+    return vec_to_half(value);
+}
+
+/* A half float as an unsigned 10-bit float, rounded to nearest even; negatives are 0. */
+uint32_t sgx_f10_from_half(uint16_t h)
+{
+    if (h & 0x8000) {
+        return (h & 0x7fff) > 0x7c00 ? 0x3ff : 0;       /* a NaN stays one */
+    }
+    if (h >= 0x7c00) {
+        return h > 0x7c00 ? 0x3ff : 0x3e0;
+    }
+    return (h + 0xf + ((h >> 5) & 1)) >> 5;
+}
+
+bool sgx_smp_decode(uint64_t insn, SgxSmpInsn *smp, Error **errp)
+{
+    return smp_decode(insn, smp, errp);
+}
+
+bool sgx_vec_read(const SgxVecOperand *op, unsigned lane, const SgxVecRegisters *regs,
+                  float *value, Error **errp)
+{
+    return vec_read(op, lane, regs, value, errp);
 }

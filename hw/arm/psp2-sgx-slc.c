@@ -37,6 +37,7 @@
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "qemu/bswap.h"
+#include "qemu/bitmap.h"
 #include "qemu/lockable.h"
 #include "system/address-spaces.h"
 #include "system/memory.h"
@@ -93,9 +94,42 @@ static gpointer slc_page_key(hwaddr pa)
     return GUINT_TO_POINTER((guint)(pa / SLC_PAGE));
 }
 
+#define SLC_MAP_PAGES           (1u << 20)      /* the 32-bit physical address space */
+
 static void slc_busy_update(SgxSlc *c)
 {
     qatomic_set(&c->busy, g_hash_table_size(c->lines) + c->stores->len);
+    qatomic_set(&c->pending, c->stores->len + c->requests);
+}
+
+/* The lock-free page map sgx_slc_clean() reads: a page's bit is set while it holds lines. */
+static void slc_map_page(SgxSlc *c, hwaddr pa, bool held)
+{
+    const hwaddr page = pa / SLC_PAGE;
+    unsigned long *word = &c->page_map[BIT_WORD(page)];
+
+    if (page < SLC_MAP_PAGES) {
+        qatomic_set(word, held ? *word | BIT_MASK(page) : *word & ~BIT_MASK(page));
+    }
+}
+
+bool sgx_slc_clean(Psp2Sgx *s, hwaddr pa, unsigned length)
+{
+    SgxSlc *c = &s->slc;
+
+    if (!qatomic_read(&c->busy)) {
+        return true;
+    }
+    if (qatomic_read(&c->pending) || !length) {
+        return !length;
+    }
+    for (hwaddr page = pa / SLC_PAGE; page <= (pa + length - 1) / SLC_PAGE; page++) {
+        if (page >= SLC_MAP_PAGES ||
+            (qatomic_read(&c->page_map[BIT_WORD(page)]) & BIT_MASK(page))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static SgxSlcLine *slc_line(SgxSlc *c, hwaddr pa, bool create)
@@ -124,6 +158,7 @@ static SgxSlcLine *slc_line(SgxSlc *c, hwaddr pa, bool create)
         g_hash_table_insert(c->lines, slc_key(pa), line);
         g_hash_table_insert(c->pages, page,
                             GUINT_TO_POINTER(GPOINTER_TO_UINT(g_hash_table_lookup(c->pages, page)) + 1));
+        slc_map_page(c, pa, true);
     }
     return line;
 }
@@ -138,6 +173,7 @@ static void slc_line_remove(SgxSlc *c, SgxSlcPage *page, unsigned index)
         g_hash_table_insert(c->pages, page, GUINT_TO_POINTER(count - 1));
     } else {
         g_hash_table_remove(c->pages, page);
+        slc_map_page(c, line->pa, false);
     }
     g_hash_table_remove(c->lines, slc_key(line->pa));
 }
@@ -470,6 +506,7 @@ void sgx_slc_request(Psp2Sgx *s, uint32_t reg, uint32_t value)
     r->done = MAX(now, c->requests > 1 ? r[-1].done : now) +
               (kind == SLC_EVENT_INVAL ? SLC_INVAL_NS :
                SLC_FLUSH_NS + (int64_t)selected * SLC_FLUSH_LINE_NS);
+    slc_busy_update(c);
 }
 
 /* MASTER_SLC_CTRL_BYPASS: the requestor and core bypasses are not modelled. */
@@ -490,6 +527,7 @@ void sgx_slc_reset(Psp2Sgx *s)
     g_hash_table_remove_all(c->pages);
     c->last_page = NULL;
     c->line_count = 0;
+    bitmap_zero(c->page_map, SLC_MAP_PAGES);
     g_array_set_size(c->stores, 0);
     c->requests = 0;
     slc_busy_update(c);
@@ -502,6 +540,7 @@ void sgx_slc_init(Psp2Sgx *s)
     qemu_mutex_init(&c->lock);
     c->pages = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
     c->stores = g_array_new(false, false, sizeof(SgxSlcStore));
+    c->page_map = bitmap_new(SLC_MAP_PAGES);
 }
 
 /*

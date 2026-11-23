@@ -386,4 +386,39 @@ typedef struct SgxVecRegisters {
 bool sgx_vec_execute(const SgxVecInsn *vec, unsigned count, SgxVecRegisters *regs,
                      Error **errp);
 
+/* IEEE binary16 to and from float: nearest, ties to even; NaN becomes 0x7e00. */
+float sgx_half_to_float(uint16_t half);
+uint16_t sgx_float_to_half(float value);
+/* A half float as an unsigned 10-bit float, rounded to nearest even; negatives are 0. */
+uint32_t sgx_f10_from_half(uint16_t h);
+
+/*
+ * A decoded SMP: the result goes to the temporary or PA
+ * words at an undoubled destination number; the coordinate, state and LOD sources
+ * count doubled units. fconv: 2 F16, 3 F32.
+ */
+typedef struct SgxSmpInsn {
+    uint8_t dest_bank;          /* SGX_VEC_TEMP or SGX_VEC_PRIMARY */
+    uint8_t dest;               /* first result word */
+    bool f32;                   /* FCONV F32: four result words, otherwise two F16 words */
+    uint8_t lod_mode;
+    uint8_t drc;                /* the dependent read counter a WDF waits on */
+    bool cube;                  /* CDIM UVS: three coordinates, a cube map direction */
+    SgxVecOperand coord, state, lod;
+} SgxSmpInsn;
+
+bool sgx_smp_decode(uint64_t insn, SgxSmpInsn *smp, Error **errp);
+
+/*
+ * A vector TEST on the float ALU (ALUSEL 0): the
+ * tested channel of VADD, VSUB, VMIN, VMAX or VMUL of its sources, its zero and sign
+ * tests combined into *condition for predicate *predicate. EPRED is the caller's.
+ */
+bool sgx_vec_test(uint64_t insn, const SgxVecRegisters *regs, unsigned *predicate,
+                  bool *condition, Error **errp);
+
+/* One lane of a decoded vector operand, as sgx_vec_execute() reads it. */
+bool sgx_vec_read(const SgxVecOperand *op, unsigned lane, const SgxVecRegisters *regs,
+                  float *value, Error **errp);
+
 #endif

@@ -9,6 +9,7 @@
 #include "system/address-spaces.h"
 #include "psp2-sgx-internal.h"
 #include "psp2-sgx-shader.h"
+#include "psp2-sgx-tex.h"
 
 /* Contiguous bit field hi..lo of a 64-bit USSE instruction. */
 #define F(i, hi, lo)    ((uint32_t)(((i) >> (lo)) & ((1ULL << ((hi) - (lo) + 1)) - 1)))
@@ -64,6 +65,8 @@ static bool sgx_stop(Psp2Sgx *s, SgxThread *t, const char *why, uint64_t insn)
 {
     qemu_log_mask(LOG_UNIMP, "psp2.sgx: thread %u stopped at %u:0x%05x (%016" PRIx64 "): %s\n",
                   t->id, t->cbase, t->pc - 1, insn, why);
+    s->usse_stops++;
+    snprintf(s->usse_stop_why, sizeof(s->usse_stop_why), "%s (%016" PRIx64 ")", why, insn);
     sgx_thread_end(s, t);
     sgx_service_end(s, t);
     if (s->ta_executing) {
@@ -78,8 +81,16 @@ static bool sgx_get(Psp2Sgx *s, SgxThread *t, unsigned bank, unsigned num, uint3
 
     switch (bank) {
     case B_R:
+        /*
+         * r124..r127 alias FPINTERNAL i0..i3, and a word access reaches lane x: Sony
+         * lists InitialSetup's 50c10008efc03880 as "or.u32 i2.x, sa113.x, 0x0".
+         */
         if (num >= 124) {
-            return false;       /* aliases FPINTERNAL */
+            if (num > 127) {
+                return false;
+            }
+            *v = t->fpi[(num - 124) * 4];
+            return true;
         }
         *v = t->r[num];
         return true;
@@ -87,10 +98,10 @@ static bool sgx_get(Psp2Sgx *s, SgxThread *t, unsigned bank, unsigned num, uint3
         *v = t->o[num & 127];
         return true;
     case B_PA:
-        *v = t->pa[num & 127];
+        *v = sgx_thread_pa(s, t)[num & 127];
         return true;
     case B_SA:
-        *v = (s->ta_executing ? s->ta_sa : s->sa)[num & 127];
+        *v = sgx_thread_sa(s, t)[num & 127];
         return true;
     case B_SP: {
         /* SGX543's special constant bank.  The generated shaders seen during
@@ -219,13 +230,11 @@ static bool sgx_vector(Psp2Sgx *s, SgxThread *t, uint64_t insn)
     return sgx_vector_once(s, t, insn, NULL);
 }
 
+static SgxVecRegisters sgx_vec_registers(Psp2Sgx *s, SgxThread *t);
+
 static bool sgx_vector_once(Psp2Sgx *s, SgxThread *t, uint64_t insn, const uint8_t *offsets)
 {
-    SgxVecRegisters regs = {
-        .bank = { t->r, t->o, t->pa, s->ta_executing ? s->ta_sa : s->sa },
-        .words = { 124, SGX_NREG, SGX_NREG, SGX_NREG },    /* r124..r127 alias FPINTERNAL */
-        .internal = t->fpi,
-    };
+    SgxVecRegisters regs = sgx_vec_registers(s, t);
     SgxVecInsn vec[SGX_VEC_OPS];
     Error *err = NULL;
     const unsigned count = sgx_vec_decode(insn, vec, &err);
@@ -341,6 +350,199 @@ static bool sgx_sop(Psp2Sgx *s, SgxThread *t, uint64_t insn)
     return true;
 }
 
+/*
+ * Whether an instruction skips invalid pixel instances: USE1 bit 23 (bit 55 of the
+ * word) in the classes that have it: every class but
+ * the special operations, and of those LIMM, LDR/STR and IDXSCR/IDXSCW. The same bit is
+ * SYNCEND in flow control, SYNCS in NOP and ATST8 and sideband in EMIT, and MOEST is
+ * SGX545's. On the DevKit an o0 write without it reaches the uncovered pixels of a
+ * partly covered quad, and one with it does not.
+ */
+static bool sgx_skipinv(uint64_t insn)
+{
+    const uint32_t hi = insn >> 32;
+    const unsigned cat = (hi >> 20) & 3, op2 = (hi >> 24) & 7;
+
+    if (!(hi & 0x00800000)) {
+        return false;
+    }
+    if ((hi >> 27) != 0x1f) {
+        return true;
+    }
+    if (cat == 2) {                                 /* other: LIMM, LDR/STR */
+        return op2 == 4 || op2 == 6;
+    }
+    return cat == 0 && (hi & 0x00400000) && (op2 == 3 || op2 == 4);    /* IDXSCR/IDXSCW */
+}
+
+/*
+ * SMP, a dependent texture read (op1 0x1c, decoded by
+ * sgx_smp_decode()): the coordinates from a register, the four texture state words from
+ * the bank the state source names, and the filtered, converted result into two F16 or
+ * four F32 words from the destination. The read completes before the next instruction:
+ * the WDF a program waits on it with has nothing left to wait for.
+ */
+typedef struct SgxSmpRead {
+    SgxSmpInsn smp;
+    SgxTexture *texture;
+    float coord[3];
+    float lod_source;
+} SgxSmpRead;
+
+static SgxVecRegisters sgx_vec_registers(Psp2Sgx *s, SgxThread *t)
+{
+    return (SgxVecRegisters){
+        .bank = { t->r, t->o, sgx_thread_pa(s, t), sgx_thread_sa(s, t) },
+        .words = { 124, SGX_NREG, SGX_NREG, SGX_NREG },    /* r124..r127 alias FPINTERNAL */
+        .internal = t->fpi,
+    };
+}
+
+/* Decodes one thread's SMP and reads its sources; false with the thread stopped. */
+static bool sgx_smp_prepare(Psp2Sgx *s, SgxThread *t, uint64_t insn, SgxSmpRead *read,
+                            bool quiet)
+{
+    SgxVecRegisters regs = sgx_vec_registers(s, t);
+    SgxSmpInsn *smp = &read->smp;
+    uint32_t words[4];
+    Error *err = NULL;
+
+    if (!sgx_smp_decode(insn, smp, &err)) {
+        goto fail;
+    }
+    if (smp->state.bank > SGX_VEC_SECONDARY ||
+        smp->state.number + 4 > regs.words[smp->state.bank]) {
+        error_setg(&err, "texture state outside the register banks");
+        goto fail;
+    }
+    memcpy(words, regs.bank[smp->state.bank] + smp->state.number, sizeof(words));
+    for (unsigned k = 0; k < 2u + smp->cube; k++) {
+        if (!sgx_vec_read(&smp->coord, k, &regs, &read->coord[k], &err)) {
+            goto fail;
+        }
+    }
+    if (!smp->cube) {
+        read->coord[2] = 0;
+    }
+    read->lod_source = 0;
+    if (smp->lod_mode == 3) {
+        error_setg(&err, "SMP with supplied gradients not modelled");
+        goto fail;
+    }
+    if (smp->lod_mode && !sgx_vec_read(&smp->lod, 0, &regs, &read->lod_source, &err)) {
+        goto fail;
+    }
+    read->texture = sgx_tex_get(s, words, &err);
+    if (!read->texture) {
+        goto fail;
+    }
+    if (read->texture->layout.cube != smp->cube) {
+        error_setg(&err, "texture %08x/%08x/%08x/%08x %s a cube map the SMP samples %s",
+                   words[0], words[1], words[2], words[3],
+                   read->texture->layout.cube ? "is" : "is not", smp->cube ? "as one" : "in 2D");
+        goto fail;
+    }
+    return true;
+
+fail:
+    if (!quiet) {
+        sgx_stop(s, t, error_get_pretty(err), insn);
+    }
+    error_free(err);
+    return false;
+}
+
+/* The face coordinates the level of detail follows: a cube map's on the face read. */
+static void sgx_smp_face(const SgxSmpRead *read, float *u, float *v)
+{
+    if (read->smp.cube) {
+        sgx_tex_cube_face(read->coord, u, v);
+    } else {
+        *u = read->coord[0];
+        *v = read->coord[1];
+    }
+}
+
+static void sgx_smp_finish(Psp2Sgx *s, SgxThread *t, const SgxSmpRead *read, float lod)
+{
+    float rgba[4];
+    uint32_t words[4];
+    unsigned count;
+
+    /* LODM BIAS adds the source to the computed level, REPLACE takes it instead. */
+    if (read->smp.lod_mode == 1) {
+        lod += read->lod_source;
+    } else if (read->smp.lod_mode == 2) {
+        lod = read->lod_source + read->texture->bias;
+    }
+    sgx_tex_sample(read->texture, read->coord, lod, rgba);
+    count = sgx_tex_result(read->texture, rgba, read->smp.f32 ? 3 : 2, words);
+    for (unsigned k = 0; k < count; k++) {
+        const unsigned n = read->smp.dest + k;
+
+        if (read->smp.dest_bank == SGX_VEC_PRIMARY) {
+            sgx_thread_pa(s, t)[n % SGX_NREG] = words[k];
+        } else if (n < 124) {
+            t->r[n] = words[k];
+        } else {
+            /* r124..r127 alias FPINTERNAL i0..i3; a word lands in the register's x lane. */
+            memcpy(&t->fpi[(n - 124) * 4], &words[k], sizeof(words[k]));
+        }
+    }
+}
+
+/*
+ * A single thread's SMP: no neighbouring instances, so no derivatives, and the level of
+ * detail the texture's top level magnifies at, unless the instruction supplies one. This
+ * is a vertex task's read, or a pixel instance whose quad has diverged.
+ */
+static bool sgx_smp(Psp2Sgx *s, SgxThread *t, uint64_t insn)
+{
+    SgxSmpRead read;
+
+    if (!sgx_smp_prepare(s, t, insn, &read, false)) {
+        return false;
+    }
+    sgx_smp_finish(s, t, &read, -INFINITY);
+    return true;
+}
+
+/*
+ * The level of detail of a quad's read, from the differences between its pixels'
+ * coordinates across the quad's top row and down its left column, the same for all four.
+ * Open: whether the texture unit takes such coarse derivatives or each pixel's
+ * own row and column (fine) is not documented; a texture whose level changes within a
+ * quad under a non-affine mapping would tell them apart. An invalid instance skips an
+ * SMP with SKIPINV; its
+ * coordinates are still taken for the level of detail. Open: whether the texture
+ * unit reads a skipped instance's coordinates.
+ */
+void sgx_smp_quad(Psp2Sgx *s, SgxThread *t[4], uint64_t insn)
+{
+    SgxSmpRead read[4];
+    bool ok[4] = { false }, skip[4] = { false };
+    float u[4] = { 0 }, v[4] = { 0 }, lod = -INFINITY;
+
+    for (unsigned k = 0; k < 4; k++) {
+        if (t[k] && t[k]->active) {
+            t[k]->pc++;
+            skip[k] = t[k]->invalid && sgx_skipinv(insn);
+            ok[k] = sgx_smp_prepare(s, t[k], insn, &read[k], skip[k]);
+            if (ok[k]) {
+                sgx_smp_face(&read[k], &u[k], &v[k]);
+            }
+        }
+    }
+    if (ok[0] && ok[1] && ok[2]) {
+        lod = sgx_tex_lod(read[0].texture, u[1] - u[0], v[1] - v[0], u[2] - u[0], v[2] - v[0]);
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        if (ok[k] && !skip[k]) {
+            sgx_smp_finish(s, t[k], &read[k], ok[0] && ok[1] && ok[2] ? lod : -INFINITY);
+        }
+    }
+}
+
 static bool sgx_put(Psp2Sgx *s, SgxThread *t, unsigned bank, unsigned num, uint32_t v)
 {
     unsigned n;
@@ -348,7 +550,11 @@ static bool sgx_put(Psp2Sgx *s, SgxThread *t, unsigned bank, unsigned num, uint3
     switch (bank) {
     case B_R:
         if (num >= 124) {
-            return false;
+            if (num > 127) {
+                return false;
+            }
+            t->fpi[(num - 124) * 4] = v;    /* lane x of FPINTERNAL, as sgx_get() */
+            break;
         }
         t->r[num] = v;
         break;
@@ -356,10 +562,10 @@ static bool sgx_put(Psp2Sgx *s, SgxThread *t, unsigned bank, unsigned num, uint3
         t->o[num & 127] = v;
         break;
     case B_PA:
-        t->pa[num & 127] = v;
+        sgx_thread_pa(s, t)[num & 127] = v;
         break;
     case B_SA:
-        (s->ta_executing ? s->ta_sa : s->sa)[num & 127] = v;
+        sgx_thread_sa(s, t)[num & 127] = v;
         break;
     case B_IDX1:
     case B_IDX2:
@@ -564,6 +770,20 @@ static bool sgx_vtst(Psp2Sgx *s, SgxThread *t, uint64_t i)
 
     if (take <= 0) {
         return take == 0 || sgx_stop(s, t, "predicate pn", i);
+    }
+    if (sel == 0) {
+        /* The float ALU: EPRED, taken above, leaves the predicate where it does not run. */
+        SgxVecRegisters regs = sgx_vec_registers(s, t);
+        Error *err = NULL;
+        unsigned predicate;
+
+        if (!sgx_vec_test(i, &regs, &predicate, &cond, &err)) {
+            sgx_stop(s, t, error_get_pretty(err), i);
+            error_free(err);
+            return false;
+        }
+        t->p[predicate] = cond;
+        return true;
     }
     if (F(i, 45, 44) || F(i, 38, 36) || F(i, 50, 50)) {
         return sgx_stop(s, t, "vtst repeat, channel or negated source", i);
@@ -920,6 +1140,32 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
         }
         return true;
     }
+    if (cat == 3) {
+        /*
+         * ATST8 with feedback, as the GXM compiler emits it for a discard: the pixel passes
+         * where the SPRED predicate holds (0 is refused, 1 p0, 2 p1, 3 !p0) and is killed
+         * elsewhere, and the ISP takes the result as punch-through feedback (Vita3K's
+         * usse_program_analyzer reads SPRED as the negated kill predicate). Sources 1 and 2
+         * name the SA holding ISP feedback word 0 (AREF 31..24, ACMPMODE 15..13, DWDISABLE
+         * bit 3); the compiler's word is 0xE000, ACMPMODE ALWAYS with depth writes on. The
+         * word is not read, so another ACMPMODE and DWDISABLE are not modelled, nor are SYNCS,
+         * C10, PDSTENABLE, TWOSIDED, OPTDWD, DISABLEFEEDBACK and the other visibility tests.
+         */
+        const unsigned spred = F(hi, 10, 9);
+        const unsigned thread = t >= s->thread && t < s->thread + SGX_MAX_THREADS ?
+                                t - s->thread : SGX_MAX_THREADS;
+
+        if (sub != 1 || !spred || (hi & 0x00c00078)) {
+            return sgx_stop(s, t, "visibility test operation", i);
+        }
+        if (thread < SGX_MAX_THREADS && !sgx_pred(t, spred, false)) {
+            s->thread_killed[thread] = 1;
+        }
+        if (F(hi, 18, 18)) {
+            sgx_end_phase(s, t);
+        }
+        return true;
+    }
     if (cat != 2) {
         return sgx_stop(s, t, "visibility test operation", i);
     }
@@ -991,6 +1237,19 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
                 return sgx_stop(s, t, "unsupported MTE state update", i);
             }
             if (F(hi, 16, 16)) {
+                sgx_end_phase(s, t);
+            }
+            return true;
+        }
+        if (s->ta_executing && F(hi, 15, 14) == 1 && F(hi, 13, 12) == 1) {
+            /*
+             * EMITVTX: the vertex task hands its output
+             * buffer to the MTE, which takes the words OUTSELECTS names (VTXSIZE); INCP
+             * (bits 1..0) and FREEP release the output partition.
+             */
+            memcpy(s->ta_vertex_out, t->o, sizeof(s->ta_vertex_out));
+            s->ta_vertex_emitted = true;
+            if (F(hi, 18, 18)) {
                 sgx_end_phase(s, t);
             }
             return true;
@@ -1071,20 +1330,84 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
     return sgx_stop(s, t, "special operation", i);
 }
 
-void sgx_step(Psp2Sgx *s, SgxThread *t)
+/*
+ * Whether an instruction an invalid instance skips (SKIPINV) ends the phase all the same.
+ * END (word bit 50) belongs to the task, not to one instance, and compilers
+ * end fragment programs on a SKIPINV|END SOP2 blend.
+ * Without this, an invalid instance ran on past the program into whatever code followed.
+ * In Android's first render that was an end-of-tile program uploaded right after the
+ * shader; the instance's EMITPIX left a PBE command pending and the tile's own
+ * end-of-tile task then stopped ("PBE command awaits pixel writeback"). That the hardware
+ * ends the task here is inferred from those programs, not measured. Bit 50 is END where
+ * the executing path takes it: the vector decoder's own flag, SOP2/SOPWM, the bitwise and
+ * integer multiply-add classes and LIMM. It is the test flags in VTST and S0BEXT in the
+ * texture samples and the loads and stores.
+ */
+static bool sgx_skipped_end(uint64_t insn)
+{
+    const uint32_t hi = insn >> 32;
+
+    switch (insn >> 59) {
+    case 0x00 ... 0x08: {
+        Error *err = NULL;
+        unsigned count;
+        const SgxVecInsn *vec = sgx_vec_cached(insn, NULL, &count, &err);
+
+        error_free(err);
+        return count && vec->end;
+    }
+    case 0x0a ... 0x0e:
+    case 0x10:
+    case 0x12:
+    case 0x14:
+    case 0x15:
+    case 0x1a:
+        return (hi >> 18) & 1;
+    case 0x1f:                                      /* LIMM */
+        return ((hi >> 20) & 3) == 2 && ((hi >> 24) & 7) == 4 && ((hi >> 18) & 1);
+    default:
+        return false;
+    }
+}
+
+bool sgx_fetch(Psp2Sgx *s, const SgxThread *t, uint64_t *insn)
 {
     uint32_t base = (s->regs[(SGX_USE_CODE_BASE0 + t->cbase * 4) / 4] & 0x03ffffff) << 6;
-    uint32_t lo, hi, here = t->pc;
-    uint64_t insn;
-    unsigned op1;
+    uint32_t lo, hi;
 
-    if (!sgx_vread(s, base + here * 8, 4, &lo, "USSE fetch") ||
-        !sgx_vread(s, base + here * 8 + 4, 4, &hi, "USSE fetch")) {
+    if (!sgx_vread(s, base + t->pc * 8, 4, &lo, "USSE fetch") ||
+        !sgx_vread(s, base + t->pc * 8 + 4, 4, &hi, "USSE fetch")) {
+        return false;
+    }
+    *insn = (uint64_t)hi << 32 | lo;
+    return true;
+}
+
+void sgx_step(Psp2Sgx *s, SgxThread *t)
+{
+    uint64_t insn;
+
+    if (!sgx_fetch(s, t, &insn)) {
         sgx_stop(s, t, "fetch outside the SGX MMU", 0);
         return;
     }
-    insn = (uint64_t)hi << 32 | lo;
+    sgx_step_insn(s, t, insn);
+}
+
+void sgx_step_insn(Psp2Sgx *s, SgxThread *t, uint64_t insn)
+{
+    uint32_t here = t->pc;
+    unsigned op1;
+
+    sgx_usse_trace(t, insn);
+
     t->pc = here + 1;
+    if (t->invalid && sgx_skipinv(insn)) {
+        if (sgx_skipped_end(insn)) {
+            sgx_end_phase(s, t);
+        }
+        return;
+    }
     op1 = insn >> 59;
     switch (op1) {
     case 0x00 ... 0x08:
@@ -1116,6 +1439,9 @@ void sgx_step(Psp2Sgx *s, SgxThread *t)
             break;
         }
         sgx_imad(s, t, insn, op1);
+        break;
+    case 0x1c:
+        sgx_smp(s, t, insn);
         break;
     case 0x1d:
     case 0x1e:

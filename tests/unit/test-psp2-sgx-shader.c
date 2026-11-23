@@ -2392,7 +2392,7 @@ static void test_texture_p4(void)
     /* The low nibble comes first and the next row skips the padding texels. */
     sgx_texture_decode(&layout, indices, palette, rgba);
     g_assert_cmpmem(rgba, sizeof(rgba), palette + 4, sizeof(rgba));
-    g_assert_false(layout.repeat_u || layout.repeat_v);
+    g_assert_false((layout.addr_u == SGX_TEXTURE_ADDR_REPEAT) || (layout.addr_v == SGX_TEXTURE_ADDR_REPEAT));
     {
         /*
          * SceDbRecovery's P8 repeats in U and clamps in V; Settings' 960x544 P8 has POINT
@@ -2406,12 +2406,12 @@ static void test_texture_p4(void)
         g_assert_true(sgx_texture_layout(repeat, &layout, &error_abort));
         g_assert_cmpuint(layout.width, ==, 64);
         g_assert_cmpuint(layout.height, ==, 14);
-        g_assert_true(layout.repeat_u);
-        g_assert_false(layout.repeat_v);
+        g_assert_true((layout.addr_u == SGX_TEXTURE_ADDR_REPEAT));
+        g_assert_false((layout.addr_v == SGX_TEXTURE_ADDR_REPEAT));
         g_assert_cmpuint(layout.index_bytes, ==, 64 * 14);
         g_assert_cmpuint(layout.palette_bytes, ==, 1024);
         g_assert_true(sgx_texture_layout(point, &layout, &error_abort));
-        g_assert_true(layout.nearest);
+        g_assert_true(layout.mag_nearest && layout.min_nearest);
         g_assert_cmpuint(layout.width, ==, 960);
         g_assert_cmpuint(layout.height, ==, 544);
         g_assert_cmpuint(layout.index_bytes, ==, 960 * 544);
@@ -2443,7 +2443,7 @@ static void test_texture_f16_rgba(void)
     g_assert_true(sgx_texture_layout(words, &layout, &error_abort));
     g_assert_true(layout.f16);
     g_assert_cmpuint(layout.format, ==, SGX_TEXTURE_F16F16F16F16_RGBA);
-    g_assert_true(layout.nearest);
+    g_assert_true(layout.mag_nearest && layout.min_nearest);
     g_assert_cmpuint(layout.index_bytes, ==, sizeof(texels));
     for (unsigned n = 0; n < 16; n++) {
         for (unsigned k = 0; k < 4; k++) {
@@ -2481,9 +2481,9 @@ static void test_texture_render_targets(void)
 
     g_assert_true(sgx_texture_layout(normal_map, &layout, &error_abort));
     g_assert_false(layout.f16);
-    g_assert_false(layout.nearest);
-    g_assert_true(layout.repeat_u);
-    g_assert_true(layout.repeat_v);
+    g_assert_false(layout.mag_nearest || layout.min_nearest);
+    g_assert_true((layout.addr_u == SGX_TEXTURE_ADDR_REPEAT));
+    g_assert_true((layout.addr_v == SGX_TEXTURE_ADDR_REPEAT));
     g_assert_cmpuint(layout.index_bytes, ==, sizeof(texels));
     g_assert_cmpuint(layout.palette_bytes, ==, 0);
     for (unsigned n = 0; n < sizeof(texels); n++) {
@@ -2496,9 +2496,9 @@ static void test_texture_render_targets(void)
 
     g_assert_true(sgx_texture_layout(target, &layout, &error_abort));
     g_assert_true(layout.f16);
-    g_assert_false(layout.nearest);
-    g_assert_false(layout.repeat_u);
-    g_assert_false(layout.repeat_v);
+    g_assert_false(layout.mag_nearest || layout.min_nearest);
+    g_assert_false((layout.addr_u == SGX_TEXTURE_ADDR_REPEAT));
+    g_assert_false((layout.addr_v == SGX_TEXTURE_ADDR_REPEAT));
 
     /*
      * The blur pass's reads: the U8888 lighting target with LINEAR filters and
@@ -2509,15 +2509,15 @@ static void test_texture_render_targets(void)
     static const uint32_t jitter[4] = { 0x03e00000, 0x6c007007, 0x1000, 0x80000000 };
     g_assert_true(sgx_texture_layout(lit, &layout, &error_abort));
     g_assert_false(layout.f16);
-    g_assert_false(layout.nearest);
-    g_assert_false(layout.repeat_u);
-    g_assert_false(layout.repeat_v);
+    g_assert_false(layout.mag_nearest || layout.min_nearest);
+    g_assert_false((layout.addr_u == SGX_TEXTURE_ADDR_REPEAT));
+    g_assert_false((layout.addr_v == SGX_TEXTURE_ADDR_REPEAT));
     g_assert_true(sgx_texture_layout(jitter, &layout, &error_abort));
     g_assert_cmpuint(layout.width, ==, 8);
     g_assert_cmpuint(layout.height, ==, 8);
-    g_assert_true(layout.nearest);
-    g_assert_true(layout.repeat_u);
-    g_assert_true(layout.repeat_v);
+    g_assert_true(layout.mag_nearest && layout.min_nearest);
+    g_assert_true((layout.addr_u == SGX_TEXTURE_ADDR_REPEAT));
+    g_assert_true((layout.addr_v == SGX_TEXTURE_ADDR_REPEAT));
 
     /*
      * The draw after the initial setup's iris material reads a 960x544
@@ -2529,19 +2529,23 @@ static void test_texture_render_targets(void)
     g_assert_true(sgx_texture_layout(screen, &layout, &error_abort));
     g_assert_cmpuint(layout.width, ==, 960);
     g_assert_cmpuint(layout.height, ==, 544);
-    g_assert_true(layout.repeat_u);
-    g_assert_false(layout.repeat_v);
+    g_assert_true((layout.addr_u == SGX_TEXTURE_ADDR_REPEAT));
+    g_assert_false((layout.addr_v == SGX_TEXTURE_ADDR_REPEAT));
     g_assert_cmpuint(layout.index_bytes, ==, 960 * 544 * 4);
 
     /*
-     * Unequal filters, CLAMP u with FLIP v, FLIP on both axes, ANISOPOINT
-     * filters, the reserved MIPMAPCLAMP 13 and 14, and five levels of an 8x2
-     * texture, whose chain ends at 1x1 after four.
+     * Unequal filters, CLAMP u with FLIP v and FLIP on both axes decode since
+     * every texture takes its own filters and mirror modes; ANISOPOINT filters,
+     * the reserved MIPMAPCLAMP 13 and 14, and five levels of an 8x2 texture,
+     * whose chain ends at 1x1 after four, do not.
      */
-    static const uint32_t rejected[] = {
-        0x03e01000, 0x03e01488, 0x03e00048, 0x03e03c00, 0x03fa1400, 0x03fc1400,
-        0x03e81400,
-    };
+    static const uint32_t accepted[] = { 0x03e01000, 0x03e01488, 0x03e00048 };
+    static const uint32_t rejected[] = { 0x03e03c00, 0x03fa1400, 0x03fc1400, 0x03e81400 };
+    for (unsigned n = 0; n < ARRAY_SIZE(accepted); n++) {
+        const uint32_t changed[4] = { accepted[n], 0x6c007001, 0x1000, 0x80000000 };
+
+        g_assert_true(sgx_texture_layout(changed, &layout, &error_abort));
+    }
     for (unsigned n = 0; n < ARRAY_SIZE(rejected); n++) {
         const uint32_t changed[4] = { rejected[n], 0x6c007001, 0x1000, 0x80000000 };
 
@@ -2671,7 +2675,7 @@ static void test_texture_x8u24(void)
     g_assert_cmpuint(layout.height, ==, 384);
     g_assert_cmpuint(layout.stride, ==, 768);
     g_assert_cmpuint(layout.levels, ==, 1);
-    g_assert_true(layout.nearest && !layout.repeat_u && !layout.repeat_v);
+    g_assert_true(layout.mag_nearest && layout.min_nearest && !(layout.addr_u == SGX_TEXTURE_ADDR_REPEAT) && !(layout.addr_v == SGX_TEXTURE_ADDR_REPEAT));
     g_assert_true(layout.f32 && !layout.f16);
     g_assert_cmpuint(layout.index_bytes, ==, 768 * 384 * 4);
     g_assert_cmpuint(sgx_texture_decoded_bytes(&layout), ==, 768 * 384 * 8);
@@ -2838,7 +2842,7 @@ static void test_texture_f10(void)
     g_assert_true(sgx_texture_layout(words, &layout, &error_abort));
     g_assert_cmpuint(layout.format, ==, SGX_TEXTURE_U2F10F10F10_ABGR);
     g_assert_true(layout.f16);
-    g_assert_false(layout.nearest);
+    g_assert_false(layout.mag_nearest || layout.min_nearest);
     g_assert_cmpuint(layout.width, ==, 768);
     layout.width = layout.height = 1;
     sgx_texture_decode(&layout, (const uint8_t *)&texel, NULL, (uint8_t *)half);
@@ -3000,9 +3004,9 @@ static void test_texture_mip_chain(void)
     g_assert_false(layout.f16);
     g_assert_cmpuint(layout.levels, ==, 4);
     g_assert_true(layout.mip_linear);
-    g_assert_false(layout.nearest);
-    g_assert_false(layout.repeat_u);
-    g_assert_false(layout.repeat_v);
+    g_assert_false(layout.mag_nearest || layout.min_nearest);
+    g_assert_false((layout.addr_u == SGX_TEXTURE_ADDR_REPEAT));
+    g_assert_false((layout.addr_v == SGX_TEXTURE_ADDR_REPEAT));
     g_assert_cmpuint(layout.index_bytes, ==, (2688 + 32) * 4);
     g_assert_cmpuint(sgx_texture_decoded_bytes(&layout), ==, (2048 + 512 + 128 + 32) * 4);
     texels = g_malloc(layout.index_bytes);
@@ -3032,7 +3036,7 @@ static void test_texture_mip_chain(void)
     g_assert_cmpuint(layout.height, ==, 78);
     g_assert_cmpuint(layout.levels, ==, 8);
     g_assert_false(layout.mip_linear);
-    g_assert_true(layout.nearest);
+    g_assert_true(layout.mag_nearest && layout.min_nearest);
     g_assert_cmpuint(layout.index_bytes, ==, 43696 + 8);
     texels = g_malloc(layout.index_bytes);
     rgba = g_malloc(sgx_texture_decoded_bytes(&layout));

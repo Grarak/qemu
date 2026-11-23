@@ -39,7 +39,8 @@ extern bool psp2_sgx_slc_off;
 
 /*
  * PDS sideband word 3 on the SGX543: bits 0..1 the USE
- * data master, bit 5 the emitting thread's pipe, bit 11 PDSSEQDEPENDENCY, bits 12..13 the pipe.
+ * data master, bit 5 the emitting thread's pipe, bit 10 USEATTRIBUTEPERSISTENCE, bit 11
+ * PDSSEQDEPENDENCY, bits 12..13 the pipe.
  */
 #define SGX_PDSSB3_DM_MASK          3
 #define SGX_PDSSB3_DM_VERTEX        0
@@ -47,6 +48,7 @@ extern bool psp2_sgx_slc_off;
 #define SGX_PDSSB3_DM_EVENT         3
 #define SGX_PDSSB3_DM(sb)           ((sb) & SGX_PDSSB3_DM_MASK)
 #define SGX_PDSSB3_CURRENT_PIPE     0x00000020
+#define SGX_PDSSB3_PERSISTENCE      0x00000400
 #define SGX_PDSSB3_SEQ_DEPENDENCY   0x00000800
 #define SGX_PDSSB3_PIPE_SHIFT       12
 #define SGX_PDSSB3_PIPE_MASK        0x00003000
@@ -107,6 +109,7 @@ extern bool psp2_sgx_slc_off;
 #define SGX_SLC_REQUESTS        64          /* requests outstanding at once; host storage only */
 
 #define SGX_MAX_THREADS         16
+#define SGX_NPIPES              4           /* USE pipes of a core */
 #define SGX_MAX_PDS             32
 #define SGX_PDS_CODE_WORDS      256         /* a TA state program's instruction bound */
 #define SGX_NREG                128
@@ -121,6 +124,12 @@ typedef struct SgxThread {
     uint8_t cbase;
     uint8_t p[4];               /* predicates p0..p3 */
     uint8_t monitor;            /* USE_GLOBCOM counter bumped when the thread ends, 0 for none */
+    /*
+     * A pixel instance its object does not cover: it runs, but skips the instructions that
+     * carry SKIPINV (sgx_skipinv). The DevKit shows such an instance's o writes reaching its
+     * pixel.
+     */
+    uint8_t invalid;
     int32_t next_phase;         /* instruction index of the next phase, -1 for none */
     uint32_t pc;                /* instruction index in code base cbase */
     uint32_t lnk;
@@ -181,7 +190,8 @@ typedef struct SgxScene {
 #define SGX_PIXEL_ITERATORS 16
 #define SGX_PIXEL_TEXTURES 16   /* at most SGX_FRAGMENT_TEXTURES, checked in the raster */
 
-typedef struct SgxPixelInputs {
+typedef struct SgxPixelInputs SgxPixelInputs;
+struct SgxPixelInputs {
     /* Each DOUTT's texture state words and its FCONV, in the order the PDS issues them. */
     uint32_t texture[SGX_PIXEL_TEXTURES][4];
     uint8_t conversion[SGX_PIXEL_TEXTURES];
@@ -190,7 +200,18 @@ typedef struct SgxPixelInputs {
     /* Each iterator issue in PDS order: its DOUTI word, TAGSIZE and ITRSIZE words. */
     uint32_t douti[SGX_PIXEL_ITERATORS];
     uint8_t tag_size[SGX_PIXEL_ITERATORS], itr_size[SGX_PIXEL_ITERATORS];
-} SgxPixelInputs;
+    /*
+     * The software ISP's pixel task (psp2-sgx-isp.c): with emit set, the program's halt
+     * hands the task's PA words and its DOUTU's three words to emit, which starts one USSE
+     * thread per data instance with the iterated and sampled words the issues above name.
+     */
+    bool (*emit)(void *opaque, SgxPixelInputs *pixel, const uint32_t *pa,
+                 const uint32_t *doutu);
+    void *opaque;
+    bool task;              /* with emit: the DOUTU seen, its words kept for the halt */
+    bool pa_written;        /* with emit: a DOUTA or DOUTD wrote the primary attributes */
+    uint32_t doutu[3];
+};
 
 /* Decoded textures kept between draws, and the smallest decoded size worth keeping. */
 #define SGX_TEXTURE_CACHE_ENTRIES   32
@@ -219,6 +240,8 @@ typedef struct SgxSlc {
     unsigned requests;
     uint64_t arrivals, issued;
     unsigned busy;              /* lines plus stores, read without the lock; 0 = empty */
+    unsigned pending;           /* stores plus requests, read without the lock */
+    unsigned long *page_map;    /* a bit per 4 KiB page holding lines, read without the lock */
     uint64_t dropped_bytes;     /* diagnostics, not guest state */
     unsigned drop_reports;
     uint8_t *blob;              /* migration (sgx_slc_pre_save) */
@@ -247,7 +270,27 @@ typedef struct Psp2Sgx {
     qemu_irq irq;
     int irq_level; /* derived from event status and host masks; atomic */
     uint32_t regs[SGX_SIZE / 4];
-    uint32_t sa[SGX_NREG];      /* secondary attributes of core 0's pipe */
+    /*
+     * The secondary attributes of each core's pipes. A task's DOUTA and DOUTD fill its own
+     * PA; a task emitted with SGX_PDSSB3_PERSISTENCE installs its PA as its pipe's SA
+     * (measured on a DevKit).
+     */
+    uint32_t sa[SGX_NCORES][SGX_NPIPES][SGX_NREG];
+    /*
+     * The pixel data master's own secondary attributes, per core and pipe: "Each data master
+     * (VDM or PDM) has its own secondary attributes" (GPU User's Guide, "USSE"), so a pixel
+     * task made persistent replaces these and leaves the event tasks' above alone. That
+     * the split also holds per pipe is carried over from the event data master's DevKit
+     * measurement. A pixel secondary task replaces the words it loads and the rest stay
+     * stale (sgx_run_pds). Not migrated: a snapshot load starts them from zero.
+     */
+    uint32_t pixel_sa[SGX_NCORES][SGX_NPIPES][SGX_NREG];
+    /*
+     * The pixel SA allocation of the secondary PDS program running now, in dwords: the
+     * pixel PDS size word's SECATTRSIZE (bits 17..21) in 32-dword chunks. A pixel
+     * secondary's DMA reaches SA only below it (sgx_run_pds).
+     */
+    uint32_t pixel_sa_words;
     SgxThread thread[SGX_MAX_THREADS];
     uint32_t pds_exec[SGX_MAX_PDS];
     uint32_t pds_units[SGX_MAX_PDS];
@@ -262,6 +305,16 @@ typedef struct Psp2Sgx {
     uint8_t thread_pipe[SGX_MAX_THREADS];
     /* The task's USE data master (SGX_PDSSB3_DM_*), which picks its service register. */
     uint8_t thread_dm[SGX_MAX_THREADS];
+    /* Emitted with SGX_PDSSB3_PERSISTENCE: its PA is its pipe's SA (sgx_thread_pa()). */
+    uint8_t thread_pa_is_sa[SGX_MAX_THREADS];
+    /*
+     * The pixel feedback of each slot's thread: an ATST8 failed it (sgx_special). Read by
+     * the ISP once the thread ends; not guest state.
+     */
+    uint8_t thread_killed[SGX_MAX_THREADS];
+    /* Threads sgx_stop() ended, a counter the ISP compares; not guest state. */
+    uint64_t usse_stops;
+    char usse_stop_why[160];    /* the last stop's reason and instruction, for diagnostics */
     QEMUTimer *event_timer;
     int64_t event_deadline[SGX_NCORES];
     /* A timer task is queued for this core and has not run: its event is already raised. */
@@ -280,6 +333,13 @@ typedef struct Psp2Sgx {
     uint32_t ta_clip[SGX_MAX_VERTICES * 4], ta_draw_state[SGX_NREG];
     uint32_t ta_vertex_pa[SGX_MAX_VERTICES * SGX_NREG];
     uint32_t ta_vertex_task[SGX_MAX_VERTICES * 3];
+    /*
+     * The output buffer the last EMITVTX sent the TA's MTE (psp2-sgx-usse.c), and whether
+     * one did since ta_vertex_emitted was cleared. Transient: a vertex task runs to its
+     * end inside the TA step that starts it.
+     */
+    uint32_t ta_vertex_out[SGX_NREG];
+    bool ta_vertex_emitted;
     /*
      * The current index list: its length, and for each index the distinct
      * vertex (of ta_vertex_count) it names. Set by sgx_ta_vertices and read by
@@ -322,6 +382,22 @@ typedef struct Psp2Sgx {
     uint32_t pbe_pending, pbe_words[6], pbe_sideband, pbe_flags;
     SgxScene scene[SGX_MAX_SCENES];
     uint32_t isp_status;
+    /*
+     * The software ISP is rendering (psp2-sgx-isp.c): memory goes through the 3D requestor's
+     * directory, isp_directory, and isp_tlb caches its translations for the render. The
+     * page tables are the host driver's and do not change under a render in flight; the
+     * cache is dropped whenever the render lets other work run (sgx_isp_service). Not
+     * guest state.
+     */
+    bool isp_executing;
+    uint32_t isp_directory;
+    struct SgxIspTlb {
+        uint32_t page;          /* va >> 12, plus one; 0 for an empty entry */
+        uint32_t pte;
+        hwaddr pa;              /* of the 4 KiB page */
+    } isp_tlb[256];
+    /* Decoded textures of the render or TA in progress (psp2-sgx-tex.c); not guest state. */
+    GHashTable *tex_table;
     int trace;
     int64_t trace_after_ns;
     bool state_trace;
@@ -355,6 +431,38 @@ typedef struct Psp2Sgx {
     unsigned texture_memo_count;
     SgxSlc slc;
 } Psp2Sgx;
+
+/*
+ * The SA a USSE thread reads: its core's and pipe's, or the TA's while a control task runs.
+ * Threads outside the pool, and work not dispatched to a core, use core 0's pipe 0.
+ */
+static inline uint32_t *sgx_thread_sa(Psp2Sgx *s, const SgxThread *t)
+{
+    unsigned core = 0, pipe = 0;
+
+    if (s->ta_executing) {
+        return s->ta_sa;
+    }
+    if (t >= s->thread && t < s->thread + SGX_MAX_THREADS) {
+        const unsigned n = t - s->thread;
+
+        core = s->thread_core[n] ? s->thread_core[n] - 1 : 0;
+        pipe = s->thread_pipe[n];
+        if (s->thread_dm[n] == SGX_PDSSB3_DM_PIXEL) {
+            return s->pixel_sa[core][pipe];
+        }
+    }
+    return s->sa[core][pipe];
+}
+
+/* The PA a USSE thread reads: its own, or its pipe's SA when it was emitted persistent. */
+static inline uint32_t *sgx_thread_pa(Psp2Sgx *s, SgxThread *t)
+{
+    const bool pooled = t >= s->thread && t < s->thread + SGX_MAX_THREADS;
+
+    return pooled && s->thread_pa_is_sa[t - s->thread] && !s->ta_executing ?
+           sgx_thread_sa(s, t) : t->pa;
+}
 
 /*
  * The context PDS programs run in on the TA's behalf: ta_executing selects it, and its
@@ -448,6 +556,12 @@ void sgx_slc_store(Psp2Sgx *s, const SgxThread *t, unsigned dm, hwaddr pa, uint3
                    unsigned size);
 void sgx_slc_fence(Psp2Sgx *s, const SgxThread *t);
 void sgx_slc_read(Psp2Sgx *s, hwaddr pa, uint8_t *data, unsigned length);
+/*
+ * Whether a GPU read of these bytes would see memory alone: no store or request is on its
+ * way, and no line of the SLC is in their pages. Lock-free; true means sgx_slc_read() would
+ * change nothing.
+ */
+bool sgx_slc_clean(Psp2Sgx *s, hwaddr pa, unsigned length);
 void sgx_slc_request(Psp2Sgx *s, uint32_t reg, uint32_t value);
 void sgx_slc_bypass(Psp2Sgx *s, uint32_t value);
 void sgx_slc_pre_save(Psp2Sgx *s);
@@ -484,6 +598,32 @@ void sgx_service_refresh(Psp2Sgx *s);
 void sgx_thread_end(Psp2Sgx *s, SgxThread *t);
 void sgx_dm_slot_update(Psp2Sgx *s);
 void sgx_step(Psp2Sgx *s, SgxThread *t);
+/* The instruction at a thread's pc, as sgx_step() would fetch it. */
+bool sgx_fetch(Psp2Sgx *s, const SgxThread *t, uint64_t *insn);
+/* sgx_step() of the instruction sgx_fetch() read at the thread's pc. */
+void sgx_step_insn(Psp2Sgx *s, SgxThread *t, uint64_t insn);
+/*
+ * One SMP for the n threads of a 2x2 pixel quad, all at the same instruction: the texture
+ * unit takes the level of detail from the four instances' coordinates (GPU User's Guide:
+ * the TSP works on 2x2 spans). Thread k is the quad's pixel (k & 1, k >> 1); a NULL entry
+ * is a pixel that runs no instance. insn is the SMP, fetched at their pc.
+ */
+void sgx_smp_quad(Psp2Sgx *s, SgxThread *t[4], uint64_t insn);
+/*
+ * Starts a USSE task's thread as a PDS DOUTU does: the three DOUTU words, the PA words
+ * and the task's sideband word 3 (SGX_PDSSB3_*). NULL when every slot is taken.
+ */
+SgxThread *sgx_start_thread(Psp2Sgx *s, unsigned core, uint32_t sideband, const uint32_t *doutu,
+                            uint32_t monitor, const uint32_t *pa);
+/* Updates one pipe's USE<n>_DM_SLOT word; sgx_dm_slot_update() does every pipe of every core. */
+void sgx_dm_slot_update_pipe(Psp2Sgx *s, unsigned core, unsigned pipe);
+/* The software ISP (psp2-sgx-isp.c): renders the retained scene the ISP kick names. */
+void sgx_isp_soft_tick(Psp2Sgx *s);
+/* A render's PSP2_SGX_TARGETDUMP file name without its extension, or NULL (psp2-sgx-isp.c). */
+/* Whether the software ISP renders, rather than the host's Vulkan (the machine's sgx-renderer). */
+bool sgx_isp_soft(void);
+/* Drops the software ISP's cached translations. */
+void sgx_isp_tlb_flush(Psp2Sgx *s);
 bool sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0, uint32_t ir1,
                  uint32_t monitor, unsigned core, uint32_t sideband, bool if0, bool if1,
                  uint32_t *task, SgxPixelInputs *pixel);
@@ -531,6 +671,18 @@ Psp2SgxTexture sgx_host_texture(const SgxTextureLayout *layout, const uint8_t *t
 void sgx_texture_memo_clear(Psp2Sgx *s);
 uint8_t *sgx_texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayout *layout,
                           uint64_t *content, Error **errp);
+
+#include "psp2-sgx-isp.h"
+
+/*
+ * The ISP's region arrays (ISP_MTILE1/2, ISP_MTILE, ISP_RGN_BASE and MASTER_ISP_RGN_BASE1-3)
+ * with the last on-screen tile, and each core's array base.
+ */
+bool sgx_isp_regions(Psp2Sgx *s, SgxRegionLayout *l, uint32_t bases[SGX_NCORES]);
+/* Returns a rendered scene's parameter pages to the 3D free list and releases the scene. */
+bool sgx_scene_reclaim(Psp2Sgx *s, SgxScene *scene, const char **failure);
+/* Diagnostic recording only: a float or U8 R target's pixels clamped to RGBA8. */
+void sgx_frame_preview(const uint8_t *src, uint8_t *rgba, unsigned pixels, uint32_t format);
 
 static inline uint32_t *sgx_draw_state(const SgxScene *scene, unsigned draw)
 {

@@ -39,6 +39,7 @@ static SgxThread *sgx_new_thread(Psp2Sgx *s, unsigned core, unsigned pipe, unsig
             s->thread_core[n] = 0;
             s->thread_pipe[n] = 0;
             s->thread_dm[n] = dm;
+            s->thread_pa_is_sa[n] = 0;
             if (core && core <= SGX_NCORES) {
                 uint32_t bank = SGX_CORE_BANK(core - 1);
                 const uint16_t *reg = dm == SGX_PDSSB3_DM_PIXEL ?
@@ -58,7 +59,7 @@ static SgxThread *sgx_new_thread(Psp2Sgx *s, unsigned core, unsigned pipe, unsig
                 TRACE(s, "SGX      %s service core %u pipe %u dispatched count=%u\n",
                       dm == SGX_PDSSB3_DM_PIXEL ? "pixel" : "event",
                       core - 1, pipe, *service & SGX_SERV_EVENT_COUNT);
-                sgx_dm_slot_update(s);
+                sgx_dm_slot_update_pipe(s, core, pipe);
             }
             return t;
         }
@@ -67,17 +68,40 @@ static SgxThread *sgx_new_thread(Psp2Sgx *s, unsigned core, unsigned pipe, unsig
     return NULL;
 }
 
+SgxThread *sgx_start_thread(Psp2Sgx *s, unsigned core, uint32_t sideband, const uint32_t *doutu,
+                            uint32_t monitor, const uint32_t *pa)
+{
+    SgxThread *t = sgx_new_thread(s, core, SGX_PDSSB3_PIPE(sideband), SGX_PDSSB3_DM(sideband));
+
+    if (!t) {
+        return NULL;
+    }
+    t->cbase = doutu[0] & 0xf;
+    t->pc = (doutu[0] >> 4) & 0xfffff;
+    t->monitor = monitor;
+    s->thread_pa_is_sa[t - s->thread] = !!(sideband & SGX_PDSSB3_PERSISTENCE);
+    s->thread_killed[t - s->thread] = 0;
+    memcpy(sgx_thread_pa(s, t), pa, SGX_NREG * sizeof(uint32_t));
+    TRACE(s, "SGX      DOUTU thread %u code base %u index 0x%x%s\n", t->id, t->cbase,
+          t->pc, s->thread_pa_is_sa[t - s->thread] ? " persistent" : "");
+    return t;
+}
+
 /*
  * One PDS program run: data rows of two dwords interleaved between ds0 and ds1,
  * code after the data. The forms in the Vita's event and task programs are modelled: movs to
- * DOUTU (start a USSE task), DOUTA (primary attribute), DOUTD (DMA load into the secondary
+ * DOUTU (start a USSE task), DOUTA (primary attribute), DOUTD (DMA load into the primary
  * attributes), mov32, the tests, branches, call/return, the logic and shift operations.
+ * A task emitted with SGX_PDSSB3_PERSISTENCE hands its primary attributes to its pipe as the
+ * pipe's secondary attributes; that is how gpuinit's attribute loader fills the microkernel's.
+ * On the TA's behalf (ta_executing), DOUTD loads the TA's secondary attributes instead.
  */
 bool sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0, uint32_t ir1,
                  uint32_t monitor, unsigned core, uint32_t sideband, bool if0, bool if1,
                  uint32_t *task, SgxPixelInputs *pixel)
 {
     uint32_t ds[2][64] = { { 0 } }, pa[SGX_NREG] = { 0 }, stack[8];
+    uint32_t written[SGX_NREG / 32] = { 0 };    /* the pa words a DOUTA or DOUTD wrote */
     uint32_t w, code = exec + 16 * units, src[4], out[4], v, a, b, reg[3] = { ir0, ir1, 0 };
     bool p[3] = { 0 }, aluz = false, alun = false, cond;
     unsigned pc = 0, sp = 0, row, steps;
@@ -161,36 +185,73 @@ bool sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0, uint32
                     memcpy(task, out, 3 * sizeof(uint32_t));
                     continue;
                 }
-                SgxThread *t = sgx_new_thread(s, core, SGX_PDSSB3_PIPE(sideband),
-                                              SGX_PDSSB3_DM(sideband));
+                if (pixel && pixel->emit) {
+                    /*
+                     * The task starts when the program halts: the DOUTI and DOUTT issues
+                     * after its DOUTU still fill its attributes.
+                     */
+                    if (pixel->task) {
+                        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: pixel PDS program at "
+                                      "0x%x issues a second task\n", exec);
+                        return false;
+                    }
+                    memcpy(pixel->doutu, out, sizeof(pixel->doutu));
+                    pixel->task = true;
+                    continue;
+                }
+                if ((sideband & SGX_PDSSB3_PERSISTENCE) &&
+                    SGX_PDSSB3_DM(sideband) == SGX_PDSSB3_DM_PIXEL) {
+                    /*
+                     * A pixel secondary task: the words its program loaded replace its
+                     * pipe's SA below the pixel SA allocation, SECATTRSIZE in the pixel
+                     * PDS size word (sgx_pixel_sa_words). Every other SA word keeps what
+                     * the pipe held. On a DevKit, with SECATTRSIZE 0 a DOUTD into sa0 had
+                     * no effect, with 1 every pipe took it. The words past a nonzero
+                     * allocation are not known.
+                     */
+                    SgxThread *t = sgx_start_thread(s, core, sideband, out, monitor, NULL);
+                    uint32_t *sa;
 
-                if (!t) {
+                    if (!t) {
+                        return false;
+                    }
+                    sa = sgx_thread_pa(s, t);
+                    for (unsigned n = 0; n < MIN(s->pixel_sa_words, SGX_NREG); n++) {
+                        if (written[n / 32] & (1u << (n % 32))) {
+                            sa[n] = pa[n];
+                        }
+                    }
+                } else if (!sgx_start_thread(s, core, sideband, out, monitor, pa)) {
                     return false;
                 }
-                {
-                    t->cbase = out[0] & 0xf;
-                    t->pc = (out[0] >> 4) & 0xfffff;
-                    t->monitor = monitor;
-                    memcpy(t->pa, pa, sizeof(pa));
-                    TRACE(s, "SGX      DOUTU thread %u code base %u index 0x%x\n", t->id, t->cbase, t->pc);
-                }
             } else if (dest == 6) {                                 /* DOUTA */
-                pa[((out[1] >> 8) & 0xfff) % SGX_NREG] = out[0];
+                const unsigned ao = ((out[1] >> 8) & 0xfff) % SGX_NREG;
+
+                pa[ao] = out[0];
+                written[ao / 32] |= 1u << (ao % 32);
+                if (pixel && pixel->emit) {
+                    pixel->pa_written = true;
+                }
             } else if (dest == 3) {                                 /* DOUTD */
+                if (pixel && pixel->emit) {
+                    pixel->pa_written = true;
+                }
                 /* DMA burst size is encoded as word count minus one. */
                 unsigned burst = (out[1] & 0xff) + 1, ao = (out[1] >> 8) & 0xfff;
 
                 if (ao + burst > SGX_NREG) {
                     return false;
                 }
+                uint32_t *attrs = s->ta_executing ? s->ta_sa : pa;
+
                 for (unsigned n = 0; n < burst; n++) {
-                    uint32_t *sa = s->ta_executing ? s->ta_sa : s->sa;
-                    if (!sgx_vread(s, out[0] + 4 * n, 4, &sa[ao + n], "DOUTD")) {
+                    if (!sgx_vread(s, out[0] + 4 * n, 4, &attrs[ao + n], "DOUTD")) {
                         s->ta_failed = s->ta_executing;
                         return false;
                     }
-                    TRACE2(s, "SGX      DOUTD sa[%u] <- 0x%08x = 0x%x\n", ao + n, out[0] + 4 * n,
-                           sa[ao + n]);
+                    written[(ao + n) / 32] |= 1u << ((ao + n) % 32);
+                    TRACE2(s, "SGX      DOUTD %s[%u] <- 0x%08x = 0x%x\n",
+                           s->ta_executing ? "sa" : "pa", ao + n, out[0] + 4 * n, attrs[ao + n]);
                 }
             } else {
                 qemu_log_mask(LOG_UNIMP, "psp2.sgx: PDS movs to output %u\n", dest);
@@ -214,6 +275,9 @@ bool sgx_run_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0, uint32
         } else if (inst == 2 && typ == 4 && sp) {                   /* rtn */
             pc = stack[--sp];
         } else if (inst == 2 && typ == 5) {                         /* halt */
+            if (pixel && pixel->emit && pixel->task) {
+                return pixel->emit(pixel->opaque, pixel, pa, pixel->doutu);
+            }
             return true;
         } else if (inst == 2 && typ == 6) {                         /* nop */
         } else if (inst == 3) {                                     /* logic, shifts */
