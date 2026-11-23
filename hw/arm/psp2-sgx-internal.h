@@ -89,6 +89,23 @@ extern bool psp2_sgx_slc_off;
 #define SGX_IR0_KICK2           0x10000   /* DevKit: a core-0 KICK2's IR0 */
 #define SGX_IR1_SWEVENT         0x40
 
+/* The system-level cache's registers and data masters. */
+#define SGX_MASTER_SOFT_RESET           0x4080
+#define SGX_MASTER_SOFT_RESET_SLC       0x00000080
+#define SGX_MASTER_SLC_CTRL_BYPASS      0x4D04
+#define SGX_MASTER_SLC_EVENT_STATUS     0x4D10
+#define SGX_MASTER_SLC_EVENT_CLEAR      0x4D14
+#define SGX_MASTER_SLC_CTRL_INVAL       0x4D28
+#define SGX_MASTER_SLC_CTRL_FLUSH       0x4D2C
+#define SGX_MASTER_SLC_CTRL_FLUSH_INV   0x4D34
+#define SGX_SLC_VERTEX          1
+#define SGX_SLC_PIXEL           2
+#define SGX_SLC_EVENT           4
+#define SGX_SLC_ALL             7
+/* With a data master: the write bypasses the SLC (MASTER_SLC_CTRL_BYPASS, psp2-sgx.c). */
+#define SGX_SLC_BYPASS          0x80
+#define SGX_SLC_REQUESTS        64          /* requests outstanding at once; host storage only */
+
 #define SGX_MAX_THREADS         16
 #define SGX_MAX_PDS             32
 #define SGX_PDS_CODE_WORDS      256         /* a TA state program's instruction bound */
@@ -180,6 +197,33 @@ typedef struct SgxPixelInputs {
 #define SGX_TEXTURE_CACHE_MIN       (16 * KiB)
 #define SGX_TEXTURE_MEMO_ENTRIES    64
 #define SGX_TEXTURE_CACHE_BUDGET    (96 * MiB)
+
+/* An SLC flush or invalidate on its way (psp2-sgx-slc.c). */
+typedef struct SgxSlcRequest {
+    int64_t done;               /* QEMU_CLOCK_VIRTUAL ns it completes at */
+    uint64_t arrivals;          /* SgxSlc.arrivals when it was requested */
+    uint8_t kind, dm;           /* its MASTER_SLC_EVENT_STATUS bit; SGX_SLC_* it selects */
+} SgxSlcRequest;
+
+/*
+ * The system-level cache: the dirty lines GPU writes left in it, the USSE stores still on their
+ * way to it, and the requests in progress. lock guards it and nests inside Psp2Sgx.lock; the
+ * host's register reads take it alone.
+ */
+typedef struct SgxSlc {
+    QemuMutex lock;
+    GHashTable *lines;          /* SgxSlcLine by line number */
+    GHashTable *pages;          /* lines held per 4 KiB page, for reads to skip clean pages */
+    GArray *stores;             /* SgxSlcStore */
+    SgxSlcRequest request[SGX_SLC_REQUESTS];
+    unsigned requests;
+    uint64_t arrivals, issued;
+    unsigned busy;              /* lines plus stores, read without the lock; 0 = empty */
+    uint64_t dropped_bytes;     /* diagnostics, not guest state */
+    unsigned drop_reports;
+    uint8_t *blob;              /* migration (sgx_slc_pre_save) */
+    uint32_t blob_size;
+} SgxSlc;
 
 typedef struct Psp2Sgx {
     MemoryRegion iomem;
@@ -309,6 +353,7 @@ typedef struct Psp2Sgx {
         uint8_t *texels;
     } texture_memo[SGX_TEXTURE_MEMO_ENTRIES];
     unsigned texture_memo_count;
+    SgxSlc slc;
 } Psp2Sgx;
 
 /*
@@ -376,11 +421,37 @@ bool sgx_isp_render(Psp2Sgx *s, uint8_t *pixels, SgxTaContext *ta,
  * Physical memory as the GPU reaches it. Only RAM is modelled: other addresses
  * read as zero and ignore writes, and the call returns false.
  */
+/*
+ * Reads see the SLC's dirty bytes over memory. A write by data master dm (SGX_SLC_*) lands in the
+ * SLC and reaches memory only through a flush that selects it, unless dm has SGX_SLC_BYPASS.
+ */
 bool sgx_phys_read(hwaddr pa, uint8_t *data, unsigned length);
-bool sgx_phys_write(hwaddr pa, const uint8_t *data, unsigned length);
+bool sgx_phys_write(hwaddr pa, const uint8_t *data, unsigned length, unsigned dm);
 bool sgx_xlate(Psp2Sgx *s, uint32_t va, hwaddr *pa, const char *what);
+/* sgx_xlate, also giving the PTE */
+bool sgx_xlate_pte(Psp2Sgx *s, uint32_t va, hwaddr *pa, uint32_t *pte, const char *what);
+/* dm, plus SGX_SLC_BYPASS when MASTER_SLC_CTRL_BYPASS sends writes to pte's page past the SLC */
+unsigned sgx_slc_route(Psp2Sgx *s, uint32_t pte, unsigned dm);
 bool sgx_vread(Psp2Sgx *s, uint32_t va, unsigned n, uint32_t *val, const char *what);
-bool sgx_vwrite(Psp2Sgx *s, uint32_t va, unsigned n, uint32_t val, const char *what);
+bool sgx_vwrite(Psp2Sgx *s, uint32_t va, unsigned n, uint32_t val, unsigned dm,
+                const char *what);
+/* A USSE store: it reaches the SLC some time after it issues (sgx_slc_store). */
+bool sgx_vstore(Psp2Sgx *s, SgxThread *t, uint32_t va, unsigned n, uint32_t val);
+
+/* The system-level cache (psp2-sgx-slc.c). */
+void sgx_slc_init(Psp2Sgx *s);
+void sgx_slc_reset(Psp2Sgx *s);
+bool sgx_slc_enabled(void);
+void sgx_slc_update(Psp2Sgx *s);
+void sgx_slc_write(Psp2Sgx *s, hwaddr pa, const uint8_t *data, unsigned length, unsigned dm);
+void sgx_slc_store(Psp2Sgx *s, const SgxThread *t, unsigned dm, hwaddr pa, uint32_t value,
+                   unsigned size);
+void sgx_slc_fence(Psp2Sgx *s, const SgxThread *t);
+void sgx_slc_read(Psp2Sgx *s, hwaddr pa, uint8_t *data, unsigned length);
+void sgx_slc_request(Psp2Sgx *s, uint32_t reg, uint32_t value);
+void sgx_slc_bypass(Psp2Sgx *s, uint32_t value);
+void sgx_slc_pre_save(Psp2Sgx *s);
+int sgx_slc_post_load(Psp2Sgx *s);
 /*
  * Consecutive device-virtual bytes, or little-endian words, with one translation
  * per 4 KB page rather than one per word. The SGX reads a task's instructions, a

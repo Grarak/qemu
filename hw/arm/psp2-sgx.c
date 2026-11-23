@@ -130,9 +130,20 @@ static SgxRamPage *sgx_ram_page(hwaddr pa)
     return entry;
 }
 
-/* Reads into out, or writes in when out is NULL. */
-static bool sgx_phys_access(hwaddr pa, uint8_t *out, const uint8_t *in, unsigned length)
+/* The one SGX, whose system-level cache every GPU memory access goes through. */
+static Psp2Sgx *sgx_device;
+
+/*
+ * Reads into out, or writes in by data master dm when out is NULL. A read sees the SLC's dirty
+ * bytes over memory; a write lands in the SLC unless sgx-slc is off.
+ */
+static bool sgx_phys_access(hwaddr pa, uint8_t *out, const uint8_t *in, unsigned length,
+                            unsigned dm)
 {
+    const hwaddr start = pa;
+    uint8_t *const data = out;
+    const unsigned total = length;
+
     while (length) {
         const unsigned offset = pa & (SGX_RAM_PAGE_SIZE - 1);
         const unsigned count = MIN(length, SGX_RAM_PAGE_SIZE - offset);
@@ -149,6 +160,9 @@ static bool sgx_phys_access(hwaddr pa, uint8_t *out, const uint8_t *in, unsigned
         if (out) {
             memcpy(out, page->host + offset, count);
             out += count;
+        } else if (sgx_slc_enabled() && !(dm & SGX_SLC_BYPASS)) {
+            sgx_slc_write(sgx_device, pa, in, count, dm);
+            in += count;
         } else {
             /* RAM: the write marks the page dirty and invalidates translated code, BQL-free. */
             address_space_write(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED, in, count);
@@ -157,17 +171,20 @@ static bool sgx_phys_access(hwaddr pa, uint8_t *out, const uint8_t *in, unsigned
         pa += count;
         length -= count;
     }
+    if (data && qatomic_read(&sgx_device->slc.busy)) {
+        sgx_slc_read(sgx_device, start, data, total);
+    }
     return true;
 }
 
 bool sgx_phys_read(hwaddr pa, uint8_t *data, unsigned length)
 {
-    return sgx_phys_access(pa, data, NULL, length);
+    return sgx_phys_access(pa, data, NULL, length, 0);
 }
 
-bool sgx_phys_write(hwaddr pa, const uint8_t *data, unsigned length)
+bool sgx_phys_write(hwaddr pa, const uint8_t *data, unsigned length, unsigned dm)
 {
-    return sgx_phys_access(pa, NULL, data, length);
+    return sgx_phys_access(pa, NULL, data, length, dm);
 }
 
 static uint32_t sgx_phys_ldl(hwaddr pa)
@@ -176,7 +193,7 @@ static uint32_t sgx_phys_ldl(hwaddr pa)
     SgxRamPage *page = offset <= SGX_RAM_PAGE_SIZE - 4 ? sgx_ram_page(pa) : NULL;
     uint8_t buf[4];
 
-    if (page) {
+    if (page && !qatomic_read(&sgx_device->slc.busy)) {
         return ldl_le_p(page->host + offset);
     }
     sgx_phys_read(pa, buf, 4);
@@ -189,6 +206,13 @@ static uint32_t sgx_phys_ldl(hwaddr pa)
  * the PDE page-size field shrinks the PTE index and expands the page offset.
  */
 bool sgx_xlate(Psp2Sgx *s, uint32_t va, hwaddr *pa, const char *what)
+{
+    uint32_t pte;
+
+    return sgx_xlate_pte(s, va, pa, &pte, what);
+}
+
+bool sgx_xlate_pte(Psp2Sgx *s, uint32_t va, hwaddr *pa, uint32_t *pte_out, const char *what)
 {
     uint32_t idx = s->regs[SGX_BIF_BANK0 / 4] & 0xf;
     uint32_t dir, pde, pte, page_shift, pt_entries, pt_index;
@@ -230,7 +254,29 @@ bool sgx_xlate(Psp2Sgx *s, uint32_t va, hwaddr *pa, const char *what)
         return false;
     }
     *pa = (pte & 0xfffff000) | (va & ((1u << page_shift) - 1));
+    *pte_out = pte;
     return true;
+}
+
+/*
+ * MASTER_SLC_CTRL_BYPASS: ALL, DM_VERTEX/PIXEL/EVENT (bits 1..3), BYP_CC (bit 26)
+ * and BYP_CC_N (bit 27) are modelled; the requestor and core bits are not. BYP_CC is taken to
+ * send a page whose PTE has CACHECONSISTENT (bit 3) past the SLC, and BYP_CC_N every
+ * other page. Inferred, not measured: Sony's SGXStart sets BYP_CC alone, its microkernel maps
+ * every page it writes with PTE flags 0x9 or 0x19 (its code 0x5), and gpuinit waits for
+ * microkernel stores it never flushes; through the SLC, the Vita OS stops in SceGpuEs4Init.
+ * On the DevKit, stores to pages whose PTEs are VALID alone sat in the SLC.
+ */
+unsigned sgx_slc_route(Psp2Sgx *s, uint32_t pte, unsigned dm)
+{
+    const uint32_t bypass = qatomic_read(&s->regs[SGX_MASTER_SLC_CTRL_BYPASS / 4]);
+    const bool cc = pte & 0x8;
+
+    if ((bypass & 1) || (bypass & dm << 1 & 0xe) ||
+        (cc && (bypass & 0x04000000)) || (!cc && (bypass & 0x08000000))) {
+        return dm | SGX_SLC_BYPASS;
+    }
+    return dm;
 }
 
 bool sgx_vread(Psp2Sgx *s, uint32_t va, unsigned n, uint32_t *val, const char *what)
@@ -283,16 +329,54 @@ bool sgx_vread_words(Psp2Sgx *s, uint32_t va, uint32_t *out, unsigned words, con
     return true;
 }
 
-bool sgx_vwrite(Psp2Sgx *s, uint32_t va, unsigned n, uint32_t val, const char *what)
+bool sgx_vwrite(Psp2Sgx *s, uint32_t va, unsigned n, uint32_t val, unsigned dm,
+                const char *what)
 {
     uint8_t buf[4];
+    uint32_t pte;
     hwaddr pa;
 
-    if (!sgx_xlate(s, va, &pa, what)) {
+    if (!sgx_xlate_pte(s, va, &pa, &pte, what)) {
         return false;
     }
     stl_le_p(buf, val);
-    sgx_phys_write(pa, buf, n);
+    sgx_phys_write(pa, buf, n, sgx_slc_route(s, pte, dm));
+    return true;
+}
+
+/* The SLC data master of a USSE task's data master (SGX_PDSSB3_DM_*). */
+static unsigned sgx_thread_slc_dm(Psp2Sgx *s, const SgxThread *t)
+{
+    switch (s->thread_dm[t - s->thread]) {
+    case SGX_PDSSB3_DM_VERTEX:
+        return SGX_SLC_VERTEX;
+    case SGX_PDSSB3_DM_PIXEL:
+        return SGX_SLC_PIXEL;
+    default:
+        return SGX_SLC_EVENT;
+    }
+}
+
+bool sgx_vstore(Psp2Sgx *s, SgxThread *t, uint32_t va, unsigned n, uint32_t val)
+{
+    const unsigned dm = sgx_thread_slc_dm(s, t);
+    SgxRamPage *page;
+    uint8_t buf[4];
+    uint32_t pte;
+    hwaddr pa;
+
+    if (!sgx_xlate_pte(s, va, &pa, &pte, "store")) {
+        return false;
+    }
+    page = (pa & (SGX_RAM_PAGE_SIZE - 1)) <= SGX_RAM_PAGE_SIZE - n ? sgx_ram_page(pa) : NULL;
+    if (!sgx_slc_enabled() || !page || !page->writable ||
+        (sgx_slc_route(s, pte, dm) & SGX_SLC_BYPASS)) {
+        /* as a plain write, which also reports a store that does not reach RAM */
+        stl_le_p(buf, val);
+        sgx_phys_write(pa, buf, n, sgx_slc_route(s, pte, dm));
+        return true;
+    }
+    sgx_slc_store(s, t, dm, pa, val, n);
     return true;
 }
 
@@ -559,8 +643,9 @@ static void sgx_event_expire(Psp2Sgx *s)
 
 /*
  * Requests that the microkernel writes and then waits for, as request -> status bits. The drawing
- * hardware behind them (tiler, DPM, caches, the system-level cache) is not modelled, so each
- * completes at once: the status bit the firmware polls is set when the request is written. The
+ * hardware behind them (tiler, DPM, caches) is not modelled, so each completes at once: the
+ * status bit the firmware polls is set when the request is written. The system-level cache's
+ * requests take time and act on its contents (psp2-sgx-slc.c). The
  * pairs come from the poll loops in program A.
  * Offsets below 0x4000 apply in the bank written.
  */
@@ -591,9 +676,7 @@ static const struct {
     { 0x0AE0, 0x00000001, 0x0138, 0x00000001 },     /* PDS_INV_CSC KICK -> CSC_INV */
     { 0x435C, 0x00000001, 0x4360, 0x00000001 },     /* MASTER_VDM_PIM CLEAR -> CLEARED */
     { 0x4368, 0x00000001, 0x436C, 0x00000001 },     /* MASTER_DPM_TASK_DPLIST CLEAR -> CLEARED */
-    { 0x4D28, 0xffffffff, 0x4D10, 0x00000001 },     /* MASTER_SLC_CTRL_INVAL -> INVAL */
-    { 0x4D2C, 0xffffffff, 0x4D10, 0x00000002 },     /* MASTER_SLC_CTRL_FLUSH -> FLUSH */
-    { 0x4D34, 0xffffffff, 0x4D10, 0x00000004 },     /* MASTER_SLC_CTRL_FLUSH_INV -> FLUSH_INV */
+    /* MASTER_SLC_CTRL_INVAL, _FLUSH and _FLUSH_INV: sgx_slc_request() */
 };
 
 /* Host-clear registers, as clear -> status (write one to clear). */
@@ -786,8 +869,20 @@ void sgx_reg_write(Psp2Sgx *s, uint32_t off, uint32_t val, bool host)
         uint32_t clear = sgx_clears[n].clear;
 
         if (clear >= 0x4000 ? off == clear : !master && base == clear) {
-            s->regs[((clear >= 0x4000 ? 0 : bank) + sgx_clears[n].status) / 4] &= ~val;
+            /* atomic: an SLC request also completes from the host's register reads */
+            qatomic_and(&s->regs[((clear >= 0x4000 ? 0 : bank) + sgx_clears[n].status) / 4],
+                        ~val);
         }
+    }
+    if (off == SGX_MASTER_SLC_CTRL_INVAL || off == SGX_MASTER_SLC_CTRL_FLUSH ||
+        off == SGX_MASTER_SLC_CTRL_FLUSH_INV) {
+        sgx_slc_request(s, off, val);
+    }
+    if (off == SGX_MASTER_SLC_CTRL_BYPASS) {
+        sgx_slc_bypass(s, val);
+    }
+    if (off == SGX_MASTER_SOFT_RESET && (val & SGX_MASTER_SOFT_RESET_SLC)) {
+        sgx_slc_reset(s);
     }
     if ((base == SGX_EVENT_KICK2 || base == SGX_EVENT_KICK) && host && bank >= SGX_CORE_BANK(0) &&
         (val & 1)) {
@@ -913,6 +1008,9 @@ static uint64_t psp2_sgx_read(void *opaque, hwaddr addr, unsigned size)
 
     if (psp2_sgx_bus_hang(addr, false)) {
         return 0;
+    }
+    if ((addr & ~3) == SGX_MASTER_SLC_EVENT_STATUS) {
+        sgx_slc_update(s);
     }
     val = qatomic_read(&s->regs[(addr & ~3) / 4]);
 
@@ -1292,6 +1390,7 @@ bool sgx_isp_render(Psp2Sgx *s, uint8_t *pixels, SgxTaContext *ta,
 
 static void sgx_run(Psp2Sgx *s)
 {
+    sgx_slc_update(s);
     sgx_run_usse(s);
     sgx_ta_tick(s);
     sgx_isp_tick(s);
@@ -1406,6 +1505,7 @@ static void psp2_sgx_reset(void *opaque)
     memset(s->ta_state, 0, sizeof(s->ta_state));
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->sa, 0, sizeof(s->sa));
+    sgx_slc_reset(s);
     memset(s->thread, 0, sizeof(s->thread));
     memset(s->mutex_owner, 0, sizeof(s->mutex_owner));
     memset(s->thread_core, 0, sizeof(s->thread_core));
@@ -1676,6 +1776,9 @@ static int psp2_sgx_post_load(void *opaque, int version_id)
 
     sgx_quiesce(s);
     ret = sgx_post_load(s, version_id);
+    if (!ret) {
+        ret = sgx_slc_post_load(s);
+    }
     sgx_unlock(s);
     return ret;
 }
@@ -1684,12 +1787,16 @@ static int psp2_sgx_pre_save(void *opaque)
 {
     /* A scene's draws are saved, so the vertices they are waiting for have to be
      * in them before the save. */
-    return sgx_vertex_flush(opaque) ? 0 : -EIO;
+    if (!sgx_vertex_flush(opaque)) {
+        return -EIO;
+    }
+    sgx_slc_pre_save(opaque);
+    return 0;
 }
 
 static const VMStateDescription vmstate_psp2_sgx = {
     .name = "psp2.sgx",
-    .version_id = 17,
+    .version_id = 18,
     .minimum_version_id = 14,
     .pre_load = psp2_sgx_pre_load,
     .post_load = psp2_sgx_post_load,
@@ -1742,6 +1849,8 @@ static const VMStateDescription vmstate_psp2_sgx = {
         VMSTATE_TIMER_PTR_V(event_timer, Psp2Sgx, 8),
         VMSTATE_INT64_ARRAY_V(event_deadline, Psp2Sgx, SGX_NCORES, 8),
         VMSTATE_BOOL_ARRAY_V(timer_pending, Psp2Sgx, SGX_NCORES, 15),
+        /* Version 18: the system-level cache's lines, stores and requests. */
+        VMSTATE_VBUFFER_ALLOC_UINT32(slc.blob, Psp2Sgx, 18, NULL, slc.blob_size),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -1750,6 +1859,8 @@ void psp2_add_sgx(MemoryRegion *sysmem, qemu_irq *pic)
 {
     Psp2Sgx *s = g_new0(Psp2Sgx, 1);
 
+    sgx_device = s;
+    sgx_slc_init(s);
     s->irq = pic[0x34 - 32];
     sgx_vertex_cache_init(s);
     s->renderer = psp2_sgx_vulkan_new();

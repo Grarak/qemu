@@ -148,7 +148,7 @@ bool sgx_region_init(Psp2Sgx *s)
         for (unsigned offset = 0, n = 0; offset < bytes; n++) {
             unsigned length = MIN(4096 - ((base + offset) & 4095), bytes - offset);
 
-            if (!sgx_phys_write(pages[core][n], headers + offset, length)) {
+            if (!sgx_phys_write(pages[core][n], headers + offset, length, SGX_SLC_VERTEX)) {
                 qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: region init: core %u write "
                               "failed at +0x%x\n", core, offset);
                 goto out;
@@ -986,8 +986,9 @@ static bool sgx_scene_regions(Psp2Sgx *s, uint32_t control)
         for (unsigned index = 0; index < entries; index++) {
             uint32_t h = headers[core * entries + index];
             if (!sgx_vwrite(s, base + index * 12 + 4, 4, h & 0x400 ? 0 : control,
-                            "scene control pointer") ||
-                !sgx_vwrite(s, base + index * 12, 4, h, "scene region publish")) {
+                            SGX_SLC_VERTEX, "scene control pointer") ||
+                !sgx_vwrite(s, base + index * 12, 4, h, SGX_SLC_VERTEX,
+                            "scene region publish")) {
                 return false;
             }
         }
@@ -1352,18 +1353,18 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
     }
     stl_le_p(payload + l.terminate, 0xc0000000);
     for (unsigned n = 0; n < l.pages; n++) {
-        if (!sgx_phys_write(pa[n], payload + n * 4096, l.used[n])) {
+        if (!sgx_phys_write(pa[n], payload + n * 4096, l.used[n], SGX_SLC_VERTEX)) {
             return scene_reject(s, 0, UINT_MAX, "scene payload write");
         }
     }
     /* Detach the taken pages; the new head has no previous page. */
     for (unsigned n = 0; n <= l.pages; n++) {
         stl_le_p(word, n < l.pages ? 0xffffffff : link[n] | 0xffff0000);
-        if (!sgx_phys_write(link_pa[n], word, 4)) {
+        if (!sgx_phys_write(link_pa[n], word, 4, SGX_SLC_VERTEX)) {
             /* Restore the links if a physical transaction failed. */
             for (unsigned k = 0; k <= n; k++) {
                 stl_le_p(word, link[k]);
-                sgx_phys_write(link_pa[k], word, 4);
+                sgx_phys_write(link_pa[k], word, 4, SGX_SLC_VERTEX);
             }
             return false;
         }
@@ -1704,13 +1705,13 @@ static bool sgx_scene_reclaim(Psp2Sgx *s, SgxScene *scene, const char **failure)
         const uint32_t previous = n ? pages[n - 1] : 65535;
         const uint32_t next = n + 1 < count ? pages[n + 1] : head;
 
-        if (!sgx_vwrite(s, table + pages[n] * 4, 4, previous << 16 | next,
+        if (!sgx_vwrite(s, table + pages[n] * 4, 4, previous << 16 | next, SGX_SLC_PIXEL,
                         "3D released page")) {
             return false;
         }
     }
     if (!sgx_vwrite(s, table + head * 4, 4, pages[count - 1] << 16 | (link & 65535),
-                    "3D free head")) {
+                    SGX_SLC_PIXEL, "3D free head")) {
         return false;
     }
     /* A TA list in the same parameter buffer is this list (sgx_dpm_lists_shared). */
@@ -1909,7 +1910,8 @@ static bool sgx_frame_io(const hwaddr *pages, unsigned origin, unsigned offset,
     while (length) {
         unsigned pos = origin + offset, count = MIN(length, 4096 - (pos & 4095));
         hwaddr pa = pages[pos / 4096] + (pos & 4095);
-        if (!(write ? sgx_phys_write(pa, data, count) : sgx_phys_read(pa, data, count))) {
+        if (!(write ? sgx_phys_write(pa, data, count, SGX_SLC_PIXEL) :
+              sgx_phys_read(pa, data, count))) {
             return false;
         }
         offset += count;
@@ -1968,7 +1970,7 @@ static bool sgx_zls_rows(Psp2Sgx *s, uint32_t zls, uint32_t base, uint32_t *zs,
                 return false;
             }
             if (write) {
-                sgx_phys_write(pa, row + done, count);
+                sgx_phys_write(pa, row + done, count, SGX_SLC_PIXEL);
             } else {
                 sgx_phys_read(pa, row + done, count);
             }

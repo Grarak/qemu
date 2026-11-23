@@ -699,7 +699,7 @@ static bool sgx_vldst(Psp2Sgx *s, SgxThread *t, uint64_t i)
             } else if (!sgx_get(s, t, s2bank, s2n + n, &v)) {
                 return sgx_stop(s, t, "vldst store source", i);
             }
-            if (!sgx_vwrite(s, addr + n * size, size, v, "store")) {
+            if (!sgx_vstore(s, t, addr + n * size, size, v)) {
                 return sgx_stop(s, t, "vldst store", i);
             }
         }
@@ -924,8 +924,10 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
         return sgx_stop(s, t, "visibility test operation", i);
     }
     switch (sub) {
-    case 0:                             /* idf: memory access here is immediate */
-    case 1:                             /* wdf */
+    case 0:                             /* idf: the thread's stores reach the SLC */
+        sgx_slc_fence(s, t);
+        return true;
+    case 1:                             /* wdf: loads here are immediate */
     case 7:                             /* wop */
         return true;
     case 5:                             /* lock / release */
@@ -1056,7 +1058,10 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
             sgx_reg_write(s, index * 4, v, false);
             return true;
         }
-        v = s->regs[index];
+        if (index * 4 == SGX_MASTER_SLC_EVENT_STATUS) {
+            sgx_slc_update(s);
+        }
+        v = qatomic_read(&s->regs[index]);
         TRACE2(s, "SGX      REG RD 0x%05x -> 0x%x (usse)\n", index * 4, v);
         if (!sgx_put(s, t, F(hi, 7, 7) ? B_PA : B_R, F(lo, 27, 21), v)) {
             return sgx_stop(s, t, "ldr destination", i);
