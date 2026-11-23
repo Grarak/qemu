@@ -529,7 +529,19 @@ bool sgx_ta_vertices(Psp2Sgx *s, uint32_t head)
     /* The indices are one contiguous run; a wrapped list repeats its first WRAPCOUNT. */
     const unsigned span = wrap ? MIN(wrap, count) : count;
     g_autofree uint8_t *index_data = g_malloc((size_t)span * index_bytes);
+    /*
+     * A vertex's PDS program reads its attributes by index and instance, so an
+     * index the list repeats names the same vertex: each distinct (index,
+     * instance) runs the PDS program and the vertex stage once, as the
+     * hardware's vertex cache would have it, and ta_vertex_remap puts the
+     * results back in list order. Open addressing, at most half full.
+     */
+    const unsigned bits = 32 - clz32(MAX(count, 8u) * 2 - 1);
+    g_autofree uint64_t *seen_key = g_new(uint64_t, 1u << bits);
+    g_autofree uint32_t *seen_vertex = g_new(uint32_t, 1u << bits);
+    unsigned distinct = 0;
 
+    memset(seen_vertex, 0xff, sizeof(uint32_t) << bits);
     if (!sgx_vread_bytes(s, indices, index_data, span * index_bytes, "TA index")) {
         return false;
     }
@@ -537,15 +549,29 @@ bool sgx_ta_vertices(Psp2Sgx *s, uint32_t head)
         const unsigned slot = wrap ? n % wrap : n;
         uint32_t index = index_bytes == 4 ? ldl_le_p(index_data + slot * 4)
                                           : lduw_le_p(index_data + slot * 2);
+        const uint64_t key = (uint64_t)(wrap ? n / wrap : 0) << 32 | index;
+        unsigned h = (key * UINT64_C(0x9e3779b97f4a7c15)) >> (64 - bits);
+
+        while (seen_vertex[h] != UINT32_MAX && seen_key[h] != key) {
+            h = (h + 1) & ((1u << bits) - 1);
+        }
+        if (seen_vertex[h] != UINT32_MAX) {
+            s->ta_vertex_remap[n] = seen_vertex[h];
+            continue;
+        }
         if (!sgx_ta_state(s, exec, info, true, index, wrap ? n / wrap : 0)) {
             sgx_ta_vertex_failure(s, words, n, index);
             return false;
         }
+        seen_key[h] = key;
+        seen_vertex[h] = distinct;
+        s->ta_vertex_remap[n] = distinct++;
         highest = MAX(highest, index);
     }
-    if (s->ta_vertex_count != count) {
+    if (s->ta_vertex_count != distinct) {
         sgx_ta_vertex_failure(s, words, count, highest);
         return false;
     }
+    s->ta_index_count = count;
     return true;
 }

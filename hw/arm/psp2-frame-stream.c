@@ -24,8 +24,14 @@
 
 #define PSP2_FRAME_STREAM_QUEUE_LIMIT (256u << 20)
 
+/*
+ * The producer copies RGBA in one piece; the writer packs it to the stream's RGB
+ * in place, off the device thread that produced the frame.
+ */
 typedef struct Psp2FrameRecord {
-    size_t size;
+    size_t size;        /* bytes queued */
+    size_t pixels_at;   /* offset of the RGBA pixels */
+    size_t pixels;
     uint8_t data[];
 } Psp2FrameRecord;
 
@@ -75,7 +81,17 @@ static void *psp2_frame_stream_writer(void *opaque)
         psp2_frame_stream_queued -= record->size;
         psp2_frame_stream_writing = true;
         qemu_mutex_unlock(&psp2_frame_stream_lock);
-        written = fd < 0 || psp2_frame_stream_put(fd, record->data, record->size);
+        if (fd >= 0) {
+            uint8_t *pixels = record->data + record->pixels_at;
+
+            for (size_t n = 0; n < record->pixels; n++) {
+                pixels[n * 3] = pixels[n * 4];
+                pixels[n * 3 + 1] = pixels[n * 4 + 1];
+                pixels[n * 3 + 2] = pixels[n * 4 + 2];
+            }
+        }
+        written = fd < 0 || psp2_frame_stream_put(fd, record->data,
+                                                  record->pixels_at + record->pixels * 3);
         g_free(record);
         qemu_mutex_lock(&psp2_frame_stream_lock);
         psp2_frame_stream_writing = false;
@@ -151,9 +167,9 @@ void psp2_frame_stream_write(Psp2FrameSource source, int64_t guest_ns,
 {
     size_t pixels = (size_t)width * height;
     size_t meta_len = meta ? strlen(meta) : 0;
-    size_t size = PSP2_FRAME_STREAM_HEADER + meta_len + pixels * 3;
+    size_t size = PSP2_FRAME_STREAM_HEADER + meta_len + pixels * 4;
     Psp2FrameRecord *record;
-    uint8_t *header, *rgb;
+    uint8_t *header;
 
     qemu_mutex_lock(&psp2_frame_stream_lock);
     if (psp2_frame_stream_open() < 0) {
@@ -171,6 +187,8 @@ void psp2_frame_stream_write(Psp2FrameSource source, int64_t guest_ns,
 
     record = g_malloc(sizeof(*record) + size);
     record->size = size;
+    record->pixels_at = PSP2_FRAME_STREAM_HEADER + meta_len;
+    record->pixels = pixels;
     header = record->data;
     stl_le_p(header + 0x00, PSP2_FRAME_STREAM_MAGIC);
     stw_le_p(header + 0x04, 1);
@@ -183,10 +201,7 @@ void psp2_frame_stream_write(Psp2FrameSource source, int64_t guest_ns,
     stl_le_p(header + 0x20, meta_len);
     stl_le_p(header + 0x24, pixels * 3);
     memcpy(header + PSP2_FRAME_STREAM_HEADER, meta, meta_len);
-    rgb = header + PSP2_FRAME_STREAM_HEADER + meta_len;
-    for (size_t n = 0; n < pixels; n++) {
-        memcpy(rgb + n * 3, rgba + n * 4, 3);
-    }
+    memcpy(header + record->pixels_at, rgba, pixels * 4);
 
     qemu_mutex_lock(&psp2_frame_stream_lock);
     g_queue_push_tail(&psp2_frame_stream_queue, record);

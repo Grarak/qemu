@@ -672,25 +672,38 @@ static void sgx_dpm_load_free(Psp2Sgx *s, uint32_t bank, bool ta)
           s->regs[(bank + status1) / 4] >> 16, s->regs[(bank + status2) / 4]);
 }
 
-void sgx_ta_start(Psp2Sgx *s, uint32_t directory, uint32_t pc)
+/*
+ * Take a free scene slot for the running TA. The hardware's TA runs ahead of the
+ * renders until its parameter buffer runs out: the shell tiles thirteen scenes
+ * before the first of them renders. With every host slot waiting for a
+ * render, the TA stalls until one is released, as it would on a full parameter
+ * buffer, instead of failing.
+ */
+bool sgx_ta_claim_scene(Psp2Sgx *s)
 {
     unsigned n = 0;
 
-    EVENTLOG(s, "TA start pc=%08x", pc);
+    if (s->ta_scene < SGX_MAX_SCENES) {
+        return true;
+    }
     while (n < SGX_MAX_SCENES && s->scene[n].owned) {
         n++;
     }
     if (n == SGX_MAX_SCENES) {
-        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: TA kick with %u scenes waiting for a render\n",
-                      n);
-        if (s->state_trace) {
-            fprintf(stderr, "SGX TA failed reason=scene capacity pc=%08x\n", pc);
-        }
-        s->ta_status = 3;
-        return;
+        return false;
     }
+    /* A failed TA's slot can still be the target of its vertex batch. */
+    sgx_vertex_finish_scene(s, n);
     s->ta_scene = n;
     s->scene[n].draw_count = s->scene[n].draw_words = 0;
+    return true;
+}
+
+void sgx_ta_start(Psp2Sgx *s, uint32_t directory, uint32_t pc)
+{
+    sgx_texture_memo_clear(s);
+    s->ta_scene = SGX_MAX_SCENES;
+    sgx_ta_claim_scene(s);
     s->ta_directory = directory;
     s->ta_pc = pc;
     s->ta_status = 1;
@@ -1092,17 +1105,6 @@ static void sgx_run_usse(Psp2Sgx *s)
  * (SGXOSTimer). So between steps of a render the event timers and the USSE run; the TA
  * and the next render wait for the tick after it.
  */
-/* Debugging only: whether the TA may advance while a render is in flight. */
-static bool sgx_ta_in_render(void)
-{
-    static int enabled = -1;
-
-    if (enabled < 0) {
-        enabled = g_getenv("PSP2_SGX_TA_IN_RENDER") != NULL;
-    }
-    return enabled > 0;
-}
-
 void sgx_isp_service(Psp2Sgx *s, SgxTaContext *ta)
 {
     bool event, tick;
@@ -1121,9 +1123,9 @@ void sgx_isp_service(Psp2Sgx *s, SgxTaContext *ta)
         sgx_run_usse(s);
         /*
          * On the hardware the TA tiles the next scene while the ISP renders this
-         * one. Advancing the TA here is under PSP2_SGX_TA_IN_RENDER while that is
-         * being established: with it on, the firmware's own core dump reports the
-         * GPU halted, so the two pipelines are not as independent as this assumed.
+         * one. The firmware's "GPU has halted" core dump this once caused was the
+         * model's four scene slots filling; a TA now stalls for a slot
+         * (sgx_ta_claim_scene).
          */
         sgx_ta_tick(s);
         sgx_schedule(s);
@@ -1137,6 +1139,7 @@ typedef struct SgxRenderJob {
     Error *err;
     bool ok;
     bool done;                  /* atomic */
+    QemuSemaphore finished;     /* posted with done, so a paced wait ends at once */
 } SgxRenderJob;
 
 /* Touches the renderer and the pixels only. */
@@ -1163,6 +1166,7 @@ static void *sgx_render_thread(void *opaque)
         }
     }
     qatomic_set(&job->done, true);
+    qemu_sem_post(&job->finished);
     qemu_event_set(&job->s->wake);
     return NULL;
 }
@@ -1180,6 +1184,10 @@ static void *sgx_render_thread(void *opaque)
 #define SGX_ISP_FPU_CHECKSUM    0x0910
 /*
  * EUR_CR_TE_CHECKSUM (0x90C) is part of the TA signature (program A 0x038f). The
+ * hardware tiles the next scene while this one renders. A TA the model holds
+ * back, waiting for a scene slot, would sit still for the whole render. A game's
+ * G-buffer render of 476 ms parked the microkernel on the TA signature so. The register advances every
+ * SGX_ISP_BUSY_US of a render while such a TA waits; a TA refused ("vertex
  * pending", status 2) is a failure and is left to the watchdog.
  */
 #define SGX_TE_CHECKSUM         0x090c
@@ -1209,6 +1217,7 @@ bool sgx_isp_render(Psp2Sgx *s, uint8_t *pixels, SgxTaContext *ta,
     static guint64 timing_renders;
     const gint64 timing_entered = g_get_monotonic_time();
 
+    qemu_sem_init(&job.finished, 0);
     qemu_thread_create(&thread, "psp2-sgx-render", sgx_render_thread, &job,
                        QEMU_THREAD_JOINABLE);
     for (;;) {
@@ -1235,15 +1244,21 @@ bool sgx_isp_render(Psp2Sgx *s, uint8_t *pixels, SgxTaContext *ta,
             moved_us = now_us;
         }
         if (now_us - ta_moved_us >= SGX_ISP_BUSY_US) {
-            if (s->ta_status == 1 && !sgx_ta_in_render()) {
+            if (s->ta_status == 1 &&
+                s->ta_scene == SGX_MAX_SCENES) {
                 sgx_checksum_advance(s, SGX_TE_CHECKSUM);
             }
             ta_moved_us = now_us;
         }
         if (did == SGX_PROGRESS_PACING) {
-            /* Nothing wakes this loop for the callback's next piece of work. */
+            /*
+             * Nothing wakes this loop for the callback's next piece of work, so
+             * wait a millisecond for it, or less if the render finishes first.
+             */
             sgx_unlock(s);
-            g_usleep(1000);
+            if (qemu_sem_timedwait(&job.finished, 1) == 0) {
+                qemu_sem_post(&job.finished);
+            }
             qemu_mutex_lock(&s->lock);
             continue;
         }
@@ -1255,6 +1270,7 @@ bool sgx_isp_render(Psp2Sgx *s, uint8_t *pixels, SgxTaContext *ta,
         }
     }
     qemu_thread_join(&thread);
+    qemu_sem_destroy(&job.finished);
 
     if (PSP2_ENV_SET("PSP2_SGX_TIMING")) {
         timing_total_us += g_get_monotonic_time() - timing_entered;
@@ -1321,6 +1337,9 @@ static void *sgx_worker(void *opaque)
         }
         s->busy = false;
         sgx_unlock(s);
+        if (timing) {
+            sgx_worker_occupancy(event || tick ? g_get_monotonic_time() - began : 0);
+        }
         if (!event && !tick) {
             qemu_event_wait(&s->wake);
         }
@@ -1357,9 +1376,11 @@ static void psp2_sgx_reset(void *opaque)
     qatomic_set(&s->event_due, false);
     s->isp_status = 0;
     s->pds_fetch_valid = false;
-    sgx_vertex_cache_clear(s);
     /* The draws these were filling in are being dropped with the scenes. */
-    sgx_vertex_discard(s);
+    sgx_vertex_drop(s);
+    sgx_vertex_cache_clear(s);
+    sgx_vertex_output_clear(s);
+    sgx_texture_cache_clear(s);
 
     timer_del(s->timer);
     timer_del(s->event_timer);
@@ -1375,7 +1396,7 @@ static void psp2_sgx_reset(void *opaque)
     memset(s->pbe_words, 0, sizeof(s->pbe_words));
     s->ta_pc = s->ta_directory = s->ta_status = s->ta_state_count = 0;
     s->ta_executing = s->ta_failed = false;
-    s->ta_vertex_count = s->ta_primitive = 0;
+    s->ta_vertex_count = s->ta_primitive = s->ta_index_count = 0;
     s->ta_next_pc = s->ta_clip_count = s->ta_draw_state_count = 0;
     memset(s->ta_clip, 0, sizeof(s->ta_clip));
     memset(s->ta_draw_state, 0, sizeof(s->ta_draw_state));
@@ -1569,7 +1590,7 @@ static int sgx_post_load(Psp2Sgx *s, int version_id)
         s->ta_pc = s->ta_directory = s->ta_status = s->ta_state_count = 0;
         memset(s->ta_sa, 0, sizeof(s->ta_sa));
         memset(s->ta_state, 0, sizeof(s->ta_state));
-        s->ta_vertex_count = 0;
+        s->ta_vertex_count = s->ta_index_count = 0;
         memset(s->ta_vertex_pa, 0, sizeof(s->ta_vertex_pa));
         memset(s->ta_vertex_task, 0, sizeof(s->ta_vertex_task));
     }
@@ -1615,7 +1636,8 @@ static int sgx_post_load(Psp2Sgx *s, int version_id)
             return -EINVAL;
         }
     }
-    if (s->ta_status > 5 || s->ta_scene >= SGX_MAX_SCENES ||
+    if (s->ta_status > 5 || s->ta_scene > SGX_MAX_SCENES ||
+        (s->ta_scene == SGX_MAX_SCENES && s->ta_status != 1) ||
         s->ta_clip_count > SGX_MAX_VERTICES ||
         s->ta_draw_state_count > SGX_NREG || s->ta_state_count > SGX_NREG ||
         s->ta_vertex_count > SGX_MAX_VERTICES || s->ta_primitive > 4) {
@@ -1638,7 +1660,8 @@ static int sgx_post_load(Psp2Sgx *s, int version_id)
         }
     }
     /* A running TA writes a scene no render waits for yet. */
-    if ((s->ta_status == 1 || s->ta_status == 2) && s->scene[s->ta_scene].owned) {
+    if ((s->ta_status == 1 || s->ta_status == 2) && s->ta_scene < SGX_MAX_SCENES &&
+        s->scene[s->ta_scene].owned) {
         return -EINVAL;
     }
     s->irq_level = -1;
@@ -1666,7 +1689,7 @@ static int psp2_sgx_pre_save(void *opaque)
 
 static const VMStateDescription vmstate_psp2_sgx = {
     .name = "psp2.sgx",
-    .version_id = 16,
+    .version_id = 17,
     .minimum_version_id = 14,
     .pre_load = psp2_sgx_pre_load,
     .post_load = psp2_sgx_post_load,
@@ -1711,7 +1734,10 @@ static const VMStateDescription vmstate_psp2_sgx = {
         VMSTATE_UINT32_V(pbe_flags, Psp2Sgx, 4),
         VMSTATE_UINT32_V(isp_status, Psp2Sgx, 6),
         VMSTATE_UINT32_V(ta_scene, Psp2Sgx, 14),
-        VMSTATE_STRUCT_ARRAY(scene, Psp2Sgx, SGX_MAX_SCENES, 14, vmstate_sgx_scene, SgxScene),
+        VMSTATE_STRUCT_SUB_ARRAY(scene, Psp2Sgx, 0, 4, 14, vmstate_sgx_scene, SgxScene),
+        /* Version 17 raised SGX_MAX_SCENES from 4. */
+        VMSTATE_STRUCT_SUB_ARRAY(scene, Psp2Sgx, 4, SGX_MAX_SCENES - 4, 17, vmstate_sgx_scene,
+                                 SgxScene),
         VMSTATE_TIMER_PTR(timer, Psp2Sgx),
         VMSTATE_TIMER_PTR_V(event_timer, Psp2Sgx, 8),
         VMSTATE_INT64_ARRAY_V(event_deadline, Psp2Sgx, SGX_NCORES, 8),

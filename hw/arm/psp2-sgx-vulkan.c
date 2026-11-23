@@ -15,11 +15,17 @@
 #include <vulkan/vulkan.h>
 #include "qapi/error.h"
 #include "qemu/error-report.h"
+#include "qemu/bitops.h"
+#include "qemu/bswap.h"
+#include "qemu/lockable.h"
+#include "qemu/thread.h"
 #include "psp2-sgx-shader.h"
 #include "psp2-sgx-vulkan.h"
 
 #define VULKAN_GEOMETRY_MAX (64 * 1024 * 1024)
 #define VULKAN_SECONDARY_BYTES (SGX_FRAGMENT_SECONDARY_WORDS * 4)
+/* Texels kept resident as images between renders, least recently used evicted. */
+#define VULKAN_IMAGE_CACHE_BYTES (256 * 1024 * 1024)
 
 /* Indexed by Psp2SgxTargetFormat. */
 static const VkFormat vulkan_target_formats[PSP2_SGX_TARGET_FORMATS] = {
@@ -46,7 +52,7 @@ typedef struct VulkanCompute {
 } VulkanCompute;
 
 typedef struct VulkanTexture {
-    VkDeviceSize offset;                /* into the frame geometry */
+    guint frame_texture;                /* index into the frame's textures */
     uint32_t width, height, levels;
     Psp2SgxTargetFormat format;
     bool mag_nearest, min_nearest, mip_linear;
@@ -71,6 +77,11 @@ typedef struct VulkanDraw {
 
 QEMU_BUILD_BUG_ON(sizeof(((Psp2SgxDraw *)0)->secondary) != VULKAN_SECONDARY_BYTES);
 QEMU_BUILD_BUG_ON(ARRAY_SIZE(((Psp2SgxDraw *)0)->texture) != SGX_FRAGMENT_TEXTURES);
+
+typedef struct VulkanComputeOutput {
+    SgxVertexOutput *out;
+    VkDeviceSize offset, bytes;
+} VulkanComputeOutput;
 
 struct Psp2SgxVulkan {
     /* Vulkan objects: every member before 'pipelines' is zeroed on release. */
@@ -123,8 +134,13 @@ struct Psp2SgxVulkan {
 
     /*
      * The vertex stage: one descriptor set of storage buffers, dispatched and
-     * waited for on its own command buffer, so a render in flight is untouched.
+     * waited for on a logical device of its own. A TA advancing while a render
+     * is in flight runs its batches beside the render instead of queueing behind
+     * it on the one queue lavapipe offers.
      */
+    VkDevice compute_device;
+    VkQueue compute_queue;
+    VkCommandPool compute_command_pool;
     VkCommandBuffer compute_command;
     VkFence compute_fence;
     VkDescriptorSetLayout compute_set_layout;
@@ -137,9 +153,25 @@ struct Psp2SgxVulkan {
     VkDeviceMemory compute_memory[VULKAN_COMPUTE_BUFFERS];
     VkDeviceSize compute_size[VULKAN_COMPUTE_BUFFERS];
     uint8_t *compute_mapped[VULKAN_COMPUTE_BUFFERS];
+    /* A submitted batch not yet finished: where its jobs' positions go. */
+    bool compute_pending;
+    VulkanComputeOutput *compute_outputs;
+    unsigned compute_output_count;
 
     GHashTable *pipelines;              /* flags word and fragment SPIR-V -> VulkanPipeline */
+    GHashTable *images;                 /* VulkanImageKey -> VulkanCachedImage */
+    VkDeviceSize image_bytes;           /* texels held by images */
+    uint64_t render_serial;             /* renders begun, for least recently used */
     GHashTable *compute_pipelines;      /* vertex SPIR-V -> VulkanCompute */
+    /*
+     * A TA advancing while a render is in flight (psp2-sgx.c sgx_isp_service)
+     * reaches the renderer from the worker as the render thread uses it. The
+     * worker's vertex batches hold compute_lock; its residency checks and the
+     * render thread's caching of uploaded images hold image_lock; a release, on
+     * either thread, holds both. Everything else a render touches the worker
+     * leaves alone until the render thread is joined.
+     */
+    QemuMutex compute_lock, image_lock;
     bool open;
     uint32_t frame_width, frame_height;
     Psp2SgxTargetFormat frame_format;
@@ -153,26 +185,90 @@ struct Psp2SgxVulkan {
 };
 
 /*
- * A texture already copied into this frame's geometry.  SceShell draws one
+ * An image of texels identified by the hash sgx_texture_load() gives, kept
+ * between renders: a title screen samples the same textures every frame, and
+ * creating, uploading and freeing an image for each cost most of lavapipe's time.
+ */
+typedef struct VulkanImageKey {
+    uint64_t hash;
+    uint32_t width, height, levels;
+    Psp2SgxTargetFormat format;
+    bool cube;
+} VulkanImageKey;
+
+typedef struct VulkanCachedImage {
+    VulkanImageKey key;
+    VkImage image;
+    VkDeviceMemory memory;
+    VkImageView view;
+    size_t size;
+    uint64_t used;                      /* render_serial of the last render sampling it */
+} VulkanCachedImage;
+
+/*
+ * A texture this frame samples, each distinct one once.  SceShell draws one
  * atlas or one glyph sheet from dozens of draws, and the frame budget is
  * per frame, so a repeat of the same texels is bound to the earlier copy.
+ * One already resident needs no upload; one with a source hash becomes resident.
  */
 typedef struct VulkanFrameTexture {
-    VkDeviceSize offset;
+    VkDeviceSize offset;                /* into the frame geometry, without cached */
     size_t size;
     uint64_t hash;
     uint32_t width, height, levels;
     Psp2SgxTargetFormat format;
+    bool cube;
+    bool keep;                          /* the hash is the source's: cache the image */
+    VulkanCachedImage *cached;
+    VkImage image;                      /* this frame's, without cached */
+    VkDeviceMemory memory;
+    VkImageView view;
 } VulkanFrameTexture;
 
+static guint vulkan_image_key_hash(gconstpointer key)
+{
+    return ((const VulkanImageKey *)key)->hash;
+}
+
+static gboolean vulkan_image_key_equal(gconstpointer a, gconstpointer b)
+{
+    const VulkanImageKey *x = a, *y = b;
+
+    return x->hash == y->hash && x->width == y->width && x->height == y->height &&
+           x->levels == y->levels && x->format == y->format && x->cube == y->cube;
+}
+
+/*
+ * Eight bytes a step, each word multiplied in and the running value rotated (the
+ * byte-at-a-time FNV this replaces was most of a draw for a game's
+ * 1536x384 half-float G-buffer reads), then finalised with murmur3's fmix64.
+ */
 static uint64_t vulkan_texel_hash(const uint8_t *data, size_t size)
 {
-    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+    uint64_t hash = UINT64_C(0xcbf29ce484222325) ^ size;
+    size_t n = 0;
 
-    for (size_t n = 0; n < size; n++) {
+    for (; n + 8 <= size; n += 8) {
+        hash = rol64(hash ^ (ldq_le_p(data + n) * UINT64_C(0x9e3779b97f4a7c15)), 31) *
+               UINT64_C(0xff51afd7ed558ccd);
+    }
+    for (; n < size; n++) {
         hash = (hash ^ data[n]) * UINT64_C(0x100000001b3);
     }
-    return hash;
+    hash ^= hash >> 33;
+    hash *= UINT64_C(0xff51afd7ed558ccd);
+    hash ^= hash >> 33;
+    hash *= UINT64_C(0xc4ceb9fe1a85ec53);
+    return hash ^ (hash >> 33);
+}
+
+/* g_bytes_hash takes a byte at a time; the pipeline keys are kilobytes of SPIR-V. */
+static guint vulkan_bytes_hash(gconstpointer bytes)
+{
+    gsize size;
+    const uint8_t *data = g_bytes_get_data((GBytes *)bytes, &size);
+
+    return vulkan_texel_hash(data, size);
 }
 
 static bool vulkan_ok(VkResult result, const char *operation, Error **errp)
@@ -214,9 +310,10 @@ static bool vulkan_wait(VkDevice device, VkFence fence, const char *what, Error 
     }
 }
 
-static bool vulkan_allocate(Psp2SgxVulkan *vk, const VkMemoryRequirements *requirements,
-                            VkMemoryPropertyFlags flags, VkDeviceMemory *memory,
-                            Error **errp)
+static bool vulkan_allocate_on(Psp2SgxVulkan *vk, VkDevice device,
+                               const VkMemoryRequirements *requirements,
+                               VkMemoryPropertyFlags flags, VkDeviceMemory *memory,
+                               Error **errp)
 {
     for (uint32_t i = 0; i < vk->memory.memoryTypeCount; i++) {
         if ((requirements->memoryTypeBits & (1u << i)) &&
@@ -227,12 +324,19 @@ static bool vulkan_allocate(Psp2SgxVulkan *vk, const VkMemoryRequirements *requi
                 .memoryTypeIndex = i,
             };
 
-            return vulkan_ok(vkAllocateMemory(vk->device, &info, NULL, memory),
+            return vulkan_ok(vkAllocateMemory(device, &info, NULL, memory),
                              "vkAllocateMemory", errp);
         }
     }
     error_setg(errp, "required Vulkan memory type absent");
     return false;
+}
+
+static bool vulkan_allocate(Psp2SgxVulkan *vk, const VkMemoryRequirements *requirements,
+                            VkMemoryPropertyFlags flags, VkDeviceMemory *memory,
+                            Error **errp)
+{
+    return vulkan_allocate_on(vk, vk->device, requirements, flags, memory, errp);
 }
 
 /* An image with its memory and view; release handles on failure too. */
@@ -334,8 +438,8 @@ static void vulkan_image_release(Psp2SgxVulkan *vk, VkImage image, VkDeviceMemor
     vkFreeMemory(vk->device, memory, NULL);
 }
 
-static bool vulkan_module(Psp2SgxVulkan *vk, const uint32_t *words, size_t count,
-                          VkShaderModule *module, Error **errp)
+static bool vulkan_module_on(VkDevice device, const uint32_t *words, size_t count,
+                             VkShaderModule *module, Error **errp)
 {
     VkShaderModuleCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -343,8 +447,14 @@ static bool vulkan_module(Psp2SgxVulkan *vk, const uint32_t *words, size_t count
         .pCode = words,
     };
 
-    return vulkan_ok(vkCreateShaderModule(vk->device, &info, NULL, module),
+    return vulkan_ok(vkCreateShaderModule(device, &info, NULL, module),
                      "vkCreateShaderModule", errp);
+}
+
+static bool vulkan_module(Psp2SgxVulkan *vk, const uint32_t *words, size_t count,
+                          VkShaderModule *module, Error **errp)
+{
+    return vulkan_module_on(vk->device, words, count, module, errp);
 }
 
 static bool vulkan_render_passes(Psp2SgxVulkan *vk, Error **errp)
@@ -676,13 +786,51 @@ static bool vulkan_init(Psp2SgxVulkan *vk, Error **errp)
     return true;
 }
 
-static void vulkan_release(Psp2SgxVulkan *vk)
+static void vulkan_release_locked(Psp2SgxVulkan *vk)
 {
     GHashTableIter iter;
     gpointer value;
 
+    if (vk->compute_device) {
+        VkDevice device = vk->compute_device;
+
+        vkDeviceWaitIdle(device);
+        if (vk->compute_pipelines) {
+            g_hash_table_iter_init(&iter, vk->compute_pipelines);
+            while (g_hash_table_iter_next(&iter, NULL, &value)) {
+                VulkanCompute *entry = value;
+
+                vkDestroyPipeline(device, entry->pipeline, NULL);
+                vkDestroyShaderModule(device, entry->module, NULL);
+            }
+        }
+        for (unsigned n = 0; n < VULKAN_COMPUTE_BUFFERS; n++) {
+            if (vk->compute_mapped[n]) {
+                vkUnmapMemory(device, vk->compute_memory[n]);
+            }
+            vkDestroyBuffer(device, vk->compute_buffer[n], NULL);
+            vkFreeMemory(device, vk->compute_memory[n], NULL);
+        }
+        vkDestroyDescriptorPool(device, vk->compute_pool, NULL);
+        vkDestroyPipelineLayout(device, vk->compute_layout, NULL);
+        vkDestroyDescriptorSetLayout(device, vk->compute_set_layout, NULL);
+        vkDestroyFence(device, vk->compute_fence, NULL);
+        vkDestroyCommandPool(device, vk->compute_command_pool, NULL);
+        vkDestroyDevice(device, NULL);
+    }
+    if (vk->compute_pipelines) {
+        g_hash_table_remove_all(vk->compute_pipelines);
+    }
+    g_clear_pointer(&vk->compute_sets, g_free);
+    g_clear_pointer(&vk->compute_outputs, g_free);
     if (vk->device) {
         vkDeviceWaitIdle(vk->device);
+        g_hash_table_iter_init(&iter, vk->images);
+        while (g_hash_table_iter_next(&iter, NULL, &value)) {
+            VulkanCachedImage *entry = value;
+
+            vulkan_image_release(vk, entry->image, entry->memory, entry->view);
+        }
         g_hash_table_iter_init(&iter, vk->pipelines);
         while (g_hash_table_iter_next(&iter, NULL, &value)) {
             VulkanPipeline *entry = value;
@@ -690,28 +838,6 @@ static void vulkan_release(Psp2SgxVulkan *vk)
             vkDestroyPipeline(vk->device, entry->pipeline, NULL);
             vkDestroyShaderModule(vk->device, entry->fragment, NULL);
         }
-        if (vk->compute_pipelines) {
-            g_hash_table_iter_init(&iter, vk->compute_pipelines);
-            while (g_hash_table_iter_next(&iter, NULL, &value)) {
-                VulkanCompute *entry = value;
-
-                vkDestroyPipeline(vk->device, entry->pipeline, NULL);
-                vkDestroyShaderModule(vk->device, entry->module, NULL);
-            }
-            g_hash_table_remove_all(vk->compute_pipelines);
-        }
-        for (unsigned n = 0; n < VULKAN_COMPUTE_BUFFERS; n++) {
-            if (vk->compute_mapped[n]) {
-                vkUnmapMemory(vk->device, vk->compute_memory[n]);
-            }
-            vkDestroyBuffer(vk->device, vk->compute_buffer[n], NULL);
-            vkFreeMemory(vk->device, vk->compute_memory[n], NULL);
-        }
-        vkDestroyDescriptorPool(vk->device, vk->compute_pool, NULL);
-        g_clear_pointer(&vk->compute_sets, g_free);
-        vkDestroyPipelineLayout(vk->device, vk->compute_layout, NULL);
-        vkDestroyDescriptorSetLayout(vk->device, vk->compute_set_layout, NULL);
-        vkDestroyFence(vk->device, vk->compute_fence, NULL);
         vkDestroyFramebuffer(vk->device, vk->framebuffer, NULL);
         vulkan_image_release(vk, vk->image, vk->image_memory, vk->view);
         vulkan_image_release(vk, vk->sample_image, vk->sample_memory, vk->sample_view);
@@ -743,6 +869,8 @@ static void vulkan_release(Psp2SgxVulkan *vk)
         vkDestroyDevice(vk->device, NULL);
     }
     g_hash_table_remove_all(vk->pipelines);
+    g_hash_table_remove_all(vk->images);
+    vk->image_bytes = 0;
     if (vk->background) {
         g_array_unref(vk->background);
     }
@@ -750,6 +878,13 @@ static void vulkan_release(Psp2SgxVulkan *vk)
         vkDestroyInstance(vk->instance, NULL);
     }
     memset(vk, 0, offsetof(Psp2SgxVulkan, pipelines));
+}
+
+static void vulkan_release(Psp2SgxVulkan *vk)
+{
+    QEMU_LOCK_GUARD(&vk->compute_lock);
+    QEMU_LOCK_GUARD(&vk->image_lock);
+    vulkan_release_locked(vk);
 }
 
 static bool vulkan_staging(Psp2SgxVulkan *vk, VkDeviceSize size, Error **errp)
@@ -1009,12 +1144,16 @@ Psp2SgxVulkan *psp2_sgx_vulkan_new(void)
 {
     Psp2SgxVulkan *vk = g_new0(Psp2SgxVulkan, 1);
 
-    vk->pipelines = g_hash_table_new_full(g_bytes_hash, g_bytes_equal,
+    vk->pipelines = g_hash_table_new_full(vulkan_bytes_hash, g_bytes_equal,
                                           (GDestroyNotify)g_bytes_unref, g_free);
+    vk->images = g_hash_table_new_full(vulkan_image_key_hash, vulkan_image_key_equal,
+                                       NULL, g_free);
     vk->target = g_byte_array_new();
     vk->geometry = g_byte_array_new();
     vk->draws = g_array_new(FALSE, FALSE, sizeof(VulkanDraw));
     vk->textures = g_array_new(FALSE, FALSE, sizeof(VulkanFrameTexture));
+    qemu_mutex_init(&vk->compute_lock);
+    qemu_mutex_init(&vk->image_lock);
     return vk;
 }
 
@@ -1022,11 +1161,64 @@ void psp2_sgx_vulkan_free(Psp2SgxVulkan *vk)
 {
     vulkan_release(vk);
     g_hash_table_unref(vk->pipelines);
+    g_hash_table_unref(vk->images);
     g_byte_array_unref(vk->target);
     g_byte_array_unref(vk->geometry);
     g_array_unref(vk->draws);
     g_array_unref(vk->textures);
+    qemu_mutex_destroy(&vk->compute_lock);
+    qemu_mutex_destroy(&vk->image_lock);
     g_free(vk);
+}
+
+static VulkanCachedImage *vulkan_image_find(Psp2SgxVulkan *vk, const Psp2SgxTexture *texture)
+{
+    const VulkanImageKey key = {
+        texture->hash, texture->width, texture->height, texture->levels, texture->format,
+        texture->cube,
+    };
+
+    return texture->hash ? g_hash_table_lookup(vk->images, &key) : NULL;
+}
+
+bool psp2_sgx_vulkan_resident(Psp2SgxVulkan *vk, const Psp2SgxTexture *texture)
+{
+    QEMU_LOCK_GUARD(&vk->image_lock);
+    return vk->device && vulkan_image_find(vk, texture);
+}
+
+static gint vulkan_image_older(gconstpointer a, gconstpointer b)
+{
+    const VulkanCachedImage *x = *(VulkanCachedImage *const *)a;
+    const VulkanCachedImage *y = *(VulkanCachedImage *const *)b;
+
+    return x->used < y->used ? -1 : x->used > y->used;
+}
+
+/* Between renders, nothing is in flight: drop the least recently sampled images. */
+static void vulkan_image_evict(Psp2SgxVulkan *vk)
+{
+    g_autoptr(GPtrArray) entries = NULL;
+    GHashTableIter iter;
+    gpointer value;
+
+    if (vk->image_bytes <= VULKAN_IMAGE_CACHE_BYTES) {
+        return;
+    }
+    entries = g_ptr_array_sized_new(g_hash_table_size(vk->images));
+    g_hash_table_iter_init(&iter, vk->images);
+    while (g_hash_table_iter_next(&iter, NULL, &value)) {
+        g_ptr_array_add(entries, value);
+    }
+    g_ptr_array_sort(entries, vulkan_image_older);
+    for (guint n = 0; n < entries->len && vk->image_bytes > VULKAN_IMAGE_CACHE_BYTES / 4 * 3;
+         n++) {
+        VulkanCachedImage *entry = g_ptr_array_index(entries, n);
+
+        vk->image_bytes -= entry->size;
+        vulkan_image_release(vk, entry->image, entry->memory, entry->view);
+        g_hash_table_remove(vk->images, &entry->key);
+    }
 }
 
 bool psp2_sgx_vulkan_begin(Psp2SgxVulkan *vk, const uint8_t *pixels, unsigned width,
@@ -1048,6 +1240,8 @@ bool psp2_sgx_vulkan_begin(Psp2SgxVulkan *vk, const uint8_t *pixels, unsigned wi
         vulkan_release(vk);
         return false;
     }
+    vulkan_image_evict(vk);
+    vk->render_serial++;
     g_byte_array_set_size(vk->target, 0);
     g_byte_array_append(vk->target, pixels, width * height * vulkan_target_bytes[format]);
     g_byte_array_set_size(vk->geometry, 0);
@@ -1178,7 +1372,7 @@ bool psp2_sgx_vulkan_draw(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **er
     for (unsigned t = 0; t < draw->textures; t++) {
         const Psp2SgxTexture *texture = &draw->texture[t];
 
-        if (!texture->texels || !texture->width || !texture->height ||
+        if ((!texture->texels && !vulkan_image_find(vk, texture)) || !texture->width || !texture->height ||
             texture->width > 4096 || texture->height > 4096 ||
             !texture->levels || texture->levels > PSP2_SGX_TEXTURE_LEVELS ||
             !(MAX(texture->width, texture->height) >> (texture->levels - 1)) ||
@@ -1209,32 +1403,43 @@ bool psp2_sgx_vulkan_draw(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **er
         }
         size *= texture->cube ? 6 : 1;
         VulkanFrameTexture frame = {
-            .size = size, .hash = vulkan_texel_hash(texture->texels, size),
+            .size = size, .hash = texture->hash ? texture->hash :
+                                      vulkan_texel_hash(texture->texels, size),
             .width = texture->width, .height = texture->height,
             .levels = texture->levels, .format = texture->format,
+            .cube = texture->cube, .keep = texture->hash != 0,
         };
-        const VulkanFrameTexture *earlier = NULL;
+        guint earlier = vk->textures->len;
 
-        for (unsigned n = 0; n < vk->textures->len && !earlier; n++) {
+        for (guint n = 0; n < vk->textures->len && earlier == vk->textures->len; n++) {
             const VulkanFrameTexture *e = &g_array_index(vk->textures, VulkanFrameTexture, n);
 
             if (e->hash == frame.hash && e->size == size && e->width == frame.width &&
                 e->height == frame.height && e->levels == frame.levels &&
-                e->format == frame.format &&
-                !memcmp(vk->geometry->data + e->offset, texture->texels, size)) {
-                earlier = e;
+                e->format == frame.format && e->cube == frame.cube && e->keep == frame.keep &&
+                /*
+                 * A hash from the texture's state and source bytes (sgx_texture_load)
+                 * already identifies its texels; comparing them again cost a full
+                 * read of every repeated texture in every draw.
+                 */
+                (texture->hash ||
+                 !memcmp(vk->geometry->data + e->offset, texture->texels, size))) {
+                earlier = n;
             }
         }
-        if (earlier) {
-            frame.offset = earlier->offset;
-        } else {
-            /* An image copy's buffer offset is a multiple of the texel size. */
-            g_byte_array_set_size(vk->geometry, ROUND_UP(vk->geometry->len, bytes));
-            frame.offset = vulkan_geometry(vk, texture->texels, size);
+        if (earlier == vk->textures->len) {
+            frame.cached = vulkan_image_find(vk, texture);
+            if (frame.cached) {
+                frame.cached->used = vk->render_serial;
+            } else {
+                /* An image copy's buffer offset is a multiple of the texel size. */
+                g_byte_array_set_size(vk->geometry, ROUND_UP(vk->geometry->len, bytes));
+                frame.offset = vulkan_geometry(vk, texture->texels, size);
+            }
             g_array_append_val(vk->textures, frame);
         }
         queued.texture[t] = (VulkanTexture){
-            .offset = frame.offset,
+            .frame_texture = earlier,
             .width = texture->width,
             .height = texture->height,
             .levels = texture->levels,
@@ -1275,9 +1480,39 @@ static bool vulkan_compute_objects(Psp2SgxVulkan *vk, Error **errp)
         .commandBufferCount = 1,
     };
     VkFenceCreateInfo fence_info = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    const float priority = 1.0f;
+    VkDeviceQueueCreateInfo queue_info = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = vk->family,
+        .queueCount = 1,
+        .pQueuePriorities = &priority,
+    };
+    VkDeviceCreateInfo device_info = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queue_info,
+    };
+    VkCommandPoolCreateInfo pool_info = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = vk->family,
+    };
 
     if (vk->compute_layout) {
         return true;
+    }
+    if (!vk->compute_device) {
+        if (!vulkan_ok(vkCreateDevice(vk->physical, &device_info, NULL, &vk->compute_device),
+                       "vkCreateDevice", errp)) {
+            return false;
+        }
+        vkGetDeviceQueue(vk->compute_device, vk->family, 0, &vk->compute_queue);
+    }
+    if (!vk->compute_command_pool &&
+        !vulkan_ok(vkCreateCommandPool(vk->compute_device, &pool_info, NULL,
+                                       &vk->compute_command_pool),
+                   "vkCreateCommandPool", errp)) {
+        return false;
     }
     for (unsigned n = 0; n < VULKAN_COMPUTE_BUFFERS; n++) {
         bindings[n] = (VkDescriptorSetLayoutBinding){
@@ -1287,18 +1522,18 @@ static bool vulkan_compute_objects(Psp2SgxVulkan *vk, Error **errp)
             .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
         };
     }
-    if (!vulkan_ok(vkCreateDescriptorSetLayout(vk->device, &set_info, NULL,
+    if (!vulkan_ok(vkCreateDescriptorSetLayout(vk->compute_device, &set_info, NULL,
                                                &vk->compute_set_layout),
                    "vkCreateDescriptorSetLayout", errp)) {
         return false;
     }
     layout_info.pSetLayouts = &vk->compute_set_layout;
-    command_info.commandPool = vk->pool;
-    if (!vulkan_ok(vkCreatePipelineLayout(vk->device, &layout_info, NULL, &vk->compute_layout),
+    command_info.commandPool = vk->compute_command_pool;
+    if (!vulkan_ok(vkCreatePipelineLayout(vk->compute_device, &layout_info, NULL, &vk->compute_layout),
                    "vkCreatePipelineLayout", errp) ||
-        !vulkan_ok(vkAllocateCommandBuffers(vk->device, &command_info, &vk->compute_command),
+        !vulkan_ok(vkAllocateCommandBuffers(vk->compute_device, &command_info, &vk->compute_command),
                    "vkAllocateCommandBuffers", errp) ||
-        !vulkan_ok(vkCreateFence(vk->device, &fence_info, NULL, &vk->compute_fence),
+        !vulkan_ok(vkCreateFence(vk->compute_device, &fence_info, NULL, &vk->compute_fence),
                    "vkCreateFence", errp)) {
         return false;
     }
@@ -1326,10 +1561,10 @@ static bool vulkan_compute_sets(Psp2SgxVulkan *vk, unsigned jobs, Error **errp)
     if (jobs <= vk->compute_set_capacity) {
         return true;
     }
-    vkDestroyDescriptorPool(vk->device, vk->compute_pool, NULL);
+    vkDestroyDescriptorPool(vk->compute_device, vk->compute_pool, NULL);
     vk->compute_pool = VK_NULL_HANDLE;
     vk->compute_set_capacity = 0;
-    if (!vulkan_ok(vkCreateDescriptorPool(vk->device, &pool_info, NULL, &vk->compute_pool),
+    if (!vulkan_ok(vkCreateDescriptorPool(vk->compute_device, &pool_info, NULL, &vk->compute_pool),
                    "vkCreateDescriptorPool", errp)) {
         return false;
     }
@@ -1340,7 +1575,7 @@ static bool vulkan_compute_sets(Psp2SgxVulkan *vk, unsigned jobs, Error **errp)
     allocate.descriptorPool = vk->compute_pool;
     allocate.pSetLayouts = layouts;
     vk->compute_sets = g_renew(VkDescriptorSet, vk->compute_sets, jobs);
-    if (!vulkan_ok(vkAllocateDescriptorSets(vk->device, &allocate, vk->compute_sets),
+    if (!vulkan_ok(vkAllocateDescriptorSets(vk->compute_device, &allocate, vk->compute_sets),
                    "vkAllocateDescriptorSets", errp)) {
         return false;
     }
@@ -1364,24 +1599,26 @@ static bool vulkan_compute_buffer(Psp2SgxVulkan *vk, unsigned n, VkDeviceSize si
         return true;
     }
     if (vk->compute_mapped[n]) {
-        vkUnmapMemory(vk->device, vk->compute_memory[n]);
+        vkUnmapMemory(vk->compute_device, vk->compute_memory[n]);
     }
-    vkDestroyBuffer(vk->device, vk->compute_buffer[n], NULL);
-    vkFreeMemory(vk->device, vk->compute_memory[n], NULL);
+    vkDestroyBuffer(vk->compute_device, vk->compute_buffer[n], NULL);
+    vkFreeMemory(vk->compute_device, vk->compute_memory[n], NULL);
     vk->compute_mapped[n] = NULL;
     vk->compute_buffer[n] = VK_NULL_HANDLE;
     vk->compute_memory[n] = VK_NULL_HANDLE;
     vk->compute_size[n] = 0;
-    if (!vulkan_ok(vkCreateBuffer(vk->device, &info, NULL, &vk->compute_buffer[n]),
+    if (!vulkan_ok(vkCreateBuffer(vk->compute_device, &info, NULL, &vk->compute_buffer[n]),
                    "vkCreateBuffer", errp)) {
         return false;
     }
-    vkGetBufferMemoryRequirements(vk->device, vk->compute_buffer[n], &requirements);
-    if (!vulkan_allocate(vk, &requirements, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &vk->compute_memory[n], errp) ||
-        !vulkan_ok(vkBindBufferMemory(vk->device, vk->compute_buffer[n],
+    vkGetBufferMemoryRequirements(vk->compute_device, vk->compute_buffer[n], &requirements);
+    if (!vulkan_allocate_on(vk, vk->compute_device, &requirements,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &vk->compute_memory[n],
+                            errp) ||
+        !vulkan_ok(vkBindBufferMemory(vk->compute_device, vk->compute_buffer[n],
                                       vk->compute_memory[n], 0), "vkBindBufferMemory", errp) ||
-        !vulkan_ok(vkMapMemory(vk->device, vk->compute_memory[n], 0, VK_WHOLE_SIZE, 0,
+        !vulkan_ok(vkMapMemory(vk->compute_device, vk->compute_memory[n], 0, VK_WHOLE_SIZE, 0,
                                &pointer), "vkMapMemory", errp)) {
         return false;
     }
@@ -1407,7 +1644,7 @@ static bool vulkan_compute_pipeline(Psp2SgxVulkan *vk, const uint32_t *spirv, si
     VulkanCompute *entry;
 
     if (!vk->compute_pipelines) {
-        vk->compute_pipelines = g_hash_table_new_full(g_bytes_hash, g_bytes_equal,
+        vk->compute_pipelines = g_hash_table_new_full(vulkan_bytes_hash, g_bytes_equal,
                                                       (GDestroyNotify)g_bytes_unref, g_free);
     }
     entry = g_hash_table_lookup(vk->compute_pipelines, key);
@@ -1416,15 +1653,15 @@ static bool vulkan_compute_pipeline(Psp2SgxVulkan *vk, const uint32_t *spirv, si
         return true;
     }
     entry = g_new0(VulkanCompute, 1);
-    if (!vulkan_module(vk, spirv, words, &entry->module, errp)) {
+    if (!vulkan_module_on(vk->compute_device, spirv, words, &entry->module, errp)) {
         g_free(entry);
         return false;
     }
     info.stage.module = entry->module;
-    if (!vulkan_ok(vkCreateComputePipelines(vk->device, VK_NULL_HANDLE, 1, &info, NULL,
+    if (!vulkan_ok(vkCreateComputePipelines(vk->compute_device, VK_NULL_HANDLE, 1, &info, NULL,
                                             &entry->pipeline),
                    "vkCreateComputePipelines", errp)) {
-        vkDestroyShaderModule(vk->device, entry->module, NULL);
+        vkDestroyShaderModule(vk->compute_device, entry->module, NULL);
         g_free(entry);
         return false;
     }
@@ -1447,8 +1684,8 @@ static void vulkan_job_bytes(const Psp2SgxVertexJob *job, VkDeviceSize *bytes)
     }
 }
 
-bool psp2_sgx_vulkan_vertex_batch(Psp2SgxVulkan *vk, const Psp2SgxVertexJob *jobs,
-                                  unsigned count, Error **errp)
+bool psp2_sgx_vulkan_vertex_submit(Psp2SgxVulkan *vk, const Psp2SgxVertexJob *jobs,
+                                   unsigned count, Error **errp)
 {
     g_autofree VkDeviceSize *offset = NULL;
     g_autofree VkDeviceSize *bytes = NULL;
@@ -1468,6 +1705,8 @@ bool psp2_sgx_vulkan_vertex_batch(Psp2SgxVulkan *vk, const Psp2SgxVertexJob *job
     if (!count) {
         return true;
     }
+    QEMU_LOCK_GUARD(&vk->compute_lock);
+    assert(!vk->compute_pending);
     if (!vk->device && !vulkan_init(vk, errp)) {
         return false;
     }
@@ -1501,7 +1740,17 @@ bool psp2_sgx_vulkan_vertex_batch(Psp2SgxVulkan *vk, const Psp2SgxVertexJob *job
         const Psp2SgxVertexJob *job = &jobs[j];
         const size_t base = (size_t)j * VULKAN_COMPUTE_BUFFERS;
 
-        memcpy(vk->compute_mapped[0] + offset[base], job->primary, bytes[base]);
+        if (job->primary_words == SGX_USSE_REGISTERS) {
+            memcpy(vk->compute_mapped[0] + offset[base], job->primary, bytes[base]);
+        } else {
+            uint8_t *dst = vk->compute_mapped[0] + offset[base] + job->primary_first * 4;
+            const size_t span = job->primary_words * 4;
+
+            for (unsigned v = 0; v < job->count; v++) {
+                memcpy(dst + (size_t)v * SGX_USSE_REGISTERS * 4,
+                       job->primary + (size_t)v * job->primary_words, span);
+            }
+        }
         memcpy(vk->compute_mapped[1] + offset[base + 1], job->secondary, bytes[base + 1]);
         memcpy(vk->compute_mapped[3] + offset[base + 3], &job->parameters, bytes[base + 3]);
         for (unsigned t = 0; t < SGX_VERTEX_TEXTURES; t++) {
@@ -1524,7 +1773,7 @@ bool psp2_sgx_vulkan_vertex_batch(Psp2SgxVulkan *vk, const Psp2SgxVertexJob *job
             };
         }
     }
-    vkUpdateDescriptorSets(vk->device, count * VULKAN_COMPUTE_BUFFERS, writes, 0, NULL);
+    vkUpdateDescriptorSets(vk->compute_device, count * VULKAN_COMPUTE_BUFFERS, writes, 0, NULL);
     if (!vulkan_ok(vkBeginCommandBuffer(vk->compute_command, &begin), "vkBeginCommandBuffer",
                    errp)) {
         return false;
@@ -1539,18 +1788,58 @@ bool psp2_sgx_vulkan_vertex_batch(Psp2SgxVulkan *vk, const Psp2SgxVertexJob *job
     }
     submit.pCommandBuffers = &vk->compute_command;
     if (!vulkan_ok(vkEndCommandBuffer(vk->compute_command), "vkEndCommandBuffer", errp) ||
-        !vulkan_ok(vkResetFences(vk->device, 1, &vk->compute_fence), "vkResetFences", errp) ||
-        !vulkan_ok(vkQueueSubmit(vk->queue, 1, &submit, vk->compute_fence), "vkQueueSubmit",
-                   errp) ||
-        !vulkan_wait(vk->device, vk->compute_fence, "vertex batch", errp)) {
+        !vulkan_ok(vkResetFences(vk->compute_device, 1, &vk->compute_fence), "vkResetFences", errp) ||
+        !vulkan_ok(vkQueueSubmit(vk->compute_queue, 1, &submit, vk->compute_fence), "vkQueueSubmit",
+                   errp)) {
         return false;
     }
+    /* Where each job's positions land, for the finish. */
+    g_free(vk->compute_outputs);
+    vk->compute_outputs = g_new(VulkanComputeOutput, count);
     for (unsigned j = 0; j < count; j++) {
         const size_t base = (size_t)j * VULKAN_COMPUTE_BUFFERS;
 
-        memcpy(jobs[j].out, vk->compute_mapped[2] + offset[base + 2], bytes[base + 2]);
+        vk->compute_outputs[j] = (VulkanComputeOutput){
+            jobs[j].out, offset[base + 2], bytes[base + 2],
+        };
+    }
+    vk->compute_output_count = count;
+    vk->compute_pending = true;
+    return true;
+}
+
+bool psp2_sgx_vulkan_vertex_ready(Psp2SgxVulkan *vk)
+{
+    QEMU_LOCK_GUARD(&vk->compute_lock);
+    return !vk->compute_pending ||
+           vkGetFenceStatus(vk->compute_device, vk->compute_fence) != VK_NOT_READY;
+}
+
+bool psp2_sgx_vulkan_vertex_finish(Psp2SgxVulkan *vk, Error **errp)
+{
+    QEMU_LOCK_GUARD(&vk->compute_lock);
+    if (!vk->compute_pending) {
+        /* The render thread released the device after a failure. */
+        error_setg(errp, "the vertex batch was lost with the Vulkan device");
+        return false;
+    }
+    vk->compute_pending = false;
+    if (!vulkan_wait(vk->compute_device, vk->compute_fence, "vertex batch", errp)) {
+        return false;
+    }
+    for (unsigned j = 0; j < vk->compute_output_count; j++) {
+        const VulkanComputeOutput *o = &vk->compute_outputs[j];
+
+        memcpy(o->out, vk->compute_mapped[2] + o->offset, o->bytes);
     }
     return true;
+}
+
+bool psp2_sgx_vulkan_vertex_batch(Psp2SgxVulkan *vk, const Psp2SgxVertexJob *jobs,
+                                  unsigned count, Error **errp)
+{
+    return !count || (psp2_sgx_vulkan_vertex_submit(vk, jobs, count, errp) &&
+                      psp2_sgx_vulkan_vertex_finish(vk, errp));
 }
 
 static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
@@ -1568,10 +1857,6 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
     /* A depth load's float depth and stencil bytes follow the store's. */
     const VkDeviceSize load_base = depth_base + pixels_count * 5;
     const guint count = vk->draws->len;
-    const guint image_count = count * SGX_FRAGMENT_TEXTURES;
-    g_autofree VkImage *images = g_new0(VkImage, image_count);
-    g_autofree VkDeviceMemory *memories = g_new0(VkDeviceMemory, image_count);
-    g_autofree VkImageView *views = g_new0(VkImageView, image_count);
     g_autofree VkDescriptorSet *sets = g_new0(VkDescriptorSet, count);
     g_autofree VkDescriptorSetLayout *set_layouts = g_new0(VkDescriptorSetLayout, count);
     VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
@@ -1620,7 +1905,6 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1,
     };
-    guint images_used = 0;
     bool ok = false;
 
     if (!vulkan_staging(vk, store_depth || load_depth ? load_base + pixels_count * 5 :
@@ -1682,7 +1966,18 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
         write.dstSet = dest_set;
         vkUpdateDescriptorSets(vk->device, 1, &write, 0, NULL);
     }
-    /* Set i belongs to draw i: its SA words, then its textures in the next images. */
+    for (guint n = 0; n < vk->textures->len; n++) {
+        VulkanFrameTexture *frame = &g_array_index(vk->textures, VulkanFrameTexture, n);
+
+        if (!frame->cached &&
+            !vulkan_image(vk, frame->width, frame->height, frame->levels, frame->cube,
+                          VK_SAMPLE_COUNT_1_BIT, vulkan_target_formats[frame->format],
+                          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                          &frame->image, &frame->memory, &frame->view, errp)) {
+            goto out;
+        }
+    }
+    /* Set i belongs to draw i: its SA words, then its textures. */
     for (guint i = 0; i < count; i++) {
         const VulkanDraw *draw = &g_array_index(vk->draws, VulkanDraw, i);
         const VkDescriptorBufferInfo buffer_info = {
@@ -1699,22 +1994,18 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
         vkUpdateDescriptorSets(vk->device, 1, &write, 0, NULL);
         for (unsigned t = 0; t < draw->textures; t++) {
             const VulkanTexture *texture = &draw->texture[t];
+            const VulkanFrameTexture *frame = &g_array_index(vk->textures, VulkanFrameTexture,
+                                                             texture->frame_texture);
             VkDescriptorImageInfo image_info;
             VkSampler sampler;
 
-            if (!vulkan_image(vk, texture->width, texture->height, texture->levels,
-                              texture->cube, VK_SAMPLE_COUNT_1_BIT, vulkan_target_formats[texture->format],
-                              VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                              &images[images_used], &memories[images_used],
-                              &views[images_used], errp)) {
-                goto out;
-            }
             sampler = vulkan_sampler(vk, texture, errp);
             if (!sampler) {
                 goto out;
             }
             image_info = (VkDescriptorImageInfo){
-                sampler, views[images_used++], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                sampler, frame->cached ? frame->cached->view : frame->view,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             };
             write = (VkWriteDescriptorSet){
                 .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
@@ -1731,12 +2022,10 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
         !vulkan_ok(vkBeginCommandBuffer(vk->command, &begin), "vkBeginCommandBuffer", errp)) {
         goto out;
     }
-    images_used = 0;
-    for (guint i = 0; i < count; i++) {
-        const VulkanDraw *draw = &g_array_index(vk->draws, VulkanDraw, i);
+    for (guint i = 0; i < vk->textures->len; i++) {
+        const VulkanFrameTexture *texture = &g_array_index(vk->textures, VulkanFrameTexture, i);
 
-        for (unsigned t = 0; t < draw->textures; t++) {
-            const VulkanTexture *texture = &draw->texture[t];
+        if (!texture->cached) {
             VkBufferImageCopy upload[6 * PSP2_SGX_TEXTURE_LEVELS];
             VkDeviceSize offset = base + texture->offset;
             const unsigned faces = texture->cube ? 6 : 1;
@@ -1756,7 +2045,7 @@ static bool vulkan_render(Psp2SgxVulkan *vk, uint8_t *pixels, Error **errp)
                               vulkan_target_bytes[texture->format];
                 }
             }
-            barrier.image = images[images_used++];
+            barrier.image = texture->image;
             barrier.subresourceRange.levelCount = texture->levels;
             barrier.subresourceRange.layerCount = faces;
             barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1912,9 +2201,32 @@ out:
     if (!ok && vk->device) {
         vkDeviceWaitIdle(vk->device);
     }
-    for (guint t = 0; t < image_count; t++) {
-        vulkan_image_release(vk, images[t], memories[t], views[t]);
+    qemu_mutex_lock(&vk->image_lock);
+    for (guint n = 0; n < vk->textures->len; n++) {
+        VulkanFrameTexture *frame = &g_array_index(vk->textures, VulkanFrameTexture, n);
+        VulkanCachedImage *entry;
+
+        if (frame->cached) {
+            continue;
+        }
+        if (!ok || !frame->keep || g_hash_table_contains(vk->images, &(VulkanImageKey){
+                frame->hash, frame->width, frame->height, frame->levels, frame->format,
+                frame->cube })) {
+            vulkan_image_release(vk, frame->image, frame->memory, frame->view);
+            continue;
+        }
+        /* Uploaded and left shader-readable: later renders bind it as it is. */
+        entry = g_new(VulkanCachedImage, 1);
+        *entry = (VulkanCachedImage){
+            .key = { frame->hash, frame->width, frame->height, frame->levels, frame->format,
+                     frame->cube },
+            .image = frame->image, .memory = frame->memory, .view = frame->view,
+            .size = frame->size, .used = vk->render_serial,
+        };
+        g_hash_table_replace(vk->images, &entry->key, entry);
+        vk->image_bytes += entry->size;
     }
+    qemu_mutex_unlock(&vk->image_lock);
     vkDestroyDescriptorPool(vk->device, descriptor_pool, NULL);
     return ok;
 }

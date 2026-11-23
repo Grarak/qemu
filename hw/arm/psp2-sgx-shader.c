@@ -3439,30 +3439,40 @@ static float vec_from_half(uint16_t half)
     return half & 0x8000 ? -magnitude : magnitude;
 }
 
-/* IEEE binary16 conversion: nearest, ties to even, overflowing to infinity. */
+/*
+ * IEEE binary16 conversion: nearest, ties to even, overflowing to infinity, NaN
+ * to the quiet 0x7e00. Integer arithmetic on the bits (the texture decode converts
+ * every texel through here): a subnormal result is the FPU's own rounding of the
+ * magnitude added to 0.5, whose unit in the last place is 2^-24; a normal one
+ * rebiases the exponent and rounds the 13 dropped bits, a carry moving into the
+ * exponent. Checked against the frexpf/nearbyintf form over all 2^32 inputs; the
+ * two differ only at the infinities, which that form turned into -65504.
+ */
 static uint16_t vec_to_half(float value)
 {
-    const uint16_t sign = signbit(value) ? 0x8000 : 0;
-    const float magnitude = fabsf(value);
-    unsigned mantissa;
-    int exponent;
+    uint32_t bits, magnitude;
 
-    if (isnan(value)) {
+    memcpy(&bits, &value, sizeof(bits));
+    const uint16_t sign = (bits >> 16) & 0x8000;
+
+    magnitude = bits & 0x7fffffff;
+    if (magnitude > 0x7f800000) {
         return sign | 0x7e00;
     }
-    if (magnitude < 0x1p-14f) {
-        return sign | (unsigned)nearbyintf(ldexpf(magnitude, 24));
-    }
-    mantissa = nearbyintf(ldexpf(frexpf(magnitude, &exponent), 11));
-    exponent += 14;
-    if (mantissa == 2048) {
-        mantissa = 1024;
-        exponent++;
-    }
-    if (exponent >= 31) {
+    if (magnitude >= 0x477ff000) {          /* 65520 and up round to infinity */
         return sign | 0x7c00;
     }
-    return sign | exponent << 10 | (mantissa - 1024);
+    if (magnitude < 0x38800000) {           /* under 2^-14: a subnormal half */
+        float sum;
+        uint32_t sum_bits;
+
+        memcpy(&sum, &magnitude, sizeof(sum));
+        sum += 0.5f;
+        memcpy(&sum_bits, &sum, sizeof(sum_bits));
+        return sign | (sum_bits - 0x3f000000);
+    }
+    magnitude += 0xc8000fffu + ((magnitude >> 13) & 1);    /* -112 << 23, round */
+    return sign | (magnitude >> 13);
 }
 
 /* An FPCONSTANT lane: F32 x and y are the entry's words, F16 lanes their halves. */
@@ -6088,14 +6098,27 @@ static size_t texture_pvrtc_level_bytes(const SgxTextureLayout *layout, unsigned
  * (83101600/03080008/.../80000000, 83101600/07080008/.../80000000).
  * Normalised, ABGR swizzle only.
  */
-/* sRGB colour bytes as linear half floats, alpha as stored (DOUTT0 GAMMA). */
+/*
+ * sRGB colour bytes as linear half floats, alpha as stored (DOUTT0 GAMMA). A byte
+ * has 256 values, so both curves are tables, filled on first use.
+ */
 static void texture_srgb_half(const uint8_t *srgb, uint8_t *out)
 {
-    for (unsigned k = 0; k < 4; k++) {
-        const float c = srgb[k] / 255.0f;
+    static uint16_t linear[256], plain[256];
+    static bool filled;
 
-        stw_le_p(out + k * 2, vec_to_half(k == 3 ? c : c <= 0.04045f ? c / 12.92f :
-                                          powf((c + 0.055f) / 1.055f, 2.4f)));
+    if (!qatomic_load_acquire(&filled)) {
+        for (unsigned n = 0; n < 256; n++) {
+            const float c = n / 255.0f;
+
+            plain[n] = vec_to_half(c);
+            linear[n] = vec_to_half(c <= 0.04045f ? c / 12.92f :
+                                    powf((c + 0.055f) / 1.055f, 2.4f));
+        }
+        qatomic_store_release(&filled, true);
+    }
+    for (unsigned k = 0; k < 4; k++) {
+        stw_le_p(out + k * 2, (k == 3 ? plain : linear)[srgb[k]]);
     }
 }
 

@@ -6,6 +6,14 @@
 #include "system/memory.h"
 #include "hw/core/irq.h"
 #include "psp2-sgx-vulkan.h"
+
+/*
+ * The machine's sgx-renderer and sgx-slc properties: the Vulkan back end instead of the
+ * software one, and GPU stores made visible at once instead of going through the SLC.
+ */
+extern bool psp2_sgx_vulkan;
+extern bool psp2_sgx_slc_off;
+#include "qemu/units.h"
 #include "psp2-sgx-shader.h"
 #include "psp2-sgx-region.h"
 
@@ -134,9 +142,11 @@ typedef struct SgxThread {
  * TA while earlier scenes wait for their render: it allocates in the DPM
  * context the 3D side is not using (STATE_CONTEXT_ID ALLOC = !DALLOC, A
  * 0x0b91). The ISP renders the control stream its region array points to,
- * which names the scene. The scene count bounds host storage only.
+ * which names the scene. The scene count bounds host storage only; a TA that
+ * finds every slot waiting for a render stalls until one is released
+ * (sgx_ta_claim_scene).
  */
-#define SGX_MAX_SCENES 4
+#define SGX_MAX_SCENES 32
 
 typedef struct SgxScene {
     uint32_t owned, context, directory, page_count;
@@ -164,6 +174,12 @@ typedef struct SgxPixelInputs {
     uint32_t douti[SGX_PIXEL_ITERATORS];
     uint8_t tag_size[SGX_PIXEL_ITERATORS], itr_size[SGX_PIXEL_ITERATORS];
 } SgxPixelInputs;
+
+/* Decoded textures kept between draws, and the smallest decoded size worth keeping. */
+#define SGX_TEXTURE_CACHE_ENTRIES   32
+#define SGX_TEXTURE_CACHE_MIN       (16 * KiB)
+#define SGX_TEXTURE_MEMO_ENTRIES    64
+#define SGX_TEXTURE_CACHE_BUDGET    (96 * MiB)
 
 typedef struct Psp2Sgx {
     MemoryRegion iomem;
@@ -220,6 +236,13 @@ typedef struct Psp2Sgx {
     uint32_t ta_clip[SGX_MAX_VERTICES * 4], ta_draw_state[SGX_NREG];
     uint32_t ta_vertex_pa[SGX_MAX_VERTICES * SGX_NREG];
     uint32_t ta_vertex_task[SGX_MAX_VERTICES * 3];
+    /*
+     * The current index list: its length, and for each index the distinct
+     * vertex (of ta_vertex_count) it names. Set by sgx_ta_vertices and read by
+     * the vertex stage it hands the list to, in the same tick; not guest state.
+     */
+    uint32_t ta_index_count;
+    uint32_t ta_vertex_remap[SGX_MAX_VERTICES];
     /* PA words every vertex's PDS program loaded, as SgxVertexProgram.primary. */
     uint32_t ta_vertex_pa_loaded[4];
     /*
@@ -242,7 +265,16 @@ typedef struct Psp2Sgx {
      * are already in the scene, and a flush fills in their vertices.
      */
     GArray *vertex_jobs;
+    GArray *vertex_inflight;        /* the submitted batch, until sgx_vertex_finish */
     uint64_t vertex_job_bytes;
+    /*
+     * Device vertex outputs by a hash of everything the job reads (module, SA
+     * words, the PA words the program reads, parameters, textures), so a draw
+     * repeated with the same inputs in a later scene skips the device; not
+     * guest state (sgx_vertex_output_*).
+     */
+    GHashTable *vertex_outputs;
+    uint64_t vertex_output_bytes, vertex_output_clock;
     uint32_t pbe_pending, pbe_words[6], pbe_sideband, pbe_flags;
     SgxScene scene[SGX_MAX_SCENES];
     uint32_t isp_status;
@@ -253,6 +285,29 @@ typedef struct Psp2Sgx {
     Psp2SgxVulkan *renderer;    /* host rendering, NULL when disabled; not guest state */
     int64_t next_trace_ns;      /* diagnostic only, not guest state */
     GHashTable *traced_interfaces;  /* raster interfaces already traced; diagnostic only */
+    /* Decoded textures by state and source bytes (sgx_texture_load); not guest state. */
+    struct SgxTextureCacheEntry {
+        uint32_t words[4];
+        uint64_t hash;
+        size_t raw_bytes, decoded_bytes;
+        SgxTextureLayout layout;
+        uint8_t *texels;
+        uint64_t used;
+    } texture_cache[SGX_TEXTURE_CACHE_ENTRIES];
+    uint64_t texture_cache_clock;
+    /*
+     * The textures one scene has already loaded, by state words, so the draws after
+     * the first that read the same texture skip the source read, hash and decode
+     * (sgx_texture_load_borrowed). Cleared at TA start and render start, so a guest
+     * write between scenes is always seen; not guest state.
+     */
+    struct SgxTextureMemo {
+        uint32_t words[4];
+        SgxTextureLayout layout;
+        uint64_t content;
+        uint8_t *texels;
+    } texture_memo[SGX_TEXTURE_MEMO_ENTRIES];
+    unsigned texture_memo_count;
 } Psp2Sgx;
 
 /*
@@ -313,6 +368,7 @@ typedef enum SgxRenderProgressResult {
     SGX_PROGRESS_PACING,
 } SgxRenderProgressResult;
 typedef SgxRenderProgressResult (*SgxRenderProgress)(void *opaque);
+bool sgx_ta_claim_scene(Psp2Sgx *s);
 bool sgx_isp_render(Psp2Sgx *s, uint8_t *pixels, SgxTaContext *ta,
                     SgxRenderProgress progress, void *opaque, Error **errp);
 /*
@@ -334,11 +390,17 @@ bool sgx_vread_words(Psp2Sgx *s, uint32_t va, uint32_t *out, unsigned words, con
 /* Decoded vertex tasks kept across draws; see sgx_vertex_cached(). */
 void sgx_vertex_cache_init(Psp2Sgx *s);
 void sgx_vertex_cache_clear(Psp2Sgx *s);
+void sgx_vertex_output_clear(Psp2Sgx *s);
 /*
  * Run every vertex job the TA has queued, filling in the draws that are waiting
  * for them, or drop them along with the scene that holds their draws.
  */
 bool sgx_vertex_flush(Psp2Sgx *s);
+bool sgx_vertex_submit(Psp2Sgx *s);
+bool sgx_vertex_finish(Psp2Sgx *s);
+bool sgx_vertex_ready(Psp2Sgx *s);
+void sgx_vertex_drop(Psp2Sgx *s);
+bool sgx_vertex_finish_scene(Psp2Sgx *s, unsigned index);
 void sgx_vertex_discard(Psp2Sgx *s);
 void sgx_queue_pds(Psp2Sgx *s, uint32_t exec, uint32_t units, uint32_t ir0,
                    uint32_t ir1, unsigned core, uint32_t sideband);
@@ -379,9 +441,24 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
 /*
  * Reads the texture that four texture state words describe through the current
  * directory and returns its sgx_texture_decode() texels, freed with g_free().
+ * A non-NULL content receives a nonzero hash of the state and source bytes, equal
+ * for equal texels.
  */
+void sgx_texture_cache_clear(Psp2Sgx *s);
+/*
+ * As sgx_texture_load, but the texels belong to the scene's texture memo and stay
+ * valid until sgx_texture_memo_clear(): the caller must not free them. *texels is
+ * NULL, and nothing decoded, when the host renderer already holds an image of the
+ * content (psp2_sgx_vulkan_resident).
+ */
+bool sgx_texture_load_borrowed(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayout *layout,
+                               uint64_t *content, const uint8_t **texels, Error **errp);
+/* The host renderer's description of a texture of this layout. */
+Psp2SgxTexture sgx_host_texture(const SgxTextureLayout *layout, const uint8_t *texels,
+                                uint64_t content);
+void sgx_texture_memo_clear(Psp2Sgx *s);
 uint8_t *sgx_texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayout *layout,
-                          Error **errp);
+                          uint64_t *content, Error **errp);
 
 static inline uint32_t *sgx_draw_state(const SgxScene *scene, unsigned draw)
 {

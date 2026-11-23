@@ -3,6 +3,7 @@
 #include "qemu/timer.h"
 #include <math.h>
 #include "qapi/error.h"
+#include "qemu/bitops.h"
 #include "qemu/bswap.h"
 #include "qemu/host-utils.h"
 #include "qemu/log.h"
@@ -40,25 +41,257 @@ static bool raster_read(Psp2Sgx *s, uint32_t va, uint8_t *data, unsigned size)
     return true;
 }
 
-uint8_t *sgx_texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayout *layout,
-                          Error **errp)
+/* Eight bytes a step and a fmix64 finish, as vulkan_texel_hash. */
+static uint64_t texture_source_hash(const uint8_t *data, size_t size)
+{
+    uint64_t hash = UINT64_C(0xcbf29ce484222325) ^ size;
+    size_t n = 0;
+
+    for (; n + 8 <= size; n += 8) {
+        hash = rol64(hash ^ (ldq_le_p(data + n) * UINT64_C(0x9e3779b97f4a7c15)), 31) *
+               UINT64_C(0xff51afd7ed558ccd);
+    }
+    for (; n < size; n++) {
+        hash = (hash ^ data[n]) * UINT64_C(0x100000001b3);
+    }
+    hash ^= hash >> 33;
+    hash *= UINT64_C(0xff51afd7ed558ccd);
+    hash ^= hash >> 33;
+    hash *= UINT64_C(0xc4ceb9fe1a85ec53);
+    return hash ^ (hash >> 33);
+}
+
+/*
+ * Decoding is most of a draw's setup for a game, whose scenes read the same
+ * large textures (the G-buffer, its cube maps) in draw after draw. The source bytes
+ * are read every time, so a texture the guest has rewritten, a render target
+ * above all, misses; one whose state and bytes are unchanged takes a copy of its
+ * earlier decode. A first sighting only notes the state and hash (no texels), and
+ * the decode is kept when the same state and bytes come back: render targets change
+ * every frame and would otherwise be copied in on every read. Large textures only,
+ * the least recently used replaced first, within SGX_TEXTURE_CACHE_BUDGET.
+ */
+static struct SgxTextureCacheEntry *texture_cache_find(Psp2Sgx *s, const uint32_t words[4],
+                                                       uint64_t hash, size_t raw_bytes)
+{
+    for (unsigned n = 0; n < SGX_TEXTURE_CACHE_ENTRIES; n++) {
+        struct SgxTextureCacheEntry *e = &s->texture_cache[n];
+
+        if (e->used && e->hash == hash && e->raw_bytes == raw_bytes &&
+            !memcmp(e->words, words, sizeof(e->words))) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+static void texture_cache_insert(Psp2Sgx *s, const uint32_t words[4], uint64_t hash,
+                                 size_t raw_bytes, const SgxTextureLayout *layout,
+                                 const uint8_t *texels, size_t decoded_bytes)
+{
+    struct SgxTextureCacheEntry *slot;
+    size_t total = decoded_bytes;
+
+    if (decoded_bytes > SGX_TEXTURE_CACHE_BUDGET) {
+        return;
+    }
+    for (unsigned n = 0; n < SGX_TEXTURE_CACHE_ENTRIES; n++) {
+        total += s->texture_cache[n].decoded_bytes;
+    }
+    /* Free the least recently used until the new one fits in a free slot. */
+    for (;;) {
+        struct SgxTextureCacheEntry *oldest = NULL;
+
+        slot = NULL;
+        for (unsigned n = 0; n < SGX_TEXTURE_CACHE_ENTRIES; n++) {
+            struct SgxTextureCacheEntry *e = &s->texture_cache[n];
+
+            if (!e->used) {
+                slot = slot ? slot : e;
+            } else if (!oldest || e->used < oldest->used) {
+                oldest = e;
+            }
+        }
+        if (slot && total <= SGX_TEXTURE_CACHE_BUDGET) {
+            break;
+        }
+        total -= oldest->decoded_bytes;
+        g_free(oldest->texels);
+        *oldest = (struct SgxTextureCacheEntry){ 0 };
+    }
+    *slot = (struct SgxTextureCacheEntry){
+        .hash = hash,
+        .raw_bytes = raw_bytes,
+        .decoded_bytes = decoded_bytes,
+        .layout = *layout,
+        .texels = texels ? g_memdup2(texels, decoded_bytes) : NULL,
+        .used = ++s->texture_cache_clock,
+    };
+    memcpy(slot->words, words, sizeof(slot->words));
+}
+
+void sgx_texture_memo_clear(Psp2Sgx *s)
+{
+    for (unsigned n = 0; n < s->texture_memo_count; n++) {
+        g_free(s->texture_memo[n].texels);
+    }
+    s->texture_memo_count = 0;
+}
+
+void sgx_texture_cache_clear(Psp2Sgx *s)
+{
+    sgx_texture_memo_clear(s);
+    for (unsigned n = 0; n < SGX_TEXTURE_CACHE_ENTRIES; n++) {
+        g_free(s->texture_cache[n].texels);
+        s->texture_cache[n] = (struct SgxTextureCacheEntry){ 0 };
+    }
+}
+
+Psp2SgxTexture sgx_host_texture(const SgxTextureLayout *layout, const uint8_t *texels,
+                                uint64_t content)
+{
+    return (Psp2SgxTexture){
+        .width = layout->width,
+        .height = layout->height,
+        .levels = layout->levels,
+        .format = layout->f32 ? PSP2_SGX_TARGET_RG32F :
+                  layout->f16 ? PSP2_SGX_TARGET_RGBA16F : PSP2_SGX_TARGET_RGBA8,
+        .mag_nearest = layout->mag_nearest,
+        .min_nearest = layout->min_nearest,
+        .addr_u = layout->addr_u,
+        .addr_v = layout->addr_v,
+        .mip_linear = layout->mip_linear,
+        .dadjust = layout->dadjust,
+        .cube = layout->cube,
+        .texels = texels,
+        .hash = content,
+    };
+}
+
+static bool texture_resident(Psp2Sgx *s, const SgxTextureLayout *layout, uint64_t content)
+{
+    const Psp2SgxTexture texture = sgx_host_texture(layout, NULL, content);
+
+    return s->renderer && psp2_sgx_vulkan_resident(s->renderer, &texture);
+}
+
+/*
+ * sgx_texture_load, except that with a non-NULL resident a texture whose content
+ * the host renderer already holds is read and hashed but not decoded: NULL, with
+ * *resident set.
+ */
+static uint8_t *texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayout *layout,
+                             uint64_t *content, bool *resident, Error **errp)
 {
     g_autofree uint8_t *data = NULL;
+    struct SgxTextureCacheEntry *cached;
+    size_t raw_bytes, decoded_bytes;
+    uint64_t hash, identity;
     uint8_t *texels;
 
     if (!sgx_texture_layout(words, layout, errp)) {
         return NULL;
     }
-    data = g_malloc(layout->index_bytes + layout->palette_bytes);
+    raw_bytes = layout->index_bytes + layout->palette_bytes;
+    data = g_malloc(raw_bytes);
     if (!raster_read(s, words[2], data, layout->index_bytes) ||
         !raster_read(s, (words[3] & 0x3ffffff) << 6, data + layout->index_bytes,
                      layout->palette_bytes)) {
         error_setg(errp, "texture or palette read at %08x/%08x", words[2], words[3]);
         return NULL;
     }
-    texels = g_malloc(sgx_texture_decoded_bytes(layout));
+    decoded_bytes = sgx_texture_decoded_bytes(layout);
+    hash = texture_source_hash(data, raw_bytes);
+    texture_log(words, layout, data, raw_bytes, hash);
+    /*
+     * The same state and source bytes decode to the same texels, so the renderer
+     * takes this in place of hashing the decoded texels to share uploads.
+     */
+    identity = (hash ^ ldq_le_p(words) * UINT64_C(0x9e3779b97f4a7c15) ^
+                ldq_le_p(words + 2) * UINT64_C(0xc2b2ae3d27d4eb4f)) | 1;
+    if (content) {
+        *content = identity;
+    }
+    if (resident) {
+        *resident = texture_resident(s, layout, identity);
+        if (*resident) {
+            return NULL;
+        }
+    }
+    cached = decoded_bytes >= SGX_TEXTURE_CACHE_MIN ?
+             texture_cache_find(s, words, hash, raw_bytes) : NULL;
+    if (cached && cached->texels) {
+        cached->used = ++s->texture_cache_clock;
+        *layout = cached->layout;
+        return g_memdup2(cached->texels, cached->decoded_bytes);
+    }
+    texels = g_malloc(decoded_bytes);
     sgx_texture_decode(layout, data, data + layout->index_bytes, texels);
+    if (cached) {
+        /* Seen before with these bytes: worth keeping now. */
+        *cached = (struct SgxTextureCacheEntry){ 0 };
+        texture_cache_insert(s, words, hash, raw_bytes, layout, texels, decoded_bytes);
+    } else if (decoded_bytes >= SGX_TEXTURE_CACHE_MIN) {
+        texture_cache_insert(s, words, hash, raw_bytes, layout, NULL, 0);
+    }
     return texels;
+}
+
+uint8_t *sgx_texture_load(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayout *layout,
+                          uint64_t *content, Error **errp)
+{
+    return texture_load(s, words, layout, content, NULL, errp);
+}
+
+bool sgx_texture_load_borrowed(Psp2Sgx *s, const uint32_t words[4], SgxTextureLayout *layout,
+                               uint64_t *content, const uint8_t **texels_out, Error **errp)
+{
+    struct SgxTextureMemo *m;
+    uint64_t hash;
+    uint8_t *texels;
+    bool resident;
+
+    for (unsigned n = 0; n < s->texture_memo_count; n++) {
+        m = &s->texture_memo[n];
+        if (!memcmp(m->words, words, sizeof(m->words))) {
+            /* Most recent last, so a draw's own textures are never the ones evicted. */
+            struct SgxTextureMemo hit = *m;
+
+            memmove(m, m + 1, sizeof(*m) * (s->texture_memo_count - n - 1));
+            m = &s->texture_memo[s->texture_memo_count - 1];
+            *m = hit;
+            if (!m->texels && !texture_resident(s, &m->layout, m->content)) {
+                /* Resident when first loaded but evicted since: decode after all. */
+                m->texels = sgx_texture_load(s, words, &m->layout, &m->content, errp);
+                if (!m->texels) {
+                    return false;
+                }
+            }
+            *layout = m->layout;
+            *content = m->content;
+            *texels_out = m->texels;
+            return true;
+        }
+    }
+    texels = texture_load(s, words, layout, &hash, &resident, errp);
+    if (!texels && !resident) {
+        return false;
+    }
+    if (s->texture_memo_count == SGX_TEXTURE_MEMO_ENTRIES) {
+        /* Full: the oldest goes, which no draw still holds once it was queued. */
+        g_free(s->texture_memo[0].texels);
+        memmove(&s->texture_memo[0], &s->texture_memo[1],
+                sizeof(s->texture_memo[0]) * (SGX_TEXTURE_MEMO_ENTRIES - 1));
+        s->texture_memo_count--;
+    }
+    m = &s->texture_memo[s->texture_memo_count++];
+    memcpy(m->words, words, sizeof(m->words));
+    m->layout = *layout;
+    m->content = hash;
+    m->texels = texels;
+    *content = hash;
+    *texels_out = texels;
+    return true;
 }
 
 /* Diagnostic: the SA image after the secondary task and the pixel task's code window. */
@@ -763,38 +996,26 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
                                 program.texture_state[t - issued] >= 0 ?
                                 s->ta_sa + program.texture_state[t - issued] : NULL;
         SgxTextureLayout layout = { 0 };
-        uint8_t *texture;
+        uint64_t content;
+        const uint8_t *texture = NULL;
+        bool loaded;
 
         if (!words) {
             break;
         }
-        texture = sgx_texture_load(s, words, &layout, &err);
-        if (texture && layout.cube != ((program.texture_cube >> t) & 1)) {
-            g_free(texture);
-            texture = NULL;
+        /* The scene's memo owns these texels; they outlive the queued draw. */
+        loaded = sgx_texture_load_borrowed(s, words, &layout, &content, &texture, &err);
+        if (loaded && layout.cube != ((program.texture_cube >> t) & 1)) {
+            loaded = false;
             error_setg(&err, "texture %u state %08x/%08x/%08x/%08x %s a cube map the "
                        "program samples %s", t, words[0], words[1], words[2], words[3],
                        layout.cube ? "is" : "is not", layout.cube ? "in 2D" : "as one");
         }
-        if (!texture) {
+        if (!loaded) {
             raster_log_inputs(s, draw, entry);
             return raster_failed(draw, err);
         }
-        g_ptr_array_add(texels, texture);
-        host.texture[host.textures++] = (Psp2SgxTexture){
-            .width = layout.width,
-            .height = layout.height,
-            .levels = layout.levels,
-            .format = layout.f32 ? PSP2_SGX_TARGET_RG32F :
-                      layout.f16 ? PSP2_SGX_TARGET_RGBA16F : PSP2_SGX_TARGET_RGBA8,
-            .nearest = layout.nearest,
-            .repeat_u = layout.repeat_u,
-            .repeat_v = layout.repeat_v,
-            .mip_linear = layout.mip_linear,
-            .dadjust = layout.dadjust,
-            .cube = layout.cube,
-            .texels = texture,
-        };
+        host.texture[host.textures++] = sgx_host_texture(&layout, texture, content);
     }
     memcpy(host.secondary, s->ta_sa, sizeof(host.secondary));
     /*

@@ -181,21 +181,6 @@ typedef struct SgxCachedVertex {
 
 #define SGX_VERTEX_CACHE_MAX 64
 
-/* Debugging counters; the SGX worker is the only thread that reaches these. */
-uint64_t sgx_vertex_lookups, sgx_vertex_decodes;
-/*
- * Vertices whose program is straight-line and reads neither memory nor a texture,
- * against those whose program is not: what a host vertex stage could take, and
- * what would stay on the interpreter.
- */
-static uint64_t sgx_vertex_simple, sgx_vertex_complex;
-/* Why a vertex is excluded; a program may be excluded for more than one reason. */
-static uint64_t sgx_vertex_branching, sgx_vertex_loading, sgx_vertex_sampling;
-/* Vertices the Vulkan device ran, against the rest, which the interpreter ran. */
-static uint64_t sgx_vertex_device;
-/* Dispatch batches, the jobs in them, and vertices checked against the interpreter. */
-static uint64_t sgx_vertex_batches, sgx_vertex_batched, sgx_vertex_checked;
-
 static void sgx_cached_vertex_free(void *opaque)
 {
     SgxCachedVertex *cached = opaque;
@@ -273,27 +258,20 @@ static SgxCachedVertex *sgx_vertex_cached(Psp2Sgx *s, uint32_t entry,
 
 /*
  * The vertex stage runs on the Vulkan device where the program compiles to a
- * compute module, and on the interpreter otherwise. PSP2_SGX_VERTEX_COMPUTE=0
- * keeps every program on the interpreter, and "verify" runs both and reports
- * where they differ. The interpreter stays the specification either way.
+ * compute module, and on the interpreter otherwise. The interpreter stays the
+ * specification.
+ *
+ * A device job costs a dispatch however few vertices it has (about 250 us each on
+ * lavapipe), while the interpreter takes a few microseconds a vertex, so a list
+ * with fewer distinct vertices than this stays on the interpreter.
  */
-static int sgx_vertex_compute_mode(void)
-{
-    static int mode = -1;
-
-    if (mode < 0) {
-        const char *value = g_getenv("PSP2_SGX_VERTEX_COMPUTE");
-
-        mode = !value ? 1 : !strcmp(value, "verify") ? 2 : atoi(value) ? 1 : 0;
-    }
-    return mode;
-}
+#define SGX_VERTEX_DEVICE_MIN 64
 
 /* The device runs the stage when the program compiled and its textures suit it. */
 static bool sgx_vertex_on_device(Psp2Sgx *s, SgxCachedVertex *cached,
                                  const SgxVertexTexture *textures)
 {
-    if (!sgx_vertex_compute_mode() || !s->renderer || cached->uncompilable) {
+    if (!s->renderer || cached->uncompilable || s->ta_vertex_count < SGX_VERTEX_DEVICE_MIN) {
         return false;
     }
     if (!cached->compiled) {
@@ -369,14 +347,178 @@ static bool sgx_host_vertex_load(void *opaque, uint32_t address, uint32_t *word)
 typedef struct SgxPendingVertex {
     GArray *spirv;
     SgxVertexParameters parameters;
-    uint32_t *primary;                  /* count * SGX_USSE_REGISTERS words */
+    uint32_t *primary;                  /* count * primary_words words */
+    unsigned primary_first, primary_words;  /* as Psp2SgxVertexJob */
     uint32_t secondary[SGX_USSE_REGISTERS];
     SgxVertexTexture textures[SGX_VERTEX_TEXTURES];
     GPtrArray *texels;                  /* the decoded texels the textures point at */
     SgxVertexOutput *out;
     unsigned count, scene, draw;
     const SgxVertexProgram *program;    /* verify mode only; owned by the cache */
+    uint64_t key;                       /* sgx_vertex_output_key(), 0 for none */
+    uint32_t *remap;                    /* each index's vertex, as ta_vertex_remap */
+    unsigned indices;
 } SgxPendingVertex;
+
+/*
+ * The device vertex outputs of earlier jobs. A job's outputs are a function of
+ * its module, SA words, the PA words its program reads, its parameters and its
+ * textures' texels, all of which the key hashes; a program that loads from
+ * memory runs on the interpreter and is never keyed. Kept under
+ * SGX_VERTEX_OUTPUT_BYTES, least recently used evicted first.
+ */
+#define SGX_VERTEX_OUTPUT_BYTES (256u << 20)
+
+typedef struct SgxVertexOutputEntry {
+    unsigned count;
+    SgxVertexOutput *out;
+    uint64_t used;
+} SgxVertexOutputEntry;
+
+static void sgx_vertex_output_entry_free(gpointer p)
+{
+    SgxVertexOutputEntry *e = p;
+
+    g_free(e->out);
+    g_free(e);
+}
+
+static uint64_t sgx_hash_step(uint64_t hash, uint64_t word)
+{
+    return rol64(hash ^ (word * UINT64_C(0x9e3779b97f4a7c15)), 31) * UINT64_C(0xff51afd7ed558ccd);
+}
+
+static uint64_t sgx_hash_bytes(uint64_t hash, const void *data, size_t size)
+{
+    const uint8_t *p = data;
+    size_t n = 0;
+
+    for (; n + 8 <= size; n += 8) {
+        hash = sgx_hash_step(hash, ldq_le_p(p + n));
+    }
+    for (; n < size; n++) {
+        hash = sgx_hash_step(hash, p[n]);
+    }
+    return hash;
+}
+
+static uint64_t sgx_vertex_output_key(Psp2Sgx *s, const SgxCachedVertex *cached,
+                                      const SgxVertexTexture *textures)
+{
+    const SgxVertexProgram *program = &cached->program;
+    const GArray *spirv = cached->compute.spirv;
+    SgxVertexParameters parameters;
+    unsigned read[SGX_USSE_REGISTERS], reads = 0;
+    uint64_t hash = UINT64_C(0xcbf29ce484222325) ^ s->ta_vertex_count;
+
+    if (program->loads) {
+        return 0;
+    }
+    for (unsigned w = 0; w < SGX_USSE_REGISTERS; w++) {
+        if (program->primary[w / 32] & (1u << (w % 32))) {
+            read[reads++] = w;
+        }
+    }
+    sgx_vertex_parameters(&parameters, s->ta_vertex_count, textures);
+    hash = sgx_hash_bytes(hash, spirv->data, spirv->len * sizeof(uint32_t));
+    hash = sgx_hash_bytes(hash, &parameters, sizeof(parameters));
+    hash = sgx_hash_bytes(hash, s->ta_sa, SGX_USSE_REGISTERS * sizeof(uint32_t));
+    for (unsigned v = 0; v < s->ta_vertex_count; v++) {
+        const uint32_t *pa = s->ta_vertex_pa + (size_t)v * SGX_USSE_REGISTERS;
+
+        for (unsigned n = 0; n < reads; n++) {
+            hash = sgx_hash_step(hash, pa[read[n]]);
+        }
+    }
+    for (unsigned t = 0; t < SGX_VERTEX_TEXTURES; t++) {
+        if (textures[t].texels) {
+            hash = sgx_hash_bytes(hash, &textures[t].layout, sizeof(textures[t].layout));
+            hash = sgx_hash_bytes(hash, textures[t].texels,
+                                  sgx_texture_decoded_bytes(&textures[t].layout));
+        }
+    }
+    hash ^= hash >> 33;
+    hash *= UINT64_C(0xff51afd7ed558ccd);
+    hash ^= hash >> 33;
+    return hash | 1;
+}
+
+static gint sgx_vertex_output_older(gconstpointer a, gconstpointer b)
+{
+    const SgxVertexOutputEntry *x = *(SgxVertexOutputEntry *const *)a;
+    const SgxVertexOutputEntry *y = *(SgxVertexOutputEntry *const *)b;
+
+    return x->used < y->used ? -1 : x->used > y->used;
+}
+
+static void sgx_vertex_output_insert(Psp2Sgx *s, uint64_t key, const SgxVertexOutput *out,
+                                     unsigned count)
+{
+    const uint64_t bytes = (uint64_t)count * sizeof(SgxVertexOutput);
+    SgxVertexOutputEntry *e;
+
+    if (!s->vertex_outputs) {
+        s->vertex_outputs = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
+                                                  sgx_vertex_output_entry_free);
+    }
+    if (bytes > SGX_VERTEX_OUTPUT_BYTES / 4 || g_hash_table_contains(s->vertex_outputs, &key)) {
+        return;
+    }
+    if (s->vertex_output_bytes + bytes > SGX_VERTEX_OUTPUT_BYTES) {
+        g_autoptr(GPtrArray) entries = g_ptr_array_new();
+        GHashTableIter it;
+        gpointer v;
+        uint64_t cutoff = 0;
+
+        g_hash_table_iter_init(&it, s->vertex_outputs);
+        while (g_hash_table_iter_next(&it, NULL, &v)) {
+            g_ptr_array_add(entries, v);
+        }
+        g_ptr_array_sort(entries, sgx_vertex_output_older);
+        /* The oldest go until a quarter of the budget is free. */
+        for (guint n = 0; n < entries->len &&
+             s->vertex_output_bytes + bytes > SGX_VERTEX_OUTPUT_BYTES / 4 * 3; n++) {
+            SgxVertexOutputEntry *old = g_ptr_array_index(entries, n);
+
+            s->vertex_output_bytes -= (uint64_t)old->count * sizeof(SgxVertexOutput);
+            cutoff = old->used;
+        }
+        g_hash_table_iter_init(&it, s->vertex_outputs);
+        while (g_hash_table_iter_next(&it, NULL, &v)) {
+            if (((SgxVertexOutputEntry *)v)->used <= cutoff) {
+                g_hash_table_iter_remove(&it);
+            }
+        }
+    }
+    e = g_new(SgxVertexOutputEntry, 1);
+    *e = (SgxVertexOutputEntry){
+        .count = count,
+        .out = g_memdup2(out, bytes),
+        .used = ++s->vertex_output_clock,
+    };
+    g_hash_table_insert(s->vertex_outputs, g_memdup2(&key, sizeof(key)), e);
+    s->vertex_output_bytes += bytes;
+}
+
+static const SgxVertexOutput *sgx_vertex_output_find(Psp2Sgx *s, uint64_t key, unsigned count)
+{
+    SgxVertexOutputEntry *e = key && s->vertex_outputs ?
+                              g_hash_table_lookup(s->vertex_outputs, &key) : NULL;
+
+    if (!e || e->count != count) {
+        return NULL;
+    }
+    e->used = ++s->vertex_output_clock;
+    return e->out;
+}
+
+void sgx_vertex_output_clear(Psp2Sgx *s)
+{
+    if (s->vertex_outputs) {
+        g_hash_table_remove_all(s->vertex_outputs);
+    }
+    s->vertex_output_bytes = 0;
+}
 
 /* Queue this many attribute bytes at most, so one scene cannot grow unbounded. */
 #define SGX_VERTEX_BATCH_BYTES (64u << 20)
@@ -387,6 +529,7 @@ static void sgx_pending_vertex_clear(SgxPendingVertex *pending)
     g_clear_pointer(&pending->primary, g_free);
     g_clear_pointer(&pending->texels, g_ptr_array_unref);
     g_clear_pointer(&pending->out, g_free);
+    g_clear_pointer(&pending->remap, g_free);
 }
 
 /* Drop the queue, leaving the draws it filled in alone. */
@@ -404,16 +547,16 @@ static void sgx_vertex_clear(Psp2Sgx *s)
  * flush, so abandoning a job without this would leave the scene holding a draw
  * whose vertices were never written, which the raster would read as geometry.
  */
-void sgx_vertex_discard(Psp2Sgx *s)
+static void sgx_vertex_discard_jobs(Psp2Sgx *s, GArray *jobs)
 {
-    const unsigned count = s->vertex_jobs ? s->vertex_jobs->len : 0;
+    const unsigned count = jobs ? jobs->len : 0;
     unsigned first[SGX_MAX_SCENES];
 
     for (unsigned n = 0; n < SGX_MAX_SCENES; n++) {
         first[n] = SGX_MAX_DRAWS;
     }
     for (unsigned n = 0; n < count; n++) {
-        const SgxPendingVertex *p = &g_array_index(s->vertex_jobs, SgxPendingVertex, n);
+        const SgxPendingVertex *p = &g_array_index(jobs, SgxPendingVertex, n);
 
         if (p->scene < SGX_MAX_SCENES) {
             first[p->scene] = MIN(first[p->scene], p->draw);
@@ -427,18 +570,38 @@ void sgx_vertex_discard(Psp2Sgx *s)
             scene->draw_count = first[n];
         }
     }
+    if (jobs) {
+        g_array_set_size(jobs, 0);
+    }
+}
+
+void sgx_vertex_discard(Psp2Sgx *s)
+{
+    sgx_vertex_discard_jobs(s, s->vertex_jobs);
     sgx_vertex_clear(s);
 }
 
-/* Put one draw's finished vertices into the scene slot reserved for them. */
+/*
+ * Put one draw's finished vertices into the scene slot reserved for them, in
+ * index list order: vertex n of the draw is positions[remap[n]].
+ */
 static void sgx_vertex_store(Psp2Sgx *s, unsigned index, unsigned draw,
-                             const SgxVertexOutput *positions, unsigned count)
+                             const SgxVertexOutput *positions, const uint32_t *remap,
+                             unsigned count, bool clip)
 {
     SgxScene *scene = &s->scene[index];
 
     for (unsigned n = 0; n < count; n++) {
-        memcpy(s->ta_clip + n * 4, positions[n].position, 16);
-        memcpy(sgx_draw_vertex(scene, draw, n), &positions[n], sizeof(positions[n]));
+        const SgxVertexOutput *v = &positions[remap[n]];
+
+        memcpy(sgx_draw_vertex(scene, draw, n), v, sizeof(*v));
+    }
+    /* A finished batch belongs to an earlier TA than the running one's clip array. */
+    if (!clip) {
+        return;
+    }
+    for (unsigned n = 0; n < count; n++) {
+        memcpy(s->ta_clip + n * 4, positions[remap[n]].position, 16);
     }
     s->ta_clip_count = count;
 }
@@ -446,18 +609,40 @@ static void sgx_vertex_store(Psp2Sgx *s, unsigned index, unsigned draw,
 /* Takes ownership of texels and out. */
 static void sgx_vertex_queue(Psp2Sgx *s, SgxCachedVertex *cached,
                              const SgxVertexTexture *textures, GPtrArray *texels,
-                             unsigned draw, SgxVertexOutput *out)
+                             unsigned draw, SgxVertexOutput *out, uint64_t key)
 {
-    const size_t words = (size_t)s->ta_vertex_count * SGX_USSE_REGISTERS;
+    const uint32_t *read = cached->program.primary;
+    unsigned first = SGX_USSE_REGISTERS, last = 0;
+
+    /* The span of the primary attributes the program reads. */
+    for (unsigned w = 0; w < SGX_USSE_REGISTERS; w++) {
+        if (read[w / 32] & (1u << (w % 32))) {
+            first = MIN(first, w);
+            last = w + 1;
+        }
+    }
+    first = MIN(first, last);
+    const unsigned span = last - first;
+    uint32_t *primary = g_new(uint32_t, (size_t)s->ta_vertex_count * span + 1);
+
+    for (unsigned v = 0; v < s->ta_vertex_count; v++) {
+        memcpy(primary + (size_t)v * span,
+               s->ta_vertex_pa + (size_t)v * SGX_USSE_REGISTERS + first, span * 4);
+    }
     SgxPendingVertex pending = {
         .spirv = g_array_ref(cached->compute.spirv),
-        .primary = g_memdup2(s->ta_vertex_pa, words * sizeof(uint32_t)),
+        .primary = primary,
+        .primary_first = first,
+        .primary_words = span,
         .texels = texels,
         .out = out,
         .count = s->ta_vertex_count,
         .scene = s->ta_scene,
         .draw = draw,
         .program = &cached->program,
+        .key = key,
+        .remap = g_memdup2(s->ta_vertex_remap, s->ta_index_count * sizeof(uint32_t)),
+        .indices = s->ta_index_count,
     };
 
     sgx_vertex_parameters(&pending.parameters, pending.count, textures);
@@ -468,16 +653,81 @@ static void sgx_vertex_queue(Psp2Sgx *s, SgxCachedVertex *cached,
         g_array_set_clear_func(s->vertex_jobs, (GDestroyNotify)sgx_pending_vertex_clear);
     }
     g_array_append_val(s->vertex_jobs, pending);
-    s->vertex_job_bytes += words * sizeof(uint32_t);
+    s->vertex_job_bytes += (size_t)s->ta_vertex_count * SGX_USSE_REGISTERS * sizeof(uint32_t);
 }
 
-bool sgx_vertex_flush(Psp2Sgx *s)
+/*
+ * A vertex batch runs on the Vulkan device while the worker carries on. Scene
+ * allocation writes the positions into the parameter buffer, so the TA cannot
+ * finish before its batch has: at the terminate it submits and then returns
+ * from each tick until the batch is ready (sgx_vertex_ready), so a render in
+ * flight is still serviced and its end noticed meanwhile. One batch is in
+ * flight at a time; it is finished before the next is submitted, before a
+ * failed TA's slot is reused, and for a save or a reset.
+ */
+bool sgx_vertex_ready(Psp2Sgx *s)
+{
+    return !s->vertex_inflight || !s->vertex_inflight->len ||
+           psp2_sgx_vulkan_vertex_ready(s->renderer);
+}
+
+bool sgx_vertex_finish(Psp2Sgx *s)
+{
+    const unsigned count = s->vertex_inflight ? s->vertex_inflight->len : 0;
+    unsigned batched = 0;
+    Error *err = NULL;
+    bool ok;
+
+    if (!count) {
+        return true;
+    }
+    ok = psp2_sgx_vulkan_vertex_finish(s->renderer, &err);
+    for (unsigned n = 0; n < count; n++) {
+        batched += g_array_index(s->vertex_inflight, SgxPendingVertex, n).count;
+    }
+    /* host_us is how long the worker waited here, not the batch's device time. */
+    if (!ok) {
+        qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: vertex batch of %u draws failed: %s\n",
+                      count, error_get_pretty(err));
+        error_free(err);
+        /* The draws are unwritten when the batch did not run. */
+        sgx_vertex_discard_jobs(s, s->vertex_inflight);
+        return false;
+    }
+    for (unsigned n = 0; n < count; n++) {
+        const SgxPendingVertex *p = &g_array_index(s->vertex_inflight, SgxPendingVertex, n);
+
+        sgx_vertex_store(s, p->scene, p->draw, p->out, p->remap, p->indices, false);
+        if (p->key) {
+            sgx_vertex_output_insert(s, p->key, p->out, p->count);
+        }
+    }
+    g_array_set_size(s->vertex_inflight, 0);
+    return true;
+}
+
+/* Finish the batch in flight if it writes scene slot index, before the slot is reused. */
+bool sgx_vertex_finish_scene(Psp2Sgx *s, unsigned index)
+{
+    for (unsigned n = 0; s->vertex_inflight && n < s->vertex_inflight->len; n++) {
+        if (g_array_index(s->vertex_inflight, SgxPendingVertex, n).scene == index) {
+            return sgx_vertex_finish(s);
+        }
+    }
+    return true;
+}
+
+/* Start the queued jobs on the device; sgx_vertex_finish collects them. */
+bool sgx_vertex_submit(Psp2Sgx *s)
 {
     const unsigned count = s->vertex_jobs ? s->vertex_jobs->len : 0;
     g_autofree Psp2SgxVertexJob *jobs = NULL;
     Error *err = NULL;
-    bool ok;
+    GArray *swap;
 
+    if (!sgx_vertex_finish(s)) {
+        return false;
+    }
     if (!count) {
         return true;
     }
@@ -490,55 +740,47 @@ bool sgx_vertex_flush(Psp2Sgx *s)
             .words = p->spirv->len,
             .parameters = p->parameters,
             .primary = p->primary,
+            .primary_first = p->primary_first,
+            .primary_words = p->primary_words,
             .secondary = p->secondary,
             .textures = p->textures,
             .count = p->count,
             .out = p->out,
         };
     }
-    /*
-     * Debugging: a scene's whole vertex stage runs inside this one call, so a
-     * heavy scene stalls the guest's view of the GPU for however long it takes.
-     * The firmware has its own host watchdog, so the time matters.
-     */
-    const gint64 began = g_get_monotonic_time();
-    unsigned batched = 0;
-
-    ok = psp2_sgx_vulkan_vertex_batch(s->renderer, jobs, count, &err);
-    for (unsigned n = 0; n < count; n++) {
-        batched += jobs[n].count;
-    }
-    EVENTLOG(s, "vertex batch jobs=%u vertices=%u host_us=%" PRId64 " ok=%d",
-             count, batched, g_get_monotonic_time() - began, ok);
-    if (!ok) {
+    if (!psp2_sgx_vulkan_vertex_submit(s->renderer, jobs, count, &err)) {
         qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: vertex batch of %u draws failed: %s\n",
                       count, error_get_pretty(err));
         error_free(err);
-    } else {
-        /* Verification reads the job's own inputs, not the TA's current ones. */
-        const SgxVertexMemory memory = { .read = sgx_host_vertex_load, .opaque = s };
-
-        sgx_vertex_batches++;
-        sgx_vertex_batched += count;
-        for (unsigned n = 0; n < count; n++) {
-            const SgxPendingVertex *p = &g_array_index(s->vertex_jobs, SgxPendingVertex, n);
-
-            sgx_vertex_store(s, p->scene, p->draw, p->out, p->count);
-            sgx_vertex_device += p->count;
-            if (sgx_vertex_compute_mode() == 2) {
-                sgx_vertex_verified(s, p->program, p->secondary, p->primary, p->textures,
-                                    &memory, p->count, p->out);
-                sgx_vertex_checked += p->count;
-            }
-        }
-    }
-    /* The draws are filled in when the batch ran, and unwritten when it did not. */
-    if (ok) {
-        sgx_vertex_clear(s);
-    } else {
         sgx_vertex_discard(s);
+        return false;
     }
-    return ok;
+    /* The queue's jobs are now the batch in flight; the old in-flight array is empty. */
+    if (!s->vertex_inflight) {
+        s->vertex_inflight = g_array_new(FALSE, TRUE, sizeof(SgxPendingVertex));
+        g_array_set_clear_func(s->vertex_inflight,
+                               (GDestroyNotify)sgx_pending_vertex_clear);
+    }
+    swap = s->vertex_inflight;
+    s->vertex_inflight = s->vertex_jobs;
+    s->vertex_jobs = swap;
+    s->vertex_job_bytes = 0;
+    return true;
+}
+
+bool sgx_vertex_flush(Psp2Sgx *s)
+{
+    return sgx_vertex_submit(s) && sgx_vertex_finish(s);
+}
+
+/* A reset: wait for the batch in flight, then forget both it and the queue. */
+void sgx_vertex_drop(Psp2Sgx *s)
+{
+    if (s->vertex_inflight && s->vertex_inflight->len) {
+        psp2_sgx_vulkan_vertex_finish(s->renderer, NULL);
+        g_array_set_size(s->vertex_inflight, 0);
+    }
+    sgx_vertex_clear(s);
 }
 
 /* Host vertex execution is synchronous: host load delays execution, not guest
@@ -596,7 +838,7 @@ static bool sgx_host_vertices(Psp2Sgx *s)
     /* A dependent read takes its texture state from the SA image. */
     for (unsigned t = 0; t < SGX_VERTEX_TEXTURES && program->texture_state[t] >= 0; t++) {
         uint8_t *data = sgx_texture_load(s, s->ta_sa + program->texture_state[t],
-                                         &textures[t].layout, &err);
+                                         &textures[t].layout, NULL, &err);
 
         if (data && (textures[t].layout.f32 || textures[t].layout.cube)) {
             g_free(data);
@@ -632,15 +874,15 @@ static bool sgx_host_vertices(Psp2Sgx *s)
     SgxScene *scene = &s->scene[s->ta_scene];
     const unsigned draw = scene->draw_count;
     const uint64_t words = scene->draw_words + SGX_DRAW_STATE +
-                           (uint64_t)s->ta_vertex_count * SGX_DRAW_VERTEX;
+                           (uint64_t)s->ta_index_count * SGX_DRAW_VERTEX;
 
     QEMU_BUILD_BUG_ON(sizeof(SgxVertexOutput) != SGX_DRAW_VERTEX * 4);
-    if (s->ta_vertex_count < (s->ta_primitive == 2 ? 1 : s->ta_primitive == 1 ? 2 : 3) ||
+    if (s->ta_index_count < (s->ta_primitive == 2 ? 1 : s->ta_primitive == 1 ? 2 : 3) ||
         s->ta_draw_state_count != SGX_DRAW_STATE ||
         draw >= SGX_MAX_DRAWS || words > SGX_MAX_DRAW_WORDS) {
         qemu_log_mask(LOG_GUEST_ERROR, "psp2.sgx: host vertices: unsupported draw "
                       "vertices=%u state=%u draws=%u words=%" PRIu64 "\n",
-                      s->ta_vertex_count, s->ta_draw_state_count, draw, words);
+                      s->ta_index_count, s->ta_draw_state_count, draw, words);
         return false;
     }
     if (draw == scene->draw_capacity) {
@@ -655,24 +897,35 @@ static bool sgx_host_vertices(Psp2Sgx *s)
         scene->draw = g_renew(uint32_t, scene->draw, scene->word_capacity);
     }
     scene->offset[draw] = scene->draw_words;
-    scene->vertices[draw] = s->ta_vertex_count;
+    scene->vertices[draw] = s->ta_index_count;
     scene->primitive[draw] = s->ta_primitive;
     memcpy(sgx_draw_state(scene, draw), s->ta_draw_state, SGX_DRAW_STATE * 4);
     scene->draw_words = words;
     scene->draw_count++;
     if (!device) {
-        sgx_vertex_store(s, s->ta_scene, draw, positions, s->ta_vertex_count);
+        sgx_vertex_store(s, s->ta_scene, draw, positions, s->ta_vertex_remap,
+                         s->ta_index_count, true);
         return true;
     }
     /*
      * The clip array is only traced and its count gates scene allocation, so the
      * count can be set now and the positions written at the flush.
      */
-    s->ta_clip_count = s->ta_vertex_count;
-    sgx_vertex_queue(s, cached, textures, g_steal_pointer(&texels), draw,
-                     g_steal_pointer(&positions));
+    s->ta_clip_count = s->ta_index_count;
+    {
+        const uint64_t key = sgx_vertex_output_key(s, cached, textures);
+        const SgxVertexOutput *reused = sgx_vertex_output_find(s, key, s->ta_vertex_count);
+
+        if (reused) {
+            sgx_vertex_store(s, s->ta_scene, draw, reused, s->ta_vertex_remap,
+                             s->ta_index_count, true);
+            return true;
+        }
+        sgx_vertex_queue(s, cached, textures, g_steal_pointer(&texels), draw,
+                         g_steal_pointer(&positions), key);
+    }
     if (s->vertex_job_bytes >= SGX_VERTEX_BATCH_BYTES) {
-        return sgx_vertex_flush(s);
+        return sgx_vertex_submit(s);
     }
     return true;
 }
@@ -1138,12 +1391,11 @@ void sgx_ta_tick(Psp2Sgx *s)
     const char *failure = NULL;
     uint32_t head = 0, info = 0;
 
-    if (s->ta_status != 1) {
+    if (s->ta_status != 1 || !sgx_ta_claim_scene(s)) {
         return;
     }
     s->ta_executing = true;
     s->ta_failed = false;
-    EVENTLOG(s, "TA tick pc=%08x", s->ta_pc);
     for (unsigned n = 0; n < 256; n++) {
         sgx_yield(s);
         if (!sgx_vread(s, s->ta_pc, 4, &head, "TA stream")) {
@@ -1174,8 +1426,19 @@ void sgx_ta_tick(Psp2Sgx *s)
             continue;
         }
         if ((head >> 30) == 3) {
-            /* The scene is complete, so this is where its draws run together. */
-            if (!sgx_vertex_flush(s)) {
+            /*
+             * The scene is complete, so this is where its draws run together. The
+             * terminate is read again on every tick until they have run.
+             */
+            if (s->vertex_jobs && s->vertex_jobs->len && !sgx_vertex_submit(s)) {
+                failure = "vertex batch";
+                break;
+            }
+            if (!sgx_vertex_ready(s)) {
+                sgx_schedule(s);
+                goto done;
+            }
+            if (!sgx_vertex_finish(s)) {
                 failure = "vertex batch";
                 break;
             }
@@ -1192,8 +1455,6 @@ void sgx_ta_tick(Psp2Sgx *s)
                  * context until downstream work releases it. Deliver the real
                  * TA-finished input through the firmware's event PDS program. */
                 s->ta_status = 5;
-                EVENTLOG(s, "TA finished vertices=%u draws=%u", s->ta_clip_count,
-                         s->scene[s->ta_scene].draw_count);
                 s->regs[SGX_EVENT_STATUS / 4] |= 0x2000;
                 s->regs[(0x4000 + SGX_EVENT_STATUS) / 4] |= 0x2000;
                 sgx_queue_pds(s, s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_EXEC) / 4] & ~15u,
@@ -1499,27 +1760,64 @@ static uint16_t sgx_half_unit(float value)
  * Guest U8 pixels to the renderer's RGBA16F ones, or back, with sRGB red, green and
  * blue under gamma. Alpha is linear either way.
  */
+static uint16_t sgx_u8_to_half(uint8_t byte, bool colour)
+{
+    float c = byte / 255.0f;
+
+    if (colour) {
+        c = c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
+    }
+    return sgx_half_unit(c);
+}
+
+static uint8_t sgx_half_to_u8(uint16_t h, bool colour)
+{
+    float c = sgx_half_value(h);
+
+    c = isnan(c) ? 0 : MIN(MAX(c, 0.0f), 1.0f);
+    if (colour) {
+        c = c <= 0.0031308f ? c * 12.92f : 1.055f * powf(c, 1 / 2.4f) - 0.055f;
+    }
+    return lrintf(c * 255);
+}
+
+/*
+ * Both directions for every input, linear and sRGB: the conversion ran per channel
+ * on every such render and was most of the SGX worker's time in a game.
+ */
+static struct {
+    uint16_t to_half[2][256];
+    uint8_t to_u8[2][65536];
+} *sgx_u8_tables;
+
+static gpointer sgx_u8_tables_build(gpointer unused)
+{
+    typeof(sgx_u8_tables) t = g_new(typeof(*sgx_u8_tables), 1);
+
+    for (unsigned colour = 0; colour < 2; colour++) {
+        for (unsigned n = 0; n < 256; n++) {
+            t->to_half[colour][n] = sgx_u8_to_half(n, colour);
+        }
+        for (unsigned n = 0; n < 65536; n++) {
+            t->to_u8[colour][n] = sgx_half_to_u8(n, colour);
+        }
+    }
+    return t;
+}
+
 static void sgx_frame_u8(uint8_t *packed, uint8_t *half, unsigned pixels, bool to_half,
                          bool gamma)
 {
+    static GOnce once = G_ONCE_INIT;
+
+    sgx_u8_tables = g_once(&once, sgx_u8_tables_build, NULL);
     for (unsigned n = 0; n < pixels * 4; n++) {
-        const bool colour = gamma && n % 4 != 3;
+        const unsigned colour = gamma && n % 4 != 3;
 
         if (to_half) {
-            float c = packed[n] / 255.0f;
-
-            if (colour) {
-                c = c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
-            }
-            stw_le_p(half + n * 2, sgx_half_unit(c));
+            stw_le_p(half + n * 2, sgx_u8_tables->to_half[colour][packed[n]]);
         } else {
-            float c = sgx_half_value(lduw_le_p(half + n * 2));
-
-            c = isnan(c) ? 0 : MIN(MAX(c, 0.0f), 1.0f);
-            if (colour) {
-                c = c <= 0.0031308f ? c * 12.92f : 1.055f * powf(c, 1 / 2.4f) - 0.055f;
-            }
-            packed[n] = lrintf(c * 255);
+            packed[n] = sgx_u8_tables->to_u8[colour][lduw_le_p(half + n * 2)];
         }
     }
 }
@@ -1593,15 +1891,13 @@ static void sgx_frame_swizzle(uint8_t *data, unsigned pixels, uint32_t format)
     if (format != SGX_PBE_F16F16F16F16_RGBA) {
         return;
     }
+    /* The four halves of each pixel in reverse order. */
     for (unsigned n = 0; n < pixels; n++) {
-        uint8_t *p = data + n * 8;
+        uint64_t v = ldq_le_p(data + n * 8);
 
-        for (unsigned k = 0; k < 2; k++) {
-            uint16_t low = lduw_le_p(p + k * 2), high = lduw_le_p(p + 6 - k * 2);
-
-            stw_le_p(p + k * 2, high);
-            stw_le_p(p + 6 - k * 2, low);
-        }
+        v = (v >> 48) | (v << 48) | ((v >> 16) & 0xffff0000ull) |
+            ((v << 16) & 0xffff00000000ull);
+        stq_le_p(data + n * 8, v);
     }
 }
 
@@ -2020,6 +2316,7 @@ void sgx_isp_tick(Psp2Sgx *s)
 
     memcpy(pass.packet, packet, sizeof(pass.packet));
     /* Paired with "render finished": between them the render is on the host GPU. */
+    sgx_texture_memo_clear(s);
     if (!sgx_isp_render(s, host, &ta, sgx_tile_pass_progress, &pass, &err)) {
         failure = "host raster frame";
         goto done;
@@ -2168,19 +2465,6 @@ void sgx_isp_tick(Psp2Sgx *s)
     if (!failure && sgx_scene_reclaim(s, retained, &failure)) {
         /* Memory-free and pixel-end-render are now results of completed work.
          * The firmware's event handler performs its own fence/host notification. */
-        EVENTLOG(s, "render finished");
-        EVENTLOG(s, "counters ta_state=%" PRIu64 " pds_fetch=%" PRIu64
-                 " vertex_lookup=%" PRIu64 " vertex_decode=%" PRIu64
-                 " vertex_simple=%" PRIu64 " vertex_complex=%" PRIu64
-                 " branching=%" PRIu64 " loading=%" PRIu64 " sampling=%" PRIu64
-                 " device=%" PRIu64 " batches=%" PRIu64 " batched=%" PRIu64
-                 " checked=%" PRIu64,
-                 sgx_pds_state_calls, sgx_pds_state_fetches,
-                 sgx_vertex_lookups, sgx_vertex_decodes,
-                 sgx_vertex_simple, sgx_vertex_complex,
-                 sgx_vertex_branching, sgx_vertex_loading, sgx_vertex_sampling,
-                 sgx_vertex_device, sgx_vertex_batches, sgx_vertex_batched,
-                 sgx_vertex_checked);
         s->regs[SGX_EVENT_STATUS / 4] |= 0x40001;
         s->regs[(0x4000 + SGX_EVENT_STATUS) / 4] |= 0x40001;
         sgx_queue_pds(s, s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_EXEC) / 4] & ~15u,

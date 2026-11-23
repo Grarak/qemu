@@ -39,7 +39,9 @@ typedef struct Psp2SgxTexture {
     bool mip_linear;                /* blend the nearest two levels instead of taking one */
     uint8_t dadjust;                /* level of detail bias in eighths from -3.875, 0 at 31 */
     bool cube;                      /* six faces, +X to -Z, each with its levels */
-    const uint8_t *texels;          /* each level's rows in turn, top level first */
+    const uint8_t *texels;          /* each level's rows in turn, top level first;
+                                     * NULL when psp2_sgx_vulkan_resident() */
+    uint64_t hash;                  /* of the source; nonzero: taken instead of hashing texels */
 } Psp2SgxTexture;
 
 typedef struct Psp2SgxDraw {
@@ -93,6 +95,13 @@ typedef struct Psp2SgxVertexJob {
     size_t words;
     SgxVertexParameters parameters;
     const uint32_t *primary, *secondary;
+    /*
+     * primary holds words [primary_first, primary_first + primary_words) of each
+     * vertex's SGX_USSE_REGISTERS, one vertex after another: the span the program
+     * reads. The device buffer keeps the full stride; the words outside it are
+     * never read.
+     */
+    unsigned primary_first, primary_words;
     const SgxVertexTexture *textures;   /* SGX_VERTEX_TEXTURES of them */
     unsigned count;
     SgxVertexOutput *out;
@@ -106,11 +115,27 @@ typedef struct Psp2SgxVertexJob {
  */
 bool psp2_sgx_vulkan_vertex_batch(Psp2SgxVulkan *vk, const Psp2SgxVertexJob *jobs,
                                   unsigned count, Error **errp);
+/*
+ * The same in two halves: submit returns once the batch is queued, and finish
+ * waits for it and writes each job's out. One batch is in flight at a time; the
+ * jobs' out arrays must live until the finish.
+ */
+bool psp2_sgx_vulkan_vertex_submit(Psp2SgxVulkan *vk, const Psp2SgxVertexJob *jobs,
+                                   unsigned count, Error **errp);
+bool psp2_sgx_vulkan_vertex_finish(Psp2SgxVulkan *vk, Error **errp);
+/* Whether a finish would return without waiting. */
+bool psp2_sgx_vulkan_vertex_ready(Psp2SgxVulkan *vk);
 
 bool psp2_sgx_vulkan_begin(Psp2SgxVulkan *vk, const uint8_t *pixels, unsigned width,
                            unsigned height, Psp2SgxTargetFormat format, float depth,
                            unsigned samples, Error **errp);
 bool psp2_sgx_vulkan_draw(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Error **errp);
+/*
+ * Whether an image of the texture's hash and shape is resident, so a draw of the
+ * open frame may pass it with no texels. Images are evicted only by a later
+ * frame's begin.
+ */
+bool psp2_sgx_vulkan_resident(Psp2SgxVulkan *vk, const Psp2SgxTexture *texture);
 /*
  * Ask the open frame's end to also store its depth and stencil, as I24ZI8S
  * words of the frame's size (a single-sampled frame only; a multisampled one
