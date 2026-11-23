@@ -105,6 +105,14 @@ typedef struct SgxThread {
     uint32_t o[SGX_NREG];
     uint32_t pa[SGX_NREG];
     uint32_t fpi[16];           /* FPINTERNAL i0..i3, four float lanes each */
+    /*
+     * The last SMLSI: per-iteration increments or
+     * swizzles of the destination and sources 0 to 2, in that order. Until one runs,
+     * every operand steps by one.
+     */
+    bool moe_set;
+    int8_t moe_inc[4];
+    uint8_t moe_useswiz;        /* bit n: operand n takes its byte as four 2-bit offsets */
 } SgxThread;
 
 /*
@@ -143,8 +151,8 @@ typedef struct SgxScene {
     uint32_t draw_capacity, word_capacity;
 } SgxScene;
 
-#define SGX_PIXEL_ITERATORS 4
-#define SGX_PIXEL_TEXTURES 3    /* at most SGX_FRAGMENT_TEXTURES, checked in the raster */
+#define SGX_PIXEL_ITERATORS 16
+#define SGX_PIXEL_TEXTURES 16   /* at most SGX_FRAGMENT_TEXTURES, checked in the raster */
 
 typedef struct SgxPixelInputs {
     /* Each DOUTT's texture state words and its FCONV, in the order the PDS issues them. */

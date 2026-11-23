@@ -136,8 +136,90 @@ static bool sgx_get(Psp2Sgx *s, SgxThread *t, unsigned bank, unsigned num, uint3
     return false;
 }
 
+/* Operand n's offset (destination, sources 0 to 2) in iteration k of a repeat. */
+static int sgx_moe_offset(const SgxThread *t, unsigned n, unsigned k)
+{
+    if (!t->moe_set) {
+        return k;
+    }
+    if (t->moe_useswiz & (1u << n)) {
+        return ((uint8_t)t->moe_inc[n] >> (2 * k)) & 3;
+    }
+    return k * t->moe_inc[n];
+}
+
+static bool sgx_vector_once(Psp2Sgx *s, SgxThread *t, uint64_t insn, const uint8_t *offsets);
+
+/*
+ * A repeated VPCK (RCOUNT, 15..12, repeats less one) runs as that many
+ * single packs, each with its destination (lo 27..21), source 1 (lo 13..8) and source 2
+ * (lo 6..1) fields moved by the SMLSI's increment or swizzle for the iteration, in
+ * the field's own units. The Settings vertex program's swizzled move counts its
+ * offsets so (see vec_decode_move()). A game's final pass's pixel secondary task
+ * packs three F16 vectors into bytes this way under DINC -2 and an S1 swizzle of
+ * 0, 1, 3. The units of a byte destination's increment are inferred, not verified.
+ */
+static bool sgx_vector_repeat(Psp2Sgx *s, SgxThread *t, uint64_t insn)
+{
+    const uint32_t hi = insn >> 32, lo = insn;
+    const unsigned repeats = F(hi, 15, 12) + 1;
+
+    for (unsigned k = 0; k < repeats; k++) {
+        const unsigned dest = (F(lo, 27, 21) + sgx_moe_offset(t, 0, k)) & 127;
+        const unsigned src1 = (F(lo, 13, 8) + sgx_moe_offset(t, 2, k)) & 63;
+        const unsigned src2 = (F(lo, 6, 1) + sgx_moe_offset(t, 3, k)) & 63;
+        const uint32_t once_lo = (lo & ~(0x7fu << 21 | 0x3fu << 8 | 0x3fu << 1)) |
+                                 dest << 21 | src1 << 8 | src2 << 1;
+        const uint32_t once_hi = hi & ~(0xfu << 12);
+
+        if (!sgx_vector_once(s, t, (uint64_t)once_hi << 32 | once_lo, NULL)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * A repeated VMOV (RCNT, hi 13..12) moves its source by source 1's SMLSI increment or
+ * swizzle each iteration, the offsets vec_decode_move() takes: libpaf's vertex program
+ * runs fa10000201010e01 then 3880252183080080, which Sony lists as moves from sa4, sa5
+ * and sa2 into o4, o6 and o8 (the LiveArea's launch transition, base colour and UV).
+ * The destination steps by one; another destination step is not modelled.
+ */
+static bool sgx_vector_move(Psp2Sgx *s, SgxThread *t, uint64_t insn)
+{
+    const unsigned repeats = F(insn >> 32, 13, 12) + 1;
+    uint8_t offsets[SGX_VEC_OPS] = { 0 };
+
+    for (unsigned k = 0; k < repeats; k++) {
+        const int offset = sgx_moe_offset(t, 2, k);
+
+        if (sgx_moe_offset(t, 0, k) != (int)k) {
+            return sgx_stop(s, t, "repeated VMOV under an SMLSI destination step", insn);
+        }
+        if (offset < 0 || offset > 63) {
+            return sgx_stop(s, t, "repeated VMOV under an SMLSI source step", insn);
+        }
+        offsets[k] = offset;
+    }
+    return sgx_vector_once(s, t, insn, offsets);
+}
+
 /* Vector instructions, decoded and evaluated by psp2-sgx-shader.c. */
 static bool sgx_vector(Psp2Sgx *s, SgxThread *t, uint64_t insn)
+{
+    /* VPCK with a repeat count; other repeated vector forms fail in the decoder. */
+    if ((insn >> 59) == 0x08 && F(insn >> 32, 15, 12) && F(insn >> 32, 11, 9) != 0) {
+        return sgx_vector_repeat(s, t, insn);
+    }
+    if ((insn >> 59) == 0x07 && F(insn >> 32, 13, 12) && !F(insn >> 32, 15, 14) &&
+        t->moe_set) {
+        return sgx_vector_move(s, t, insn);
+    }
+    return sgx_vector_once(s, t, insn, NULL);
+}
+
+static bool sgx_vector_once(Psp2Sgx *s, SgxThread *t, uint64_t insn, const uint8_t *offsets)
 {
     SgxVecRegisters regs = {
         .bank = { t->r, t->o, t->pa, s->ta_executing ? s->ta_sa : s->sa },
@@ -822,7 +904,21 @@ static bool sgx_special(Psp2Sgx *s, SgxThread *t, uint64_t i, uint32_t here)
         return true;
     }
     if (cat == 1) {
-        return true;                    /* MOE control: affects repeats only, none are used */
+        /*
+         * MOE control only changes repeated instructions. SMLSI is kept for the ones
+         * modelled (sgx_vector()); the others are ignored as before.
+         */
+        if (sub == 2 && !F(hi, 19, 19)) {
+            t->moe_set = true;
+            t->moe_inc[0] = lo >> 24;           /* DINC */
+            t->moe_inc[1] = lo >> 16;           /* S0INC */
+            t->moe_inc[2] = lo >> 8;            /* S1INC */
+            t->moe_inc[3] = lo;                 /* S2INC */
+            /* DUSESWIZ is bit 3, S0 bit 2, S1 bit 1, S2 bit 0. */
+            t->moe_useswiz = (F(hi, 3, 3) << 0) | (F(hi, 2, 2) << 1) | (F(hi, 1, 1) << 2) |
+                             (F(hi, 0, 0) << 3);
+        }
+        return true;
     }
     if (cat != 2) {
         return sgx_stop(s, t, "visibility test operation", i);

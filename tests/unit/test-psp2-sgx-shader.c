@@ -429,6 +429,45 @@ static void test_vertex_colour_program(void)
     sgx_vertex_free(&program);
 }
 
+/*
+ * A game's fragment programs pack F16 values into normalised signed and
+ * offset bytes: pack.s8.f16.scl pa1.xy, pa2.xy (40810a4ea0250100) and the
+ * same instruction with destination format O8.
+ */
+static void test_vec_pack_norm8(void)
+{
+    static const struct {
+        uint64_t insn;
+        uint32_t expect;
+    } packs[] = {
+        /* 0.5 -> round(63.5) = 64, -1 -> -127; bytes 2 and 3 kept. */
+        { 0x40810a4ea0250100, 0xaabb8140 },
+        /* O8: (0.5 + 1) * 127.5 = 191.25 -> 191, -1 -> 0. */
+        { 0x40810a8ea0250100, 0xaabb00bf },
+    };
+
+    for (size_t n = 0; n < ARRAY_SIZE(packs); n++) {
+        uint32_t temp[124] = { 0 }, output[SGX_USSE_REGISTERS] = { 0 };
+        uint32_t primary[SGX_USSE_REGISTERS] = { 0 }, secondary[SGX_USSE_REGISTERS] = { 0 };
+        uint32_t internal[16] = { 0 };
+        SgxVecRegisters regs = {
+            .bank = { temp, output, primary, secondary },
+            .words = { ARRAY_SIZE(temp), SGX_USSE_REGISTERS, SGX_USSE_REGISTERS,
+                       SGX_USSE_REGISTERS },
+            .internal = internal,
+        };
+        SgxVecInsn vec[SGX_VEC_OPS];
+
+        primary[1] = 0xaabbccdd;
+        primary[2] = 0xbc003800;        /* F16 0.5, then -1.0 */
+        g_assert_cmpuint(sgx_vec_decode(packs[n].insn, vec, &error_abort), ==, 1);
+        g_assert_cmpuint(vec->dest.norm8, ==, n ? SGX_VEC_NORM8_O8 : SGX_VEC_NORM8_S8);
+        g_assert_cmpuint(vec->mask, ==, 3);
+        g_assert_true(sgx_vec_execute(vec, 1, &regs, &error_abort));
+        g_assert_cmphex(primary[1], ==, packs[n].expect);
+    }
+}
+
 static void test_vec_unpack_u8_unscaled(void)
 {
     uint32_t temp[124] = { 0 }, output[SGX_USSE_REGISTERS] = { 0 };
@@ -761,6 +800,52 @@ static void test_vertex_branches(void)
     vertex(code, 0, &out[0], "unreachable");
 }
 
+/*
+ * A predicated move, as a game's culling vertex program writes its results
+ * under !p0 after a VTST:
+ *     mov.f32 o0.xy, {1, 1}
+ *     mov.f32 r2.xy, pa0.xy
+ *     cmp.ge.f32 p0, r2.y, {0}
+ *     (!)p0 mov.f32 o0.xy, {2, 4}
+ *     emitvtx
+ */
+static void test_vertex_predicated_move(void)
+{
+    static const float y[] = { -1.0f, 3.0f };
+    uint64_t body[] = {
+        0x38820521430000c0, 0x3880052083040000, 0x48c9c91110038080, 0x3982052143000100,
+        0xfb275000a0200000,
+    };
+    uint64_t code[SGX_USSE_WINDOW], prefix[ARRAY_SIZE(vertex_prefix)];
+    uint32_t secondary[SGX_USSE_REGISTERS] = { 0 };
+    uint32_t primary[ARRAY_SIZE(y) * SGX_USSE_REGISTERS] = { 0 };
+    SgxVertexOutput out[ARRAY_SIZE(y)];
+    SgxVertexProgram program;
+
+    memcpy(prefix, vertex_prefix, sizeof(prefix));
+    prefix[0] |= UINT64_C(1) << 45;
+    for (size_t n = 0; n < ARRAY_SIZE(y); n++) {
+        primary[n * SGX_USSE_REGISTERS] = float_bits(0.5f);
+        primary[n * SGX_USSE_REGISTERS + 1] = float_bits(y[n]);
+    }
+    for (unsigned negate = 0; negate < 2; negate++) {
+        /* EPRED p0 is 1, !p0 is 5. */
+        body[3] = (body[3] & ~(UINT64_C(7) << 56)) | ((uint64_t)(negate ? 5 : 1) << 56);
+        window(code, prefix, ARRAY_SIZE(prefix), body, ARRAY_SIZE(body), NULL, 0);
+        g_assert_true(sgx_vertex_decode(code, 0, &program, &error_abort));
+        g_assert_true(sgx_vertex_run(&program, secondary, primary, NULL, NULL, ARRAY_SIZE(y),
+                                     out, &error_abort));
+        sgx_vertex_free(&program);
+        /* p0 holds for y >= 0: the second vertex moves unless negated. */
+        g_assert_cmpfloat(out[0].position[0], ==, negate ? 2.0f : 1.0f);
+        g_assert_cmpfloat(out[1].position[0], ==, negate ? 1.0f : 2.0f);
+    }
+    /* Written only under the predicate, o0 is not initialized on every path. */
+    body[0] = 0xf800094000000000;
+    window(code, prefix, ARRAY_SIZE(prefix), body, ARRAY_SIZE(body), NULL, 0);
+    vertex(code, 0, &out[0], "position is initialized");
+}
+
 static bool vertex_memory_read(void *opaque, uint32_t address, uint32_t *word)
 {
     const uint32_t *words = opaque;
@@ -874,7 +959,6 @@ static void test_vertex_instanced_f16(void)
     } rejects[] = {
         /* Without r1, the F16 dot reads the z/w halves of an unwritten word. */
         { 4, 0xf800094000000000, "vector reads uninitialized temporary word 1" },
-        { 9, 0x20a4340100780880, "DVEC3 F16 vector result into lane w not modelled" },
     };
     uint32_t secondary[SGX_USSE_REGISTERS] = { 0 }, primary[SGX_USSE_REGISTERS] = { 0 };
     uint64_t code[SGX_USSE_WINDOW], variant[ARRAY_SIZE(body)];
@@ -895,6 +979,23 @@ static void test_vertex_instanced_f16(void)
     g_assert_cmpfloat(out.position[0], ==, 0.5f);
     g_assert_cmpfloat(out.position[1], ==, 0.25f);
     /* r0.xyzw * rsq(4): F16 0.5 in each lane of o6 and o7. */
+    memcpy(&bits, &out.varying[2], sizeof(bits));
+    g_assert_cmphex(bits, ==, 0x38003800);
+    memcpy(&bits, &out.varying[3], sizeof(bits));
+    g_assert_cmphex(bits, ==, 0x38003800);
+    sgx_vertex_free(&program);
+
+    /*
+     * The DVEC3 form writes all four F16 channels of o6 and o7 too
+     * with lane w computed like the others.
+     */
+    memcpy(variant, body, sizeof(body));
+    variant[9] = 0x20a4340100780880;
+    window(code, vertex_prefix, ARRAY_SIZE(vertex_prefix), variant, ARRAY_SIZE(variant),
+           NULL, 0);
+    g_assert_true(sgx_vertex_decode(code, 0, &program, &error_abort));
+    g_assert_true(sgx_vertex_run(&program, secondary, primary, NULL, NULL, 1, &out,
+                                 &error_abort));
     memcpy(&bits, &out.varying[2], sizeof(bits));
     g_assert_cmphex(bits, ==, 0x38003800);
     memcpy(&bits, &out.varying[3], sizeof(bits));
@@ -1108,6 +1209,17 @@ static void test_fragment_end_and_blend(void)
              UINT64_C(0x38800422c5000000), UINT64_C(0x40a00a3ea01d8000),
              UINT64_C(0x9184b80190000000));
     g_assert_cmpuint(program.blend.write_mask, ==, 7);
+    g_array_unref(program.spirv);
+
+    /*
+     * A colour mask, SOPWM MAX(pa0, pa0) into o0 (a game's blur,
+     * 90b41601a0000000): the packed colour unblended into the masked bytes.
+     */
+    FRAGMENT(&no_issues, &program, NULL, UINT64_C(0xfa44070000000000),
+             UINT64_C(0x38800422c5000000), UINT64_C(0x40a00a3ea01d8000),
+             UINT64_C(0x90b41601a0000000));
+    g_assert_false(program.blend.enable);
+    g_assert_cmpuint(program.blend.write_mask, ==, 2);
     g_array_unref(program.spirv);
 
     /* A move from SA2/SA3. */
@@ -1390,7 +1502,7 @@ static void test_fragment_paf_glow(void)
     g_assert_false(program.blend.enable);
     g_array_unref(program.spirv);
     /* Only the scaled form is modelled: without the flag the bytes are not normalised. */
-    FRAGMENT(&f16_sample, &program, "vector pack format 5 to 0", words[0], words[1],
+    FRAGMENT(&f16_sample, &program, "unscaled pack to 8-bit integers", words[0], words[1],
              words[2] & ~(UINT64_C(1) << 18));
     /*
      * The first layer over o2, which holds no colour, and the same layer with its
@@ -1465,12 +1577,22 @@ static void test_fragment_paf_blur(void)
         .issue = { { .texture_words = 4 },
                    { .use_set = 1, .use_lanes = 1, .use_f16 = true, .use_linear = true } },
     };
+    /* The sample from a set the vertex program does not write, projected: taken at (0, 0). */
+    static const SgxFragmentInterface blur_absent = {
+        .issues = 2,
+        .issue = { { .texture_words = 4, .texture_set = 2, .texture_project = true,
+                     .texture_zero = true },
+                   { .use_lanes = 2, .use_f16 = true } },
+    };
     uint64_t code[SGX_USSE_WINDOW] = { 0 };
     SgxFragmentProgram program;
     Error *err = NULL;
 
     memcpy(code, words, sizeof(words));
     code[ARRAY_SIZE(words)] = 0xe04f6b8cdeadc0de;
+    g_assert_true(sgx_fragment_compile(code, 0, &blur_absent, &program, &error_abort));
+    g_assert_cmpint(program.texture_state[0], ==, 6);
+    g_array_unref(program.spirv);
     g_assert_true(sgx_fragment_compile(code, 0, &blur, &program, &error_abort));
     g_assert_cmpuint(program.instructions, ==, ARRAY_SIZE(words));
     /* The issued texture is texture 0; the dependent reads follow in read order. */
@@ -1552,6 +1674,79 @@ static void test_fragment_two_phases(void)
     code[0] = UINT64_C(0xfa44280000000003);
     g_assert_false(sgx_fragment_compile(code, 0, &no_issues, &program, &err));
     g_assert_nonnull(strstr(error_get_pretty(err), "not modelled"));
+    error_free(err);
+}
+
+static void test_fragment_punch_through(void)
+{
+    /*
+     * A game's punch-through pass (draw 73 of the first level): a first phase
+     * that tests the F16 alpha against its reference and discards the pixel through
+     * ATST8, then a successor phase the PHAS holds until that feedback (WAITCOND_PT)
+     * and which writes the colour.
+     */
+    static const SgxFragmentInterface punch = {
+        .issues = 1,
+        .issue = { { .use_lanes = 4, .use_f16 = true, .texture_words = 2 } },
+    };
+    /* PA0..PA11: two F32 iterators and an F32 sample, so that pa8 is defined. */
+    static const SgxFragmentInterface punch_wide = {
+        .issues = 2,
+        .issue = { { .use_lanes = 4, .texture_words = 4 }, { .use_set = 1, .use_lanes = 4 } },
+    };
+    uint64_t code[SGX_USSE_WINDOW] = { 0 };
+    SgxFragmentProgram program;
+    Error *err = NULL;
+    bool kill = false;
+
+    code[0] = UINT64_C(0xfa44010000000004);     /* wait for punch-through feedback */
+    code[1] = UINT64_C(0x48880905b0038081);     /* VTST p1 = pa2.x - sa2.x >= 0 (F16) */
+    code[2] = UINT64_C(0xf9300406f0000081);     /* p1 atst8: killed where p1 fails */
+    code[3] = UINT64_C(0xf804014000000000);     /* nop.end closes the first phase */
+    code[4] = UINT64_C(0xfa44070000000000);     /* the successor */
+    code[5] = UINT64_C(0x38800422c5000000);
+    code[6] = UINT64_C(0x40a40a3da01d8000);
+    g_assert_true(sgx_fragment_compile(code, 0, &punch, &program, &error_abort));
+    for (guint i = 5; i < program.spirv->len; i++) {
+        kill |= g_array_index(program.spirv, uint32_t, i) == (1u << 16 | 252);
+    }
+    g_assert_true(kill);
+    g_array_unref(program.spirv);
+
+    /*
+     * The successor's two-sided test: isubu16 p0 = g16 - sa3 == 0, BFCONTROL
+     * against an SA word, from gl_FrontFacing (BuiltIn 17).
+     */
+    code[5] = UINT64_C(0x488a01817006a803);
+    code[6] = UINT64_C(0x38800422c5000000);
+    code[7] = UINT64_C(0x40a40a3da01d8000);
+    g_assert_true(sgx_fragment_compile(code, 0, &punch, &program, &error_abort));
+    kill = false;
+    for (guint i = 5; i + 3 < program.spirv->len; i++) {
+        kill |= g_array_index(program.spirv, uint32_t, i) == (4u << 16 | 71) &&
+                g_array_index(program.spirv, uint32_t, i + 2) == 11 &&
+                g_array_index(program.spirv, uint32_t, i + 3) == 17;
+    }
+    g_assert_true(kill);
+    g_array_unref(program.spirv);
+
+    /* p1 vtst p1 = pa8.x - sa2.x (draw 201): a second test ANDed under EPRED p1. */
+    code[5] = UINT64_C(0x4a880905b0038201);
+    g_assert_true(sgx_fragment_compile(code, 0, &punch_wide, &program, &error_abort));
+    g_array_unref(program.spirv);
+    code[5] = UINT64_C(0x488a01817006a803);
+
+    /* !p0 vmov r0.x, sp15: a lane written only where the facing test fails. */
+    code[6] = UINT64_C(0x3d820408410003c0);
+    code[7] = UINT64_C(0x38800422c5000000);
+    code[8] = UINT64_C(0x40a40a3da01d8000);
+    g_assert_true(sgx_fragment_compile(code, 0, &punch, &program, &error_abort));
+    g_array_unref(program.spirv);
+
+    /* The discard needs the predicate the test writes. */
+    code[1] = UINT64_C(0xf800094000000000);    /* NOP */
+    g_assert_false(sgx_fragment_compile(code, 0, &punch, &program, &err));
+    g_assert_nonnull(strstr(error_get_pretty(err), "p1 is unwritten"));
     error_free(err);
 }
 
@@ -1976,6 +2171,20 @@ static void test_vector_move_swizzle(void)
     g_assert_cmpuint(vec[2].src[0].number, ==, 8);
     g_assert_true(sgx_moe_decode(0xfa14000001010101, offsets, &swizzle, &error_abort));
     g_assert_false(swizzle);
+    /*
+     * A game's vertex program swizzles by 0, 2, 3 (0x38) and keeps it for the VPCK
+     * after its repeated move: run once, that reads source 1 unmoved. Under the
+     * Settings swizzle, whose first offset is 2, the VPCK is rejected.
+     */
+    g_assert_true(sgx_moe_decode(0xfa10000201013801, offsets, &swizzle, &error_abort));
+    g_assert_cmpuint(offsets[0], ==, 0);
+    g_assert_cmpuint(offsets[1], ==, 2);
+    g_assert_cmpuint(sgx_vec_decode_moe(0x40c00dbcaf998002, offsets, vec, &error_abort), ==, 1);
+    g_assert_true(sgx_moe_decode(0xfa10000201010e01, offsets, &swizzle, &error_abort));
+    g_assert_cmpuint(sgx_vec_decode_moe(0x40c00dbcaf998002, offsets, vec, &err), ==, 0);
+    g_assert_nonnull(strstr(error_get_pretty(err), "SMLSI swizzle offset 2"));
+    error_free(err);
+    err = NULL;
     /* A destination swizzle is a MOE control word, and one not modelled. */
     g_assert_true(sgx_moe_decode(0xfa10000801010101, offsets, &swizzle, &err));
     g_assert_nonnull(err);
@@ -2058,14 +2267,12 @@ static void test_vector_rejects(void)
         /*
          * The lighting pass's dot.f32 i2.x, i0.xyz, i0.xyz +mov.f32 i1.xyz, sa8.xyz
          * with the reserved standard OP2 0, with the dot into i2.xy and with the
-         * move into i2; its rsq.f32 r6.x, i0.x +add.f32 i0.xyz, sa70.xyz, -i1.xyz
-         * as F16, whose scalar result writes r6.xy; its mul.f32 r4.xy, i1.xy,
-         * i1.xy +log.f32 i2.x, i1.---w with SRCCFG 3.
+         * move into i2; its mul.f32 r4.xy, i1.xy, i1.xy +log.f32 i2.x, i1.---w
+         * with SRCCFG 3.
          */
         { 0x20842100efa10084, "reserved dual-issue" },
         { 0x20842100efb50184, "into lanes 0x3" },
         { 0x20842100efd50084, "overlapping" },
-        { 0x24a46410c0d113a3, "scalar result into lanes 0x3" },
         { 0x20843d0c205714fd, "source configuration 3" },
     }, execute[] = {
         /* mov.f32 sa42.x from reserved constant 50 and from constant z. */
@@ -2084,6 +2291,31 @@ static void test_vector_rejects(void)
     /* The move from Taylor-series constant 28 with swizzle yyyy: 1/(6! * 64). */
     vector_run(&regs, 0x38820d0a41540700, 1);
     g_assert_cmphex(words[42], ==, 0x37b60b61);
+
+    /*
+     * An F16 scalar result into the unified store fills its register's two halves:
+     * rsq r6.xy +add i0.xyz from the lighting pass, and a game's mov i-register
+     * +sum-of-squares into a unified-store register.
+     */
+    g_assert_true(sgx_vec_decode(0x24a46410c0d113a3, vec, &error_abort));
+    g_assert_cmpuint(vec[0].op, ==, SGX_VEC_RSQ);
+    g_assert_cmpuint(vec[0].mask, ==, 3);
+    /* A dot product into FPINTERNAL lane y alone. */
+    g_assert_true(sgx_vec_decode(0x20841812a0140502, vec, &error_abort));
+    g_assert_cmpuint(vec[0].op, ==, SGX_VEC_DOT);
+    g_assert_cmpuint(vec[0].dest.bank, ==, SGX_VEC_INTERNAL);
+    g_assert_cmpuint(vec[0].mask, ==, 2);
+    /*
+     * A game's frontend skinning pass: a scalar result through the
+     * unified-store slot into FPINTERNAL, which writes xyz like any result there.
+     */
+    g_assert_true(sgx_vec_decode(0x20807800df8900a2, vec, &error_abort));
+    g_assert_cmpuint(vec[1].dest.bank, ==, SGX_VEC_INTERNAL);
+    g_assert_cmpuint(vec[1].mask, ==, 7);
+    g_assert_true(sgx_vec_decode(0x20a4510290080382, vec, &error_abort));
+    g_assert_cmpuint(vec[1].op, ==, SGX_VEC_DOT);
+    g_assert_cmpuint(vec[1].mask, ==, 3);
+    g_assert_cmpuint(vec[0].op, ==, SGX_VEC_MOV);
 
     for (size_t n = 0; n < ARRAY_SIZE(decode); n++) {
         g_assert_false(sgx_vec_decode(decode[n].insn, vec, &err));
@@ -2469,9 +2701,97 @@ static void test_texture_u8_1rrr(void)
     }
 }
 
+static void test_vec_f16_mask(void)
+{
+    /*
+     * A game's VMAD2 r0 = pa0 * o0 + o0 on F16 lanes with write mask 0xf: an
+     * F16 unified-store destination reads bits 0 (x/y) and 2 (z/w) only, so all
+     * four lanes are written.
+     */
+    SgxVecInsn vec[SGX_VEC_OPS];
+
+    g_assert_cmpuint(sgx_vec_decode(0x048097a4500c0000ull, vec, &error_abort), ==, 1);
+    g_assert_true(vec->dest.f16);
+    g_assert_cmpuint(vec->mask, ==, 15);
+}
+
+static void test_texture_u8_000r(void)
+{
+    /*
+     * A game's 384x192 U8 with swizzle 1 (03e01490/6017f0bf/62e280c0/90000000):
+     * 000R in the ABGR result, the texel in red and nothing else.
+     */
+    static const uint32_t words[4] = { 0x03e01490, 0x6017f0bf, 0x1000, 0x90000000 };
+    SgxTextureLayout layout;
+    g_autofree uint8_t *texels = g_malloc(384 * 192);
+    g_autofree uint8_t *rgba = g_malloc(384 * 192 * 4);
+
+    g_assert_true(sgx_texture_layout(words, &layout, &error_abort));
+    g_assert_cmpuint(layout.format, ==, SGX_TEXTURE_U8_000R);
+    g_assert_false(layout.f16);
+    g_assert_cmpuint(layout.width, ==, 384);
+    g_assert_cmpuint(layout.height, ==, 192);
+    g_assert_cmpuint(layout.index_bytes, ==, 384 * 192);
+    for (unsigned n = 0; n < 384 * 192; n++) {
+        texels[n] = n * 13;
+    }
+    sgx_texture_decode(&layout, texels, NULL, rgba);
+    for (unsigned n = 0; n < 384 * 192; n++) {
+        const uint8_t expected[4] = { texels[n], 0, 0, 0 };
+
+        g_assert_cmpmem(rgba + n * 4, 4, expected, 4);
+    }
+}
+
+/*
+ * A game's frontend culling vertex program (task 00021d60) writes pa4..pa6
+ * under !p0 right before a !p0 br to where it reads them, and the path that
+ * falls through writes them itself: they are written on every path, so the
+ * PDS program need not load them.  The first 72 words of the task.
+ */
+static void test_vertex_predicated_paths(void)
+{
+    static const uint64_t code[] = {
+        0xfa442000000021e4, 0xf800094000000000, 0x48830282a00c0000,
+        0xe9833084a0000000, 0xf920000000000000, 0x40a00b8ea0430002,
+        0x40a00b8ea0010000, 0x3882054242040040, 0x40a00b8ea0810200,
+        0x40a00b86a1430402, 0x40a00b8ea1010400, 0x40a00186a1c70602,
+        0x40a4018ea1850600, 0x0000000000000000, 0xfa44070000000000,
+        0x38800d2183080080, 0x40800d9caf81860e, 0x1881810200d1a23c,
+        0x4889ca9190038180, 0x3d82050243080000, 0x3d820502410c0000,
+        0xfd0000400000001b, 0xf800094000000000, 0x30800a088f800181,
+        0x20807800df8900a2, 0x18e18880df41811c, 0x40c00d9cafc18002,
+        0x18b18b808f012106, 0x00800880ff83d600, 0x18b18b80ef010119,
+        0x18e18b80cf11801b, 0x18e18882c0918057, 0x18818902c0923454,
+        0x18818882c0d23452, 0x08a50b849f04108c, 0x08a44b840f042f3c,
+        0x00a20b807f03c117, 0x18e18b800f91813c, 0x18e18ba02f11813c,
+        0x18e18b80ef918056, 0x18b38bc04f112004, 0x18e189820095813c,
+        0x0880288200cc0f3c, 0x18a18b848f1e8102, 0x18e18b80cf118001,
+        0x18e18b801f01813c, 0x18e1818280918106, 0x0880008220cd0f07,
+        0xf800094000000000, 0x40c00d9caf818002, 0x18a18b848f5d0102,
+        0x40c00d9cafc1840a, 0x18e18b80ef01810a, 0x18b18b80ef05010c,
+        0x18b18b80ef09010e, 0x18818880cf92344f, 0x38c04d00f1fbe594,
+        0x28c1350190762001, 0x08800881010d0f3e, 0x08a40f84cf0400bd,
+        0x18b18f80df050104, 0x18b18f80df090106, 0x18b18181d00d0108,
+        0x18b18181d04ec109, 0xfb275000a0200000, 0x73da2348deadc0de,
+        0xa50c000173da2348, 0x0000000000000000, 0xfa44070000000000,
+        0xf800094000000000, 0x48830282a00c0000, 0xe9833084a0000000,
+    };
+    uint64_t window[SGX_USSE_WINDOW] = { 0 };
+    SgxVertexProgram program;
+
+    memcpy(window, code, sizeof(code));
+    g_assert_true(sgx_vertex_decode(window, 0x21d6, &program, &error_abort));
+    g_assert_cmphex(program.primary[0], ==, 1u << 0 | 1u << 1 | 1u << 4 | 1u << 8 | 1u << 9 |
+                    1u << 12);
+    g_assert_cmpuint(program.primary_reader[4], ==, 8);
+    sgx_vertex_free(&program);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    g_test_add_func("/psp2-sgx/vec/pack-norm8", test_vec_pack_norm8);
     g_test_add_func("/psp2-sgx/vec/unpack-u8-unscaled", test_vec_unpack_u8_unscaled);
     g_test_add_func("/psp2-sgx/vertex/phase-and-emit", test_vertex_phase_and_emit);
     g_test_add_func("/psp2-sgx/vertex/relocated-phase", test_vertex_relocated_phase);
@@ -2487,8 +2807,10 @@ int main(int argc, char **argv)
     g_test_add_func("/psp2-sgx/vertex/paf-ripple", test_vertex_paf_ripple);
     g_test_add_func("/psp2-sgx/vertex/initialsetup-iris", test_vertex_initialsetup_iris);
     g_test_add_func("/psp2-sgx/vertex/branches", test_vertex_branches);
+    g_test_add_func("/psp2-sgx/vertex/predicated-move", test_vertex_predicated_move);
     g_test_add_func("/psp2-sgx/vertex/compile", test_vertex_compile);
     g_test_add_func("/psp2-sgx/vertex/load", test_vertex_load);
+    g_test_add_func("/psp2-sgx/vertex/predicated-paths", test_vertex_predicated_paths);
     g_test_add_func("/psp2-sgx/vertex/instanced-f16", test_vertex_instanced_f16);
     g_test_add_func("/psp2-sgx/vertex/layout", test_vertex_layout);
     g_test_add_func("/psp2-sgx/fragment/end-and-blend", test_fragment_end_and_blend);
@@ -2499,6 +2821,7 @@ int main(int argc, char **argv)
     g_test_add_func("/psp2-sgx/fragment/paf-lighting", test_fragment_paf_lighting);
     g_test_add_func("/psp2-sgx/fragment/paf-blur", test_fragment_paf_blur);
     g_test_add_func("/psp2-sgx/fragment/two-phases", test_fragment_two_phases);
+    g_test_add_func("/psp2-sgx/fragment/punch-through", test_fragment_punch_through);
     g_test_add_func("/psp2-sgx/fragment/initialsetup-iris", test_fragment_initialsetup_iris);
     g_test_add_func("/psp2-sgx/fragment/paf-glow", test_fragment_paf_glow);
     g_test_add_func("/psp2-sgx/vector/paf-secondary", test_vector_paf_secondary);
@@ -2517,6 +2840,9 @@ int main(int argc, char **argv)
     g_test_add_func("/psp2-sgx/texture/f16-rgba", test_texture_f16_rgba);
     g_test_add_func("/psp2-sgx/texture/render-targets", test_texture_render_targets);
     g_test_add_func("/psp2-sgx/texture/mip-chain", test_texture_mip_chain);
+    g_test_add_func("/psp2-sgx/fragment/f32-copy-end", test_fragment_f32_copy_end);
     g_test_add_func("/psp2-sgx/texture/u8-1rrr", test_texture_u8_1rrr);
+    g_test_add_func("/psp2-sgx/texture/u8-000r", test_texture_u8_000r);
+    g_test_add_func("/psp2-sgx/vec/f16-mask", test_vec_f16_mask);
     return g_test_run();
 }

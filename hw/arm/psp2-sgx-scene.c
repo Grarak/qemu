@@ -586,8 +586,10 @@ static bool sgx_host_vertices(Psp2Sgx *s)
         uint32_t unloaded = program->primary[n] & ~s->ta_vertex_pa_loaded[n];
 
         if (unloaded) {
-            error_setg(&err, "vertex program reads PA word %u, which the PDS program "
-                       "does not load", n * 32 + ctz32(unloaded));
+            const unsigned word = n * 32 + ctz32(unloaded);
+
+            error_setg(&err, "vertex program reads PA word %u at +0x%x, which the PDS "
+                       "program does not load", word, program->primary_reader[word] * 8);
             return sgx_host_vertices_failed(s, task, code, err);
         }
     }

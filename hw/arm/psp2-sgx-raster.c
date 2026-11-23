@@ -1,5 +1,6 @@
 /* Bounded native-parameter consumption and host raster submission. */
 #include "qemu/osdep.h"
+#include "qemu/timer.h"
 #include <math.h>
 #include "qapi/error.h"
 #include "qemu/bswap.h"
@@ -257,8 +258,18 @@ static bool raster_interface(const SgxPixelInputs *pixel, const SgxVertexLayout 
         unsigned use = (douti >> 12) & 15;
         const unsigned texture = douti & 15;
         SgxFragmentIssue *issue = &interface->issue[i];
+        /*
+         * USEISSUE POSITION (13) iterates the pixel's own position:
+         * psp2cgc issues WPOS from it (a GXP input 0x0e40d00f, two F32 lanes).
+         * The lanes are modelled as the host fragment's
+         * FragCoord: pixel centres from the top left, depth, 1/w. The x, y and depth
+         * lanes follow from those sources; the fourth is inferred.
+         */
+        const bool position = use == 13;
 
-        if (use == 10 && layout->base >= 0) {
+        if (position) {
+            /* no vertex set behind it */
+        } else if (use == 10 && layout->base >= 0) {
             /* USEISSUE V0, the base colour. */
             use = layout->base_set;
         } else {
@@ -273,6 +284,14 @@ static bool raster_interface(const SgxPixelInputs *pixel, const SgxVertexLayout 
                 use++;
             }
         }
+        /*
+         * A game draws with TEXSIZE 9, UV sets 0 and 1 only, and a DOUTI 0x2ec02100
+         * whose USE iterator reads four F16 lanes of TC2. What the hardware iterates
+         * for a set the vertex program writes no words of is not known; zeros are
+         * issued (psp2-sgx-shader.c), a guess the log flags.
+         */
+        const bool absent = !position && use != 15 && use < SGX_VERTEX_SETS &&
+                            layout_word(layout, use) < 0;
 
         /*
          * No centroid, wrap, per-triangle or point sprite fields. USECOLFLOAT (bit 20)
@@ -291,15 +310,7 @@ static bool raster_interface(const SgxPixelInputs *pixel, const SgxVertexLayout 
             const unsigned lanes = ((douti >> 22) & 3) + 1, format = (douti >> 28) & 3;
 
             if (((douti >> 26) & 3) != 3 || (format != 0 && format != 2) ||
-                use >= SGX_VERTEX_SETS || layout_word(layout, use) < 0 ||
-                /*
-                 * F16 lanes go two to a word, so an iterator over a UVS set is issued as
-                 * USEDIM_4D with ITRSIZE 2 (Settings' DOUTI 0x2ec00900 over a three-lane
-                 * TEXCOORD0). The fourth lane only fills the word: what the hardware puts
-                 * there is unknown, and the host varying's own fourth lane goes in.
-                 */
-                lanes > layout_lanes(layout, use) +
-                        (format == 2 && (layout_lanes(layout, use) & 1)) ||
+                (use >= SGX_VERTEX_SETS && !position) ||
                 pixel->itr_size[i] != (format ? (lanes + 1) / 2 : lanes)) {
                 error_setg(errp, "USE iterator DOUTI %08x with ITRSIZE %u not modelled "
                            "(set %u has %d lanes)", douti, pixel->itr_size[i], use,
@@ -307,11 +318,32 @@ static bool raster_interface(const SgxPixelInputs *pixel, const SgxVertexLayout 
                            (int)layout_lanes(layout, use) : -1);
                 return false;
             }
-            issue->use_set = use;
+            issue->use_set = position ? 0 : use;
+            issue->use_position = position;
             issue->use_lanes = lanes;
             issue->use_f16 = format == 2;
             issue->use_linear = !(douti & (1u << 24));
-            *used |= 1u << use;
+            issue->use_zero = absent;
+            /*
+             * F16 lanes go two to a word, so an iterator over a UVS set is issued as
+             * USEDIM_4D with ITRSIZE 2 (Settings' DOUTI 0x2ec00900 over a three-lane
+             * TEXCOORD0): the fourth lane only fills the word. A game's DOUTI
+             * 0x2e801202 iterates three F16 lanes of a UV set. Lanes past a set's own
+             * take the host varying's, which are zero; what the hardware iterates there
+             * is not known, and any beyond the word-filling one are logged.
+             */
+            if (!absent && !position && lanes > layout_lanes(layout, use) +
+                                   (format == 2 && (layout_lanes(layout, use) & 1))) {
+                qemu_log_mask(LOG_UNIMP, "psp2.sgx: DOUTI %08x iterates %u lanes of a "
+                              "%u-lane set: zeros past it\n", douti, lanes,
+                              layout_lanes(layout, use));
+            }
+            if (absent) {
+                qemu_log_mask(LOG_UNIMP, "psp2.sgx: DOUTI %08x iterates set %u, which the "
+                              "vertex program does not write: zeros issued\n", douti, use);
+            } else if (!position) {
+                *used |= 1u << use;
+            }
         }
         if (texture != 15) {
             /*
@@ -331,10 +363,18 @@ static bool raster_interface(const SgxPixelInputs *pixel, const SgxVertexLayout 
              * lighting pass projects its G-buffer reads so.
              */
             const unsigned projection = (douti >> 8) & 3;
+            /*
+             * A game's DOUTI 0x2e801202 issues a texture from TC2 under TEXSIZE 9,
+             * which has sets 0 and 1 only. As for a USE iterator of an absent set, what
+             * the hardware samples is not known; the model samples at (0, 0), a guess
+             * the log flags.
+             */
+            const bool texture_absent = texture < SGX_VERTEX_SETS &&
+                                        layout_word(layout, texture) < 0;
 
-            if (texture >= SGX_VERTEX_SETS || layout->texcoord[texture] < 0 ||
+            if (texture >= SGX_VERTEX_SETS ||
                 (projection != 1 && projection != 2) ||
-                (projection == 2 && layout_lanes(layout, texture) != 4) ||
+                (!texture_absent && projection == 2 && layout_lanes(layout, texture) != 4) ||
                 unit >= pixel->textures ||
                 (conversion != 2 && conversion != 3) ||
                 pixel->tag_size[i] != words) {
@@ -345,7 +385,14 @@ static bool raster_interface(const SgxPixelInputs *pixel, const SgxVertexLayout 
             issue->texture_set = texture;
             issue->texture_words = words;
             issue->texture_project = projection == 2;
-            *used |= 1u << texture;
+            issue->texture_zero = texture_absent;
+            if (texture_absent) {
+                qemu_log_mask(LOG_UNIMP, "psp2.sgx: DOUTI %08x issues a texture from set "
+                              "%u, which the vertex program does not write: sampled at "
+                              "(0, 0)\n", douti, texture);
+            } else {
+                *used |= 1u << texture;
+            }
         }
     }
     if (textures != pixel->textures) {
@@ -446,10 +493,11 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
 
             qemu_log_mask(LOG_GUEST_ERROR,
                           "psp2.sgx: secondary task draw=%u base=%u pc=%05x "
-                          "words=%08x/%08x/%08x active=%u failed=%u\n",
+                          "words=%08x/%08x/%08x active=%u failed=%u stopped after +%03x "
+                          "(the reason is logged under -d unimp)\n",
                           draw, secondary_task[0] & 15, entry_pc,
                           secondary_task[0], secondary_task[1], secondary_task[2],
-                          t.active, s->ta_failed);
+                          t.active, s->ta_failed, (t.pc - 1 - entry_pc) * 8);
             for (unsigned n = 0; n < 32; n++) {
                 uint32_t lo, hi;
 

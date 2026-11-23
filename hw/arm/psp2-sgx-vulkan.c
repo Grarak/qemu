@@ -850,7 +850,8 @@ static VkPipeline vulkan_pipeline(Psp2SgxVulkan *vk, const Psp2SgxDraw *draw, Er
     words[1] = draw->blend.src_color | draw->blend.dst_color << 5 | draw->blend.color_op << 10 |
                draw->blend.src_alpha << 13 | draw->blend.dst_alpha << 18 |
                draw->blend.alpha_op << 23;
-    words[2] = ((draw->stencil >> 16) & 0xfff) | vk->frame_format << 12;
+    words[2] = ((draw->stencil >> 16) & 0xfff) | vk->frame_format << 12 |
+               draw->textures << 20;
     memcpy(words + 3, draw->fragment, draw->fragment_words * sizeof(uint32_t));
     key = g_bytes_new_take(words, size);
     entry = g_hash_table_lookup(vk->pipelines, key);

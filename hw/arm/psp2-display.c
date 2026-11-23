@@ -92,10 +92,8 @@ static void psp2_dsi_frame(void *opaque)
     timer_mod(d->frame, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + PSP2_DSI_FRAME_NS);
 }
 
-static uint64_t psp2_dsi_read(void *opaque, hwaddr addr, unsigned size)
+static uint64_t psp2_dsi_read_reg(Psp2Dsi *d, hwaddr addr)
 {
-    Psp2Dsi *d = opaque;
-
     switch (addr) {
     case 0x000: return 0;                   /* hardware reads 0 in every state */
     case 0x048: return d->regs[0] ? 1 : 0;  /* streaming; 0 once stopped */

@@ -2457,6 +2457,7 @@ static void psp2_pervasive_write(void *opaque, hwaddr addr, uint64_t value, unsi
         && addr < PSP2_MAILBOX_STATUS + PSP2_MAILBOX_SLOTS * 4) {
         unsigned slot = (addr - PSP2_MAILBOX_STATUS) / 4;
 
+
         /*
          * The reply register is dual ported. Venezia posts a completion into
          * it, which raises INTID 0x50 + slot; the ARM handler reads it back and

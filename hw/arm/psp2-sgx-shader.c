@@ -186,10 +186,12 @@ enum {
     SPV_OP_FORD_GREATER_THAN_EQUAL = 190,
     SPV_OP_SHIFT_RIGHT_LOGICAL = 194,
     SPV_OP_BITWISE_AND = 199,
+    SPV_OP_BIT_FIELD_INSERT = 201,
     SPV_OP_SELECTION_MERGE = 247,
     SPV_OP_LABEL = 248,
     SPV_OP_BRANCH = 249,
     SPV_OP_BRANCH_CONDITIONAL = 250,
+    SPV_OP_KILL = 252,
     SPV_OP_RETURN = 253,
 };
 
@@ -205,6 +207,7 @@ enum {
     SPV_DECORATION_OFFSET = 35,
     SPV_BUILT_IN_POSITION = 0,
     SPV_BUILT_IN_FRAG_COORD = 15,
+    SPV_BUILT_IN_FRONT_FACING = 17,
     SPV_IMAGE_OPERAND_LOD = 2,
     SPV_STORAGE_UNIFORM_CONSTANT = 0,
     SPV_STORAGE_INPUT = 1,
@@ -222,6 +225,7 @@ enum {
     SPV_MODE_LOCAL_SIZE = 17,
     SPV_CAPABILITY_SHADER = 1,
     SPV_DIM_2D = 1,
+    GLSL_ROUND = 1,
     GLSL_FABS = 4,
     GLSL_FLOOR = 8,
     GLSL_EXP2 = 29,
@@ -239,8 +243,8 @@ enum {
 /* Sections in the order of the module's logical layout. */
 enum { SPV_PREAMBLE, SPV_ANNOTATIONS, SPV_GLOBALS, SPV_CODE, SPV_SECTIONS };
 
-/* Entry point interface variables: the vertex stage has up to 9 inputs and 17 outputs. */
-#define SPV_INTERFACE_MAX 32
+/* Entry point interface variables: the vertex stage has up to 11 inputs and 21 outputs. */
+#define SPV_INTERFACE_MAX 48
 
 typedef struct SpvConstant {
     uint32_t type, value, id;
@@ -496,6 +500,42 @@ GArray *sgx_fragment_background(void)
  * reach the stored colour, where they become OpUndef; as a texture coordinate or
  * a blend input they fail.
  */
+/* A zero test and a sign test combined, as vec_condition() evaluates them. */
+static uint32_t spv_condition(SpvModule *m, uint32_t type_bool, uint32_t true_id,
+                              unsigned zero, unsigned sign, bool crcomb_and, uint32_t value)
+{
+    uint32_t zero_pass = 0, sign_pass = 0;
+
+    if (zero) {
+        zero_pass = SPV_OP(m, SPV_OP_FORD_EQUAL, type_bool, value, spv_float(m, 0.0f));
+        if (zero == 2) {
+            zero_pass = SPV_OP(m, SPV_OP_LOGICAL_NOT, type_bool, zero_pass);
+        }
+    }
+    if (sign) {
+        const uint32_t negative =
+            SPV_OP(m, SPV_OP_INOT_EQUAL, type_bool,
+                   SPV_OP(m, SPV_OP_SHIFT_RIGHT_LOGICAL, m->type_uint,
+                          SPV_OP(m, SPV_OP_BITCAST, m->type_uint, value), spv_constant(m, m->type_uint, 31)),
+                   spv_constant(m, m->type_uint, 0));
+
+        sign_pass = sign == 1 ? negative :
+                    SPV_OP(m, SPV_OP_LOGICAL_NOT, type_bool, negative);
+    }
+    /* An absent test passes, so it decides an OR and drops out of an AND. */
+    if (!zero_pass && !sign_pass) {
+        return true_id;
+    }
+    if (!zero_pass || !sign_pass) {
+        if (!crcomb_and) {
+            return true_id;
+        }
+        return zero_pass ? zero_pass : sign_pass;
+    }
+    return SPV_OP(m, crcomb_and ? SPV_OP_LOGICAL_AND : SPV_OP_LOGICAL_OR, type_bool,
+                  zero_pass, sign_pass);
+}
+
 typedef struct FragmentState {
     SpvModule m;
     uint32_t pa[SGX_USSE_REGISTERS], r[SGX_USSE_REGISTERS], o[SGX_USSE_REGISTERS];
@@ -523,6 +563,10 @@ typedef struct FragmentState {
     uint32_t secondary[SGX_FRAGMENT_SECONDARY_WORDS];
     uint32_t sa_block, sa_word, texture[SGX_FRAGMENT_TEXTURES], texture_type, unit[2];
     uint32_t varying[SGX_VERTEX_SETS][2];   /* perspective-correct, then linear */
+    uint32_t predicate[4];      /* p0..p3 as SPIR-V bools, 0 while unwritten */
+    uint32_t type_bool, true_id;
+    uint32_t front_facing;      /* the gl_FrontFacing input, made on first use */
+    uint32_t frag_coord;        /* the FragCoord input, loaded on first use */
 } FragmentState;
 
 static uint32_t frag_word(FragmentState *f, const uint32_t *bank, unsigned index)
@@ -628,6 +672,19 @@ static uint32_t frag_varying(FragmentState *f, unsigned set, bool linear)
         f->varying[set][linear] = SPV_OP(&f->m, SPV_OP_LOAD, f->m.type_vec4, input);
     }
     return f->varying[set][linear];
+}
+
+/* The pixel's FragCoord, which USEISSUE_POSITION issues (psp2-sgx-raster.c). */
+static uint32_t frag_coord(FragmentState *f)
+{
+    if (!f->frag_coord) {
+        uint32_t input = spv_variable(&f->m, SPV_STORAGE_INPUT, f->m.type_vec4);
+
+        SPV_EMIT(&f->m, SPV_ANNOTATIONS, SPV_OP_DECORATE, input, SPV_DECORATION_BUILT_IN,
+                 SPV_BUILT_IN_FRAG_COORD);
+        f->frag_coord = SPV_OP(&f->m, SPV_OP_LOAD, f->m.type_vec4, input);
+    }
+    return f->frag_coord;
 }
 
 static uint32_t frag_sample(FragmentState *f, unsigned binding, uint32_t coordinate)
@@ -818,11 +875,83 @@ static bool frag_vec_read(FragmentState *f, const SgxVecOperand *op, unsigned la
 }
 
 /* Writes the destination lanes from results computed before any of them. */
+/*
+ * A VPCK.scl into normalised bytes: each written lane replaces its byte of the
+ * destination word, as vec_norm8_byte() computes it. Undefined values are
+ * tracked per half word: a half is defined once both its bytes are.
+ */
+static bool frag_vec_write_norm8(FragmentState *f, const SgxVecInsn *vec,
+                                 const uint32_t *result, Error **errp)
+{
+    SpvModule *m = &f->m;
+    const SgxVecOperand *dest = &vec->dest;
+    const unsigned word = dest->number;
+    const bool u8 = dest->norm8 == SGX_VEC_NORM8_U8;
+    uint8_t undefined = 3, *halves, next = 0;
+    uint32_t bits, *words;
+    bool *written;
+
+    if (dest->bank != SGX_VEC_TEMP && dest->bank != SGX_VEC_OUTPUT &&
+        dest->bank != SGX_VEC_PRIMARY) {
+        error_setg(errp, "8-bit pack to bank %u", dest->bank);
+        return false;
+    }
+    if (word >= SGX_USSE_REGISTERS) {
+        error_setg(errp, "8-bit pack beyond unified-store word %u", word);
+        return false;
+    }
+    words = frag_bank(f, dest->bank, &written, &halves);
+    if (written[word] || halves[word]) {
+        bits = words[word];
+        undefined = written[word] ? 0 : halves[word];
+    } else {
+        bits = spv_constant(m, m->type_uint, 0);
+    }
+    for (unsigned lane = 0; lane < 4; lane++) {
+        uint32_t value, byte;
+
+        if (!(vec->mask & (1u << lane)) || !result[lane]) {
+            continue;
+        }
+        value = SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl, GLSL_FCLAMP, result[lane],
+                       spv_float(m, u8 ? 0.0f : -1.0f), spv_float(m, 1.0f));
+        if (dest->norm8 == SGX_VEC_NORM8_O8) {
+            value = SPV_OP(m, SPV_OP_FADD, m->type_float, value, spv_float(m, 1.0f));
+        }
+        value = SPV_OP(m, SPV_OP_FMUL, m->type_float, value,
+                       spv_float(m, u8 ? 255.0f :
+                                    dest->norm8 == SGX_VEC_NORM8_S8 ? 127.0f : 127.5f));
+        value = SPV_OP(m, SPV_OP_EXT_INST, m->type_float, m->glsl, GLSL_ROUND, value);
+        byte = SPV_OP(m, SPV_OP_BITCAST, m->type_uint,
+                      SPV_OP(m, SPV_OP_CONVERT_F_TO_S, m->type_int, value));
+        bits = SPV_OP(m, SPV_OP_BIT_FIELD_INSERT, m->type_uint, bits, byte,
+                      spv_constant(m, m->type_uint, lane * 8),
+                      spv_constant(m, m->type_uint, 8));
+    }
+    for (unsigned half = 0; half < 2; half++) {
+        const unsigned lanes = vec->mask >> (half * 2) & 3;
+        bool bad = false;
+
+        for (unsigned k = 0; k < 2; k++) {
+            bad |= (lanes & (1u << k)) && !result[half * 2 + k];
+        }
+        if (bad || (lanes != 3 && (undefined & (1u << half)))) {
+            next |= 1u << half;
+        }
+    }
+    frag_store(f, dest->bank, word, bits, next);
+    return true;
+}
+
 static bool frag_vec_write(FragmentState *f, const SgxVecInsn *vec, const uint32_t *result,
                            Error **errp)
 {
     SpvModule *m = &f->m;
     const SgxVecOperand *dest = &vec->dest;
+
+    if (dest->norm8) {
+        return frag_vec_write_norm8(f, vec, result, errp);
+    }
 
     for (unsigned lane = 0; lane < 4; lane++) {
         const unsigned word = dest->number + (dest->f16 ? lane / 2 : lane);
@@ -881,14 +1010,55 @@ static bool frag_vec_write(FragmentState *f, const SgxVecInsn *vec, const uint32
     return true;
 }
 
+/*
+ * A predicated operation's lanes keep the destination's previous value where the
+ * predicate fails. An undefined side leaves the other: an unwritten destination
+ * may hold anything, so the new value serves for it.
+ */
+static bool frag_vec_predicate(FragmentState *f, const SgxVecInsn *vec, uint32_t *result,
+                               Error **errp)
+{
+    SpvModule *m = &f->m;
+    SgxVecOperand old = vec->dest;
+    uint32_t pass = f->predicate[vec->predicate];
+
+    old.modifier = 0;
+    for (unsigned lane = 0; lane < 4; lane++) {
+        old.lane[lane] = lane;
+    }
+    if (vec->negate_predicate) {
+        pass = SPV_OP(m, SPV_OP_LOGICAL_NOT, f->type_bool, pass);
+    }
+    for (unsigned lane = 0; lane < 4; lane++) {
+        uint32_t previous;
+
+        if (!(vec->mask & (1u << lane))) {
+            continue;
+        }
+        if (!frag_vec_read(f, &old, lane, &previous, errp)) {
+            return false;
+        }
+        if (!result[lane]) {
+            result[lane] = previous;
+        } else if (previous) {
+            result[lane] = SPV_OP(m, SPV_OP_SELECT, m->type_float, pass, result[lane], previous);
+        }
+    }
+    return true;
+}
+
 /* The written lanes of a decoded vector operation, as sgx_vec_execute() computes them. */
 static bool frag_vec_compute(FragmentState *f, const SgxVecInsn *vec, uint32_t *result,
                              Error **errp)
 {
     SpvModule *m = &f->m;
 
-    if (vec->predicate >= 0) {
-        error_setg(errp, "predicated vector instruction");
+    if (vec->predicate >= 0 && (vec->predicate > 3 || !f->predicate[vec->predicate])) {
+        error_setg(errp, "vector instruction predicated on unwritten p%d", vec->predicate);
+        return false;
+    }
+    if (vec->predicate >= 0 && vec->dest.norm8) {
+        error_setg(errp, "predicated normalised-byte write not modelled");
         return false;
     }
     if (!vec->mask) {
@@ -968,7 +1138,7 @@ static bool frag_vec_compute(FragmentState *f, const SgxVecInsn *vec, uint32_t *
             break;
         }
     }
-    return true;
+    return vec->predicate < 0 || frag_vec_predicate(f, vec, result, errp);
 }
 
 /* Decoded vector operations on SSA values: every operation reads before any writes. */
@@ -992,6 +1162,7 @@ static bool frag_vector(FragmentState *f, const SgxVecInsn *vec, unsigned count,
 
 typedef struct UsseWordCopy {
     uint8_t dest_bank, dest, source_bank, source;
+    bool end;               /* END: the program ends after the copy */
 } UsseWordCopy;
 
 /*
@@ -1007,7 +1178,7 @@ static bool usse_word_copy(uint64_t insn, UsseWordCopy *copy)
     const uint32_t hi = insn >> 32, lo = insn;
 
     if ((insn >> 59) != 0x0a || (hi & 0xc) != 0x8 || ((hi >> 24) & 7) ||
-        ((hi >> 16) & 15) != 1 || (hi & 0xfff0) || (hi & 3) == 3 ||
+        ((hi >> 16) & 11) != 1 || (hi & 0xfff0) || (hi & 3) == 3 ||
         ((lo >> 28) & 3) != 2 || (lo & 0x1fc07f)) {
         return false;
     }
@@ -1015,6 +1186,7 @@ static bool usse_word_copy(uint64_t insn, UsseWordCopy *copy)
     copy->dest = (lo >> 21) & 127;
     copy->source_bank = source_banks[lo >> 30];
     copy->source = (lo >> 7) & 127;
+    copy->end = (hi >> 18) & 1;
     /*
      * The top four temporary numbers alias FPINTERNAL i0..i3, and a copy moves
      * lane x: InitialSetup's 50c10008efc03880 is Sony's "or.u32 i2.x, sa113.x, 0x0".
@@ -1402,6 +1574,18 @@ static bool frag_blend_decode(uint64_t insn, SgxBlend *blend, Error **errp)
         error_setg(errp, "%s without END not modelled", name);
         return false;
     }
+    /*
+     * A colour mask: SOPWM.colormask o0,
+     * MAX(t0.rgba, t0.rgba) with PA0 for both sources (0xa0000000), MAX in both
+     * operations and the mask in WRITEMASK. The source reaches the masked bytes
+     * unblended, and the others keep the target's. A game's blur ends so
+     * (90b41601a0000000, mask 2).
+     */
+    if (wm && (hi & 3) == 1 && lo == 0xa0000000 &&
+        ((hi >> 20) & 3) == 3 && ((hi >> 9) & 3) == 3) {
+        *blend = (SgxBlend){ .write_mask = (hi >> 11) & 15 };
+        return true;
+    }
     /* A D1BANK of OUTPUT. The usual sources are PA0 then o0; reverse
      * subtract swaps them because SGX SOP2 only encodes source 1 minus source 2. */
     swapped = !wm && (lo & 0xffe03fff) == 0x60000000;
@@ -1500,14 +1684,20 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
 
         if ((!issue->use_lanes && !issue->texture_words) ||
             (issue->use_lanes && (issue->use_lanes > 4 ||
-                                  issue->use_set >= SGX_VERTEX_SETS)) ||
+                                  (issue->use_set >= SGX_VERTEX_SETS &&
+                                   !issue->use_position))) ||
             (issue->texture_words && ((issue->texture_words != 2 &&
                                        issue->texture_words != 4) ||
                                       issue->texture_set >= SGX_VERTEX_SETS))) {
             FRAG_FAIL("PDS issue %u not modelled", i);
         }
-        if (issue->use_lanes) {
-            const uint32_t use = frag_varying(f, issue->use_set, issue->use_linear);
+        if (issue->use_lanes && issue->use_zero) {
+            for (unsigned lane = 0; lane < issue->use_lanes; lane += issue->use_f16 ? 2 : 1) {
+                f->pa[words++] = spv_constant(m, m->type_uint, 0);
+            }
+        } else if (issue->use_lanes) {
+            const uint32_t use = issue->use_position ? frag_coord(f) :
+                                 frag_varying(f, issue->use_set, issue->use_linear);
 
             for (unsigned lane = 0; lane < issue->use_lanes; lane += issue->use_f16 ? 2 : 1) {
                 uint32_t word = issue->use_f16 ? frag_pack_half(f, frag_pair(f, use, lane)) :
@@ -1527,9 +1717,16 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
             if (issued >= SGX_FRAGMENT_TEXTURES) {
                 FRAG_FAIL("more than %u PDS texture issues", SGX_FRAGMENT_TEXTURES);
             }
-            uint32_t coordinate = frag_pair(f, frag_varying(f, issue->texture_set, false), 0);
+            uint32_t coordinate;
 
-            if (issue->texture_project) {
+            if (issue->texture_zero) {
+                const uint32_t zero = spv_float(m, 0.0f);
+
+                coordinate = SPV_OP(m, SPV_OP_COMPOSITE_CONSTRUCT, m->type_vec2, zero, zero);
+            } else {
+                coordinate = frag_pair(f, frag_varying(f, issue->texture_set, false), 0);
+            }
+            if (issue->texture_project && !issue->texture_zero) {
                 const uint32_t t = frag_lane(f, frag_varying(f, issue->texture_set, false), 3);
 
                 coordinate = SPV_OP(m, SPV_OP_FDIV, m->type_vec2, coordinate,
@@ -1554,14 +1751,16 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
      * hardware run a phase per sample where it matters; the host raster runs one fragment
      * invocation a pixel, so such a phase is evaluated at pixel rate here, and RATE_SAMPLE
      * is refused rather than approximated. A successor is an absolute instruction index,
-     * so it has to land in the window this entry opened.
+     * so it has to land in the window this entry opened. WAITCOND_PT (1) holds the
+     * successor until the ISP has the first phase's punch-through feedback, which a
+     * fragment's kill already settles here.
      */
     if (usse_phas_imm(code[0]) && code[0] != USSE_PHAS) {
         const unsigned rate = (code[0] >> 43) & 3, wait = (code[0] >> 40) & 7;
         const unsigned temps = ((code[0] >> 32) & 0xff) * 4;
         const uint32_t successor = code[0] & 0xfffff;
 
-        if (rate > 1 || wait || temps || ((code[0] >> 45) & 1) || ((code[0] >> 51) & 1)) {
+        if (rate > 1 || wait > 1 || temps || ((code[0] >> 45) & 1) || ((code[0] >> 51) & 1)) {
             FRAG_FAIL("phase %016" PRIx64 " not modelled", code[0]);
         }
         if (successor <= entry_pc || successor - entry_pc >= SGX_USSE_WINDOW) {
@@ -1583,7 +1782,9 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
         UssePack pck;
 
         count = n + 1;
-        if (insn == USSE_PHAS || insn == USSE_NOP || (!n && phase_end)) {
+        /* A NOP.end that closes the first phase is a NOP with its END cleared. */
+        if (insn == USSE_PHAS || insn == USSE_NOP || insn == (USSE_NOP_END & ~USSE_END) ||
+            (!n && phase_end)) {
             continue;
         }
         if ((insn >> 59) == 1 && ((lo >> 12) & 7) == 1 && ((hi >> 7) & 15) == 3 &&
@@ -1627,7 +1828,12 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
             if (smp.lod_mode) {
                 FRAG_FAIL("SMP2D LOD mode %u not modelled", smp.lod_mode);
             }
-            if (smp.coord.bank != SGX_VEC_TEMP && smp.coord.bank != SGX_VEC_PRIMARY) {
+            /*
+             * r124..r127 alias FPINTERNAL: a game's level samples a cube map at the
+             * direction a vector op left in i0 (e0018880e01f0300, SMP r124, sa6).
+             */
+            if (smp.coord.bank != SGX_VEC_TEMP && smp.coord.bank != SGX_VEC_PRIMARY &&
+                smp.coord.bank != SGX_VEC_INTERNAL) {
                 FRAG_FAIL("SMP2D coordinate bank %u not modelled", smp.coord.bank);
             }
             if (smp.coord.number + !smp.coord.f16 >= SGX_USSE_REGISTERS) {
@@ -1687,6 +1893,23 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
              */
             for (unsigned i = 0; i < ARRAY_SIZE(f->fpi); i++) {
                 f->fpi_lost[i] = f->fpi[i] != 0;
+            }
+            continue;
+        }
+        if ((insn >> 59) == 0x09) {
+            if (!frag_test(f, insn, &local)) {
+                goto unsupported;
+            }
+            continue;
+        }
+        if ((hi >> 27) == 0x1f && ((hi >> 24) & 7) == 1 && ((hi >> 20) & 3) == 3) {
+            if (!frag_visibility_test(f, insn, &local)) {
+                goto unsupported;
+            }
+            /* A second kill has been seen to lock the console's GPU up. */
+            if (kills++) {
+                usse_quirk(code, n, USSE_QUIRK_KILLS,
+                           "kill %u in one program; the console took at most one", kills);
             }
             continue;
         }
@@ -1901,6 +2124,16 @@ bool sgx_fragment_compile(const uint64_t *code, uint32_t entry_pc,
                     goto unsupported;
                 }
                 frag_store(f, copy.dest_bank, copy.dest, bits, undefined);
+                if (copy.end) {
+                    /* The copy leaves the last output word; a float target reads them. */
+                    if (!output_f16 && !output_f32) {
+                        FRAG_FAIL("word copy end into a U8 target not modelled");
+                    }
+                    output = frag_end_float(f, output_f32, &local);
+                    if (!output) {
+                        goto unsupported;
+                    }
+                }
                 continue;
             }
             if (op1 <= 0x08) {
@@ -1963,7 +2196,7 @@ fail:
 #define VEC_SW(a, b, c, d)  { CH_##a, CH_##b, CH_##c, CH_##d }
 #define VEC_UNDEFINED       { VEC_NONE, VEC_NONE, VEC_NONE, VEC_NONE }
 
-enum { PCK_U8 = 0, PCK_F16 = 5, PCK_F32 = 6 };
+enum { PCK_U8 = 0, PCK_S8 = 1, PCK_O8 = 2, PCK_F16 = 5, PCK_F32 = 6 };
 
 static const uint8_t vec_dest_bank[2][4] = {
     { SGX_VEC_TEMP, SGX_VEC_OUTPUT, SGX_VEC_PRIMARY, VEC_NONE },
@@ -2117,17 +2350,19 @@ static const uint8_t *vec_single_swizzle(bool vec4, bool extended, unsigned inde
  * Write mask bits name lanes for FPINTERNAL destinations and for forms with
  * per-lane masks. Otherwise
  * F32 unified-store bits 0 and 1 write x and y and F16 bits 0 and 2 write the
- * x/y and z/w halves. Other unified-store bits are rejected.
+ * x/y and z/w halves. The F16 decode reads bits 0 and 2 only, so bits 1 and 3 do
+ * nothing: a game's VMAD2 048097a4500c0000 writes an F16 temp with mask 0xf.
+ * Other F32 unified-store bits are rejected.
  */
 static bool vec_mask(SgxVecInsn *vec, unsigned mask, bool lanes, Error **errp)
 {
     const SgxVecOperand *dest = &vec->dest;
 
-    if (dest->bank == SGX_VEC_INTERNAL || (dest->f16 && lanes)) {
+    if (dest->bank == SGX_VEC_INTERNAL || (dest->f16 && lanes) || dest->norm8) {
         vec->mask = mask;
     } else if (!dest->f16 && !(mask & 12)) {
         vec->mask = mask;
-    } else if (dest->f16 && !(mask & 10)) {
+    } else if (dest->f16) {
         vec->mask = (mask & 1 ? 3 : 0) | (mask & 4 ? 12 : 0);
     } else {
         error_setg(errp, "vector write mask 0x%x not modelled", mask);
@@ -2446,6 +2681,8 @@ static bool vec_decode_pack(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **e
         source == PCK_F32 ? VEC_BITS(lo, 0, 0) | VEC_BITS(lo, 7, 7) << 1 : VEC_BITS(lo, 1, 0),
         VEC_BITS(lo, 17, 16), VEC_BITS(lo, 15, 14), VEC_BITS(lo, 20, 19),
     };
+    const bool float_source = source == PCK_F16 || source == PCK_F32;
+    const bool byte_dest = dest == PCK_U8 || dest == PCK_S8 || dest == PCK_O8;
     bool split, second = false;
 
     if (!vec_predicate(vec, vec_predicate_generic[VEC_BITS(hi, 26, 24)], errp)) {
@@ -2455,10 +2692,59 @@ static bool vec_decode_pack(uint32_t hi, uint32_t lo, SgxVecInsn *vec, Error **e
         error_setg(errp, "repeated vector instruction not modelled");
         return false;
     }
-    if ((source != PCK_U8 && source != PCK_F16 && source != PCK_F32) ||
-        (dest != PCK_F16 && dest != PCK_F32)) {
+    if (!(source == PCK_U8 && (dest == PCK_F16 || dest == PCK_F32)) &&
+        !(float_source && (dest == PCK_F16 || dest == PCK_F32 || byte_dest))) {
         error_setg(errp, "vector pack format %u to %u not modelled", source, dest);
         return false;
+    }
+    /*
+     * A float source packed into normalised bytes: pack.s8.f16.scl and
+     * pack.o8.f16.scl in a game's fragment programs. Scaled, it is a
+     * whole-vector conversion with a sparse swizzle, as for U8 below; the
+     * unscaled form (two lanes, replicated) is rejected with the other
+     * unscaled packs.
+     */
+    if (float_source && byte_dest) {
+        if (!VEC_BITS(lo, 18, 18)) {
+            error_setg(errp, "unscaled pack to 8-bit integers not modelled");
+            return false;
+        }
+        vec->op = SGX_VEC_MOV;
+        vec->end = VEC_BITS(hi, 18, 18);
+        if (!vec_register(&vec->dest, vec_dest_bank[VEC_BITS(hi, 19, 19)][VEC_BITS(hi, 1, 0)],
+                          VEC_BITS(lo, 27, 21), false, 128, false, errp)) {
+            return false;
+        }
+        if (vec->dest.bank == SGX_VEC_INTERNAL) {
+            error_setg(errp, "8-bit pack into FPINTERNAL not modelled");
+            return false;
+        }
+        /* Mask bits name bytes. */
+        vec->dest.norm8 = dest == PCK_U8 ? SGX_VEC_NORM8_U8 :
+                          dest == PCK_S8 ? SGX_VEC_NORM8_S8 : SGX_VEC_NORM8_O8;
+        if (!vec_mask(vec, VEC_BITS(hi, 5, 2), true, errp) ||
+            !vec_register(&vec->src[0], vec_src_bank[VEC_BITS(hi, 17, 17)][VEC_BITS(lo, 31, 30)],
+                          VEC_BITS(lo, 13, 8), true, 128, source == PCK_F16, errp)) {
+            return false;
+        }
+        split = source == PCK_F32 && vec->src[0].bank != SGX_VEC_INTERNAL;
+        for (unsigned lane = 0; lane < 4; lane++) {
+            second |= split && select[lane] >= 2 && (vec->mask & (1u << lane));
+        }
+        if (second &&
+            !vec_register(&vec->src[1], vec_src_bank[VEC_BITS(hi, 16, 16)][VEC_BITS(lo, 29, 28)],
+                          VEC_BITS(lo, 6, 1), true, 128, false, errp)) {
+            return false;
+        }
+        for (unsigned lane = 0; lane < 4; lane++) {
+            if (split && select[lane] >= 2) {
+                vec->source[lane] = 1;
+                vec->src[1].lane[lane] = select[lane] - 2;
+            } else {
+                vec->src[0].lane[lane] = select[lane];
+            }
+        }
+        return true;
     }
     /*
      * A U8 source is one unified-store word of four bytes under an undoubled
@@ -2672,10 +2958,19 @@ static bool vec_dual_source(uint32_t hi, uint32_t lo, bool vec4, unsigned source
  * Nothing states the order of the two operations. Paired operations appear
  * not to depend on each other, and the lighting pass pairs
  * exp.f32 i2.x, i0.x with mul.f32 pa0.x, i2.x, sa89.x, whose i2.x is the
- * earlier value: both read their sources before either writes. Scalar results
- * into more than lane x, which F16 unified-store scalar results are, DVEC3 F16
- * vector results into lane w and overlapping destinations appear in no program
- * and are rejected.
+ * earlier value: both read their sources before either writes. Other scalar
+ * results into more than lane x and overlapping destinations appear in no
+ * program and are rejected. A DVEC3 F16 vector result into the unified store
+ * writes all four 16-bit channels; lane w is
+ * computed like the others, which is inferred: a vec3 operation has no
+ * documented w. A game's frontend raster pass has one (20a4210090350082). An F16 unified-store scalar result is the exception: its one 32-bit
+ * register holds lanes x and y, and like every scalar result
+ * the value fills each lane it writes. A game's lighting pass writes a VSSQ.f16
+ * into a unified-store register this way. So is a scalar result into one GPIDNUM lane
+ * other than x, the lane GPIWMSK names: a game's 32x32 F32 pass writes a dot
+ * product into i2.y. And so is a scalar result whose unified-store destination
+ * aliases FPINTERNAL, which writes xyz(w) like any result there: a game's
+ * frontend skinning pass pairs one with a GPI write (20807800df8900a2).
  */
 static bool vec_decode_dual(uint32_t hi, uint32_t lo, SgxVecInsn vec[2], Error **errp)
 {
@@ -2719,17 +3014,17 @@ static bool vec_decode_dual(uint32_t hi, uint32_t lo, SgxVecInsn vec[2], Error *
             }
             insn->mask = insn->dest.bank == SGX_VEC_INTERNAL ? (vec4 ? 15 : 7) :
                          op->vector_result ? (f16 ? 15 : 3) : (f16 ? 3 : 1);
-            if (!vec4 && insn->dest.bank != SGX_VEC_INTERNAL && insn->mask == 15) {
-                error_setg(errp, "DVEC3 F16 vector result into lane w not modelled");
-                return false;
-            }
         } else {
             insn->dest = (SgxVecOperand){
                 .bank = SGX_VEC_INTERNAL, .number = VEC_BITS(lo, 29, 28),
             };
             insn->mask = VEC_BITS(lo, 9, 7) | (vec4 && wide ? 8 : 0);
         }
-        if (!op->vector_result && insn->mask != 1) {
+        if (!op->vector_result && insn->mask != 1 &&
+            !(insn->mask == 3 && f16 && VEC_BITS(hi, 10, 10) == !n &&
+              insn->dest.bank != SGX_VEC_INTERNAL) &&
+            !(VEC_BITS(hi, 10, 10) == !n && insn->dest.bank == SGX_VEC_INTERNAL) &&
+            !(VEC_BITS(hi, 10, 10) != !n && is_power_of_2(insn->mask))) {
             error_setg(errp, "dual-issue scalar result into lanes 0x%x not modelled",
                        insn->mask);
             return false;
@@ -2880,8 +3175,15 @@ unsigned sgx_vec_decode_moe(uint64_t insn, const uint8_t *offsets,
         error_setg(errp, "not a vector instruction");
         return 0;
     }
-    if (offsets && (hi >> 27) != 0x07) {
-        error_setg(errp, "instruction under an SMLSI swizzle not modelled");
+    /*
+     * Other decoders reject their repeat counts, so what they decode runs once:
+     * iteration 0, whose source 1 moves by the swizzle's first offset. An offset of
+     * 0 changes nothing. A game's vertex program runs a VPCK straight after the
+     * repeated move its SMLSI swizzles by 0, 2, 3.
+     */
+    if (offsets && (hi >> 27) != 0x07 && offsets[0]) {
+        error_setg(errp, "instruction under an SMLSI swizzle offset %u not modelled",
+                   offsets[0]);
         return 0;
     }
     /*
@@ -3009,10 +3311,26 @@ static bool vec_read(const SgxVecOperand *op, unsigned lane, const SgxVecRegiste
     return true;
 }
 
+/* SGX_VEC_NORM8_*: nearest, ties away from zero; the hardware's tie direction is unknown. */
+static uint8_t vec_norm8_byte(unsigned norm8, float value)
+{
+    const float low = norm8 == SGX_VEC_NORM8_U8 ? 0.0f : -1.0f;
+
+    value = isnan(value) ? 0.0f : fminf(fmaxf(value, low), 1.0f);
+    switch (norm8) {
+    case SGX_VEC_NORM8_U8:
+        return (uint8_t)roundf(value * 255.0f);
+    case SGX_VEC_NORM8_S8:
+        return (uint8_t)(int8_t)roundf(value * 127.0f);
+    default:
+        return (uint8_t)roundf((value + 1.0f) * 127.5f);
+    }
+}
+
 static bool vec_write(const SgxVecOperand *op, unsigned lane, float value,
                       SgxVecRegisters *regs, Error **errp)
 {
-    const unsigned word = op->number + (op->f16 ? lane / 2 : lane);
+    const unsigned word = op->number + (op->norm8 ? 0 : op->f16 ? lane / 2 : lane);
     uint32_t bits, *target;
 
     memcpy(&bits, &value, sizeof(bits));
@@ -3025,7 +3343,13 @@ static bool vec_write(const SgxVecOperand *op, unsigned lane, float value,
         return false;
     }
     target = &regs->bank[op->bank][word];
-    if (op->f16) {
+    if (op->norm8) {
+        const unsigned shift = lane * 8;
+
+        target = &regs->bank[op->bank][op->number];
+        *target = (*target & ~(UINT32_C(0xff) << shift)) |
+                  (uint32_t)vec_norm8_byte(op->norm8, value) << shift;
+    } else if (op->f16) {
         const unsigned shift = lane & 1 ? 16 : 0;
 
         *target = (*target & ~(UINT32_C(0xffff) << shift)) |
@@ -3242,6 +3566,8 @@ typedef struct VertexTest {
     SgxVecInsn alu;             /* the tested channel's operation, written nowhere */
     uint8_t channel, zero, sign, predicate;
     bool crcomb_and;
+    bool f16;                   /* PREC_ALUFLOAT_F16: the sources hold half floats */
+    uint8_t epred;              /* EPRED: 0 always, 1..4 p0..p3, 5 and 6 !p0 and !p1 */
 } VertexTest;
 
 static bool vertex_test_decode(uint64_t insn, VertexTest *test, Error **errp)
@@ -3255,10 +3581,11 @@ static bool vertex_test_decode(uint64_t insn, VertexTest *test, Error **errp)
         .alu = { .predicate = -1 },
         .channel = VEC_BITS(hi, 6, 4), .zero = VEC_BITS(hi, 9, 8), .sign = VEC_BITS(hi, 11, 10),
         .predicate = VEC_BITS(hi, 3, 2), .crcomb_and = VEC_BITS(hi, 7, 7),
+        .f16 = !VEC_BITS(hi, 15, 15), .epred = VEC_BITS(hi, 26, 24),
     };
-    /* EPRED, ONCEONLY, SYNCSTART, RCNT, WBEN, and ALUSEL or PREC other than F32. */
-    if (VEC_BITS(hi, 26, 24) || VEC_BITS(hi, 21, 20) || VEC_BITS(hi, 13, 12) ||
-        VEC_BITS(lo, 20, 18) || !VEC_BITS(hi, 15, 15)) {
+    /* PNMOD4, ONCEONLY, SYNCSTART, RCNT, WBEN, and ALUSEL other than F32. */
+    if (VEC_BITS(hi, 26, 24) == 7 || VEC_BITS(hi, 21, 20) || VEC_BITS(hi, 13, 12) ||
+        VEC_BITS(lo, 20, 18)) {
         error_setg(errp, "vector test modifiers not modelled");
         return false;
     }
@@ -3288,9 +3615,9 @@ static bool vertex_test_decode(uint64_t insn, VertexTest *test, Error **errp)
     alu->mask = 1u << test->channel;
     /* Doubled numbers in eight bits. */
     if (!vec_register(&alu->src[0], vec_src_bank[VEC_BITS(hi, 17, 17)][VEC_BITS(lo, 31, 30)],
-                      VEC_BITS(lo, 13, 7), true, 256, false, errp) ||
+                      VEC_BITS(lo, 13, 7), true, 256, test->f16, errp) ||
         !vec_register(&alu->src[1], vec_src_bank[VEC_BITS(hi, 16, 16)][VEC_BITS(lo, 29, 28)],
-                      VEC_BITS(lo, 6, 0), true, 256, false, errp)) {
+                      VEC_BITS(lo, 6, 0), true, 256, test->f16, errp)) {
         return false;
     }
     memcpy(alu->src[0].lane, xyzw, sizeof(xyzw));
@@ -3298,6 +3625,155 @@ static bool vertex_test_decode(uint64_t insn, VertexTest *test, Error **errp)
     alu->src[0].modifier = VEC_BITS(hi, 18, 18) ? SGX_VEC_NEGATE : 0;  /* NEGATESRC1 */
     alu->src[1].modifier = aluop == 14 ? SGX_VEC_NEGATE : 0;
     return vec_each_read(alu, vec_bank_read, NULL, errp);
+}
+
+/* The vertex decoder evaluates unpredicated F32 tests only. */
+static bool vertex_f16_test(Error **errp)
+{
+    error_setg(errp, "vector test modifiers not modelled");
+    return false;
+}
+
+static void frag_bool(FragmentState *f)
+{
+    SpvModule *m = &f->m;
+
+    if (!f->type_bool) {
+        f->type_bool = spv_id(m);
+        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_TYPE_BOOL, f->type_bool);
+        f->true_id = spv_id(m);
+        SPV_EMIT(m, SPV_GLOBALS, SPV_OP_CONSTANT_TRUE, f->type_bool, f->true_id);
+    }
+}
+
+/*
+ * A scalar source of an integer TEST as its bits (seven-bit word numbers,
+ * S1BEXT/S2BEXT select the extended banks). The one
+ * special register modelled is global 16, BFCONTROL, whose bit 0 is set for a
+ * back-facing primitive. The
+ * hardware calls the clockwise winding front, which the
+ * host pipeline's counter-clockwise frontFace makes gl_FrontFacing in the y-down
+ * framebuffer: the same winding psp2-sgx-raster.c's raster_cull() calls
+ * clockwise.
+ */
+static bool frag_test_source(FragmentState *f, unsigned bank, bool extended,
+                             unsigned number, uint32_t *bits, Error **errp)
+{
+    static const uint8_t banks[4] = {
+        SGX_VEC_TEMP, SGX_VEC_OUTPUT, SGX_VEC_PRIMARY, SGX_VEC_SECONDARY,
+    };
+    SpvModule *m = &f->m;
+    uint8_t undefined;
+
+    if (!extended) {
+        if (!frag_load(f, banks[bank], number, bits, &undefined, errp)) {
+            return false;
+        }
+        if (undefined) {
+            error_setg(errp, "integer test of an undefined word");
+            return false;
+        }
+        return true;
+    }
+    if (bank != 1 || number != (0x40 | 16)) {
+        error_setg(errp, "integer test source bank %u number %u not modelled", bank, number);
+        return false;
+    }
+    frag_bool(f);
+    if (!f->front_facing) {
+        f->front_facing = spv_variable(m, SPV_STORAGE_INPUT, f->type_bool);
+        SPV_EMIT(m, SPV_ANNOTATIONS, SPV_OP_DECORATE, f->front_facing,
+                 SPV_DECORATION_BUILT_IN, SPV_BUILT_IN_FRONT_FACING);
+    }
+    *bits = SPV_OP(m, SPV_OP_SELECT, m->type_uint,
+                   SPV_OP(m, SPV_OP_LOAD, f->type_bool, f->front_facing),
+                   spv_constant(m, m->type_uint, 0), spv_constant(m, m->type_uint, 1));
+    return true;
+}
+
+/*
+ * A TEST on the I16 ALU (ALUSEL 1): ISUB16 or ISUBU16 of two scalar words, the
+ * zero test on the low 16-bit channel. A game's two-sided foliage compares
+ * BFCONTROL with an SA word: 488a01817006a803, isubu16 p0 = g16 - sa3 == 0.
+ */
+static bool frag_test_int(FragmentState *f, uint64_t insn, Error **errp)
+{
+    SpvModule *m = &f->m;
+    const uint32_t hi = insn >> 32, lo = insn;
+    const unsigned aluop = VEC_BITS(lo, 17, 14), zero = VEC_BITS(hi, 9, 8);
+    uint32_t a, b, difference;
+
+    /* EPRED, ONCEONLY, SYNCSTART, PREDMASK, the sign test, a channel other than 0, WBEN. */
+    if (VEC_BITS(hi, 26, 24) || VEC_BITS(hi, 21, 20) || VEC_BITS(hi, 13, 10) ||
+        VEC_BITS(hi, 6, 4) || VEC_BITS(lo, 20, 20) || (aluop != 7 && aluop != 10) ||
+        zero == 3) {
+        error_setg(errp, "integer test form not modelled");
+        return false;
+    }
+    if (!frag_test_source(f, VEC_BITS(lo, 31, 30), VEC_BITS(hi, 17, 17), VEC_BITS(lo, 13, 7),
+                          &a, errp) ||
+        !frag_test_source(f, VEC_BITS(lo, 29, 28), VEC_BITS(hi, 16, 16), VEC_BITS(lo, 6, 0),
+                          &b, errp)) {
+        return false;
+    }
+    frag_bool(f);
+    difference = SPV_OP(m, SPV_OP_BITWISE_AND, m->type_uint,
+                        SPV_OP(m, SPV_OP_ISUB, m->type_uint, a, b),
+                        spv_constant(m, m->type_uint, 0xffff));
+    f->predicate[VEC_BITS(hi, 3, 2)] =
+        !zero ? f->true_id :
+        SPV_OP(m, zero == 1 ? SPV_OP_IEQUAL : SPV_OP_INOT_EQUAL, f->type_bool, difference,
+               spv_constant(m, m->type_uint, 0));
+    return true;
+}
+
+/*
+ * A vector TEST in a fragment program, into a SPIR-V predicate. The GXM
+ * compiler's alpha test (a game's punch-through foliage) compares the F16
+ * alpha with its reference, VSUB pa2.x, sa2.x, and sets p1 where the
+ * difference is zero or positive.
+ */
+static bool frag_test(FragmentState *f, uint64_t insn, Error **errp)
+{
+    SpvModule *m = &f->m;
+    VertexTest test;
+    uint32_t result[4] = { 0 }, condition;
+
+    if (VEC_BITS((uint32_t)insn, 19, 18) == 1) {
+        return frag_test_int(f, insn, errp);
+    }
+    if (!vertex_test_decode(insn, &test, errp) ||
+        !frag_vec_compute(f, &test.alu, result, errp)) {
+        return false;
+    }
+    if (!result[test.channel]) {
+        error_setg(errp, "vector test of an undefined lane");
+        return false;
+    }
+    frag_bool(f);
+    condition = spv_condition(m, f->type_bool, f->true_id, test.zero, test.sign,
+                              test.crcomb_and, result[test.channel]);
+    /*
+     * Under EPRED the test runs where the predicate holds and leaves its
+     * destination elsewhere; one nothing wrote may take the new value. A game's
+     * second alpha test (4a880905b0038201) is p1 vtst p1: p1 AND the new test.
+     */
+    if (test.epred && f->predicate[test.predicate]) {
+        const unsigned source = (test.epred - 1) % 4;
+        uint32_t run = f->predicate[source];
+
+        if (!run) {
+            error_setg(errp, "vector test predicated on unwritten p%u", source);
+            return false;
+        }
+        if (test.epred > 4) {
+            run = SPV_OP(m, SPV_OP_LOGICAL_NOT, f->type_bool, run);
+        }
+        condition = SPV_OP(m, SPV_OP_SELECT, f->type_bool, run, condition,
+                           f->predicate[test.predicate]);
+    }
+    f->predicate[test.predicate] = condition;
+    return true;
 }
 
 static bool vertex_test(const VertexTest *test, const SgxVecRegisters *regs, bool *predicate,
@@ -3365,6 +3841,14 @@ typedef struct VertexDecode {
      */
     uint8_t stale;
     char stale_lane[16];
+    unsigned offset;                        /* the instruction being decoded */
+    /*
+     * Predicate values this path has established (a branch or a predicated
+     * instruction on p0..p3 splits the paths on its value), and words written
+     * exactly when one of them holds: (predicate << 1 | value) + 1, or 0.
+     */
+    uint8_t known, known_value;
+    uint8_t written_if[3][SGX_USSE_REGISTERS];
 } VertexDecode;
 
 static const char *const vertex_bank[] = { "temporary", "output", "PA" };
@@ -3419,6 +3903,9 @@ static bool vertex_read(const SgxVecOperand *op, unsigned lane, void *opaque, Er
         return false;
     }
     /* An input word: the caller checks that the PDS program loads it. */
+    if (!(d->program->primary[word / 32] & (1u << (word % 32)))) {
+        d->program->primary_reader[word] = d->offset;
+    }
     d->program->primary[word / 32] |= 1u << (word % 32);
     return true;
 }
@@ -3449,6 +3936,11 @@ static bool vertex_write(VertexDecode *d, const SgxVecOperand *dest, unsigned la
 {
     const unsigned word = dest->number + (dest->f16 ? lane / 2 : lane);
     const bool stale = d->stale & (1u << lane);
+
+    if (dest->norm8) {
+        error_setg(errp, "8-bit pack in a vertex program not modelled");
+        return false;
+    }
 
     if (dest->bank == SGX_VEC_INTERNAL) {
         if (stale) {
@@ -3635,6 +4127,10 @@ static bool vertex_copy_decode(VertexDecode *d, const UsseWordCopy *copy, Error 
     };
     const SgxVecOperand dest = { .bank = copy->dest_bank, .number = copy->dest };
 
+    if (copy->end) {
+        error_setg(errp, "vertex word copy with END not modelled");
+        return false;
+    }
     d->stale = 0;
     if (!vertex_read(&source, 0, d, errp) || !vertex_write(d, &dest, 0, errp)) {
         return false;
@@ -3644,9 +4140,76 @@ static bool vertex_copy_decode(VertexDecode *d, const UsseWordCopy *copy, Error 
 }
 
 /*
+ * This path now knows that predicate p holds value v: words written if it
+ * holds are written, and words written if it does not never will be.
+ */
+static void vertex_know(VertexDecode *d, int p, bool v)
+{
+    if (p < 0) {
+        return;
+    }
+    d->known |= 1u << p;
+    d->known_value = (d->known_value & ~(1u << p)) | v << p;
+    for (unsigned bank = 0; bank < ARRAY_SIZE(d->written_if); bank++) {
+        for (unsigned word = 0; word < SGX_USSE_REGISTERS; word++) {
+            const uint8_t literal = d->written_if[bank][word];
+
+            if (literal && (literal - 1) >> 1 == p) {
+                if (((literal - 1) & 1) == v) {
+                    d->written[bank][word] = true;
+                }
+                d->written_if[bank][word] = 0;
+            }
+        }
+    }
+}
+
+/* A write to predicate p forgets what the path knew of its old value. */
+static void vertex_forget(VertexDecode *d, int p)
+{
+    d->known &= ~(1u << p);
+    for (unsigned bank = 0; bank < ARRAY_SIZE(d->written_if); bank++) {
+        for (unsigned word = 0; word < SGX_USSE_REGISTERS; word++) {
+            if (d->written_if[bank][word] && (d->written_if[bank][word] - 1) >> 1 == p) {
+                d->written_if[bank][word] = 0;
+            }
+        }
+    }
+}
+
+/*
+ * The literal under which a word one path wrote and the other did not (or
+ * wrote only under a literal) is written after the join: a predicate the two
+ * paths know with opposite values, the written side's.
+ */
+static uint8_t vertex_join_literal(const VertexDecode *w, uint8_t w_if,
+                                   const VertexDecode *o, uint8_t o_if)
+{
+    const uint8_t split = w->known & o->known & (w->known_value ^ o->known_value);
+
+    if (!w_if && !o_if && split) {
+        const unsigned p = ctz32(split);
+
+        return (p << 1 | ((w->known_value >> p) & 1)) + 1;
+    }
+    if (!w_if && o_if) {
+        /* Written on w; on o only if the literal holds, which w must know holds. */
+        const unsigned p = (o_if - 1) >> 1;
+
+        if ((w->known & (1u << p)) && ((w->known_value >> p) & 1) == ((o_if - 1) & 1)) {
+            return o_if;
+        }
+    }
+    return 0;
+}
+
+/*
  * A forward branch's target keeps the decode state that every path to it
  * shares: a word, F16 half, lane or predicate counts as written only when all
- * paths wrote it.
+ * paths wrote it.  A word only some paths wrote stays written under a
+ * predicate literal when the paths split on that predicate: a game's
+ * vertex program that culls writes pa4..pa6 under !p0 and then branches on !p0
+ * to where it reads them, and the other path writes them itself.
  */
 static bool vertex_join(VertexDecode *into, const VertexDecode *from, Error **errp)
 {
@@ -3660,10 +4223,27 @@ static bool vertex_join(VertexDecode *into, const VertexDecode *from, Error **er
                 (into->written[bank][word] ? 3 : into->halves[bank][word]) &
                 (from->written[bank][word] ? 3 : from->halves[bank][word]);
 
+            const bool a = into->written[bank][word], b = from->written[bank][word];
+            const uint8_t a_if = into->written_if[bank][word];
+            const uint8_t b_if = from->written_if[bank][word];
+            uint8_t literal = 0;
+
+            if (a && !b) {
+                literal = vertex_join_literal(into, 0, from, b_if);
+            } else if (b && !a) {
+                literal = vertex_join_literal(from, 0, into, a_if);
+            } else if (!a && !b && a_if == b_if) {
+                literal = a_if;
+            }
             into->written[bank][word] = halves == 3;
             into->halves[bank][word] = halves;
+            into->written_if[bank][word] = into->written[bank][word] ? 0 : literal;
         }
     }
+    const uint8_t agree = into->known & from->known & ~(into->known_value ^ from->known_value);
+
+    into->known = agree;
+    into->known_value &= agree;
     for (unsigned n = 0; n < ARRAY_SIZE(into->internal); n++) {
         into->internal[n] &= from->internal[n];
     }
@@ -3705,11 +4285,67 @@ static bool vertex_branch_decode(VertexDecode *d, uint64_t insn, unsigned offset
     op->predicate = branch.predicate;
     op->negate_predicate = branch.negate_predicate;
     op->target = offset + delta;
+    /* Taken when the predicate reads !negate, and falls through otherwise. */
+    g_autofree VertexDecode *taken = g_memdup2(d, sizeof(*d));
+
+    vertex_know(taken, branch.predicate, !branch.negate_predicate);
+    vertex_know(d, branch.predicate, branch.negate_predicate);
     if (!join[op->target]) {
-        join[op->target] = g_memdup2(d, sizeof(*d));
+        join[op->target] = g_steal_pointer(&taken);
         return true;
     }
-    return vertex_join(join[op->target], d, errp);
+    return vertex_join(join[op->target], taken, errp);
+}
+
+/*
+ * A predicated vector instruction runs as a branch over it on the opposite
+ * condition followed by the instruction itself, so both executors need only
+ * branches: a game's vertex program that culls with VTST writes its
+ * results under !p0 before a !p0 br.  The instruction after is where the
+ * two paths join, and it sees a word as written only if both paths wrote it.
+ */
+static bool vertex_predicated(VertexDecode *d, VertexOp *op, unsigned offset, unsigned next,
+                              SgxVertexProgram *program, VertexDecode **join, Error **errp)
+{
+    const int8_t predicate = op->vec[0].predicate;
+    const bool negate = op->vec[0].negate_predicate;
+    VertexOp skip = { .branch = true };
+
+    if (predicate < 0) {
+        return true;
+    }
+    for (unsigned n = 1; n < op->count; n++) {
+        if (op->vec[n].predicate != predicate || op->vec[n].negate_predicate != negate) {
+            error_setg(errp, "vector operations under different predicates");
+            return false;
+        }
+    }
+    if (!(d->predicates & (1u << predicate))) {
+        error_setg(errp, "vector instruction on unwritten predicate p%d", predicate);
+        return false;
+    }
+    if (next <= offset || next >= SGX_USSE_WINDOW) {
+        error_setg(errp, "predicated vector instruction at the end of the window");
+        return false;
+    }
+    /* The branch is taken exactly when the instruction would not run. */
+    skip.predicate = predicate;
+    skip.negate_predicate = !negate;
+    skip.target = next;
+    g_array_append_val(program->ops, skip);
+    g_autofree VertexDecode *skipped = g_memdup2(d, sizeof(*d));
+
+    vertex_know(skipped, predicate, negate);
+    vertex_know(d, predicate, !negate);
+    if (!join[next]) {
+        join[next] = g_steal_pointer(&skipped);
+    } else if (!vertex_join(join[next], skipped, errp)) {
+        return false;
+    }
+    for (unsigned n = 0; n < op->count; n++) {
+        op->vec[n].predicate = -1;
+    }
+    return true;
 }
 
 bool sgx_vertex_decode(const uint64_t *code, uint32_t entry_pc, SgxVertexProgram *program,
@@ -3781,6 +4417,7 @@ bool sgx_vertex_decode(const uint64_t *code, uint32_t entry_pc, SgxVertexProgram
         bool ok;
 
         start[offset] = program->ops->len;
+        d->offset = offset;
         if (join[offset]) {
             if (reachable && !vertex_join(join[offset], d, &local)) {
                 error_propagate_prepend(errp, local, "vertex branch target +0x%x: ",
@@ -3788,6 +4425,7 @@ bool sgx_vertex_decode(const uint64_t *code, uint32_t entry_pc, SgxVertexProgram
                 goto fail;
             }
             memcpy(d, join[offset], sizeof(*d));
+            d->offset = offset;
             g_clear_pointer(&join[offset], g_free);
             reachable = true;
         }
@@ -3837,7 +4475,11 @@ bool sgx_vertex_decode(const uint64_t *code, uint32_t entry_pc, SgxVertexProgram
         } else if ((insn >> 59) <= 0x08) {
             op.count = sgx_vec_decode_moe(insn, moe_swizzle ? moe_offsets : NULL, op.vec,
                                           &local);
-            ok = op.count && vertex_vector(d, &op, &local);
+            ok = op.count && vertex_predicated(d, &op, offset,
+                                               phase_end && offset + 1 == phase_end ?
+                                               phase_next : offset + 1,
+                                               program, join, &local) &&
+                 vertex_vector(d, &op, &local);
         } else if ((insn >> 59) == 0x1d) {
             op.load = true;
             ok = vertex_load_decode(d, insn, &op.ld, &local);
@@ -3845,9 +4487,11 @@ bool sgx_vertex_decode(const uint64_t *code, uint32_t entry_pc, SgxVertexProgram
             op.test = true;
             d->stale = 0;
             ok = vertex_test_decode(insn, &op.cmp, &local) &&
+                 ((!op.cmp.f16 && !op.cmp.epred) || vertex_f16_test(&local)) &&
                  vec_each_read(&op.cmp.alu, vertex_read, d, &local) &&
                  (!d->stale || vertex_stale_read(d, &local));
             d->predicates |= 1u << op.cmp.predicate;
+            vertex_forget(d, op.cmp.predicate);
         } else if ((insn >> 59) == 0x1f && !VEC_BITS(insn >> 32, 22, 20)) {
             /*
              * BR's ALLINSTANCES and ANYINSTANCES flags couple the instances of
@@ -4298,6 +4942,10 @@ static bool vc_write(VertexCompute *vc, const SgxVecOperand *dest, unsigned lane
     SpvModule *m = &vc->m;
     const unsigned word = dest->number + (dest->f16 ? lane / 2 : lane);
 
+    if (dest->norm8) {
+        error_setg(errp, "8-bit pack in a vertex program not modelled");
+        return false;
+    }
     if (dest->bank == SGX_VEC_INTERNAL) {
         SPV_EMIT(m, SPV_CODE, SPV_OP_STORE,
                  vc_internal_pointer(vc, dest->number * 4 + lane), value);
@@ -4325,37 +4973,7 @@ static bool vc_write(VertexCompute *vc, const SgxVecOperand *dest, unsigned lane
 static uint32_t vc_condition(VertexCompute *vc, unsigned zero, unsigned sign,
                              bool crcomb_and, uint32_t value)
 {
-    SpvModule *m = &vc->m;
-    uint32_t zero_pass = 0, sign_pass = 0;
-
-    if (zero) {
-        zero_pass = SPV_OP(m, SPV_OP_FORD_EQUAL, vc->type_bool, value, spv_float(m, 0.0f));
-        if (zero == 2) {
-            zero_pass = SPV_OP(m, SPV_OP_LOGICAL_NOT, vc->type_bool, zero_pass);
-        }
-    }
-    if (sign) {
-        const uint32_t negative =
-            SPV_OP(m, SPV_OP_INOT_EQUAL, vc->type_bool,
-                   SPV_OP(m, SPV_OP_SHIFT_RIGHT_LOGICAL, m->type_uint,
-                          SPV_OP(m, SPV_OP_BITCAST, m->type_uint, value), vc_uint(vc, 31)),
-                   vc_uint(vc, 0));
-
-        sign_pass = sign == 1 ? negative :
-                    SPV_OP(m, SPV_OP_LOGICAL_NOT, vc->type_bool, negative);
-    }
-    /* An absent test passes, so it decides an OR and drops out of an AND. */
-    if (!zero_pass && !sign_pass) {
-        return vc->true_id;
-    }
-    if (!zero_pass || !sign_pass) {
-        if (!crcomb_and) {
-            return vc->true_id;
-        }
-        return zero_pass ? zero_pass : sign_pass;
-    }
-    return SPV_OP(m, crcomb_and ? SPV_OP_LOGICAL_AND : SPV_OP_LOGICAL_OR, vc->type_bool,
-                  zero_pass, sign_pass);
+    return spv_condition(&vc->m, vc->type_bool, vc->true_id, zero, sign, crcomb_and, value);
 }
 
 /* The written lanes of one decoded operation, as vec_compute() computes them. */
@@ -5029,7 +5647,7 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
      * low: ABGR and ARGB U8U8U8U8 texels start with their red and blue bytes,
      * and an RGBA F16F16F16F16 texel ends with its red word. The initial setup's
      * iris reads U8 R000 and an ARGB mip chain, and a later draw into its target
-     * a U8 1RRR texture; libpaf reads F16 R000, its ABGR and RGBA render targets
+     * a U8 1RRR texture; SWIZ takes gxm's SCE_GXM_TEXTURE_SWIZZLE1 numbering (R000 6,
      */
     static const struct {
         uint32_t format, word3;
@@ -5038,6 +5656,7 @@ bool sgx_texture_layout(const uint32_t words[4], SgxTextureLayout *layout,
     } linear[] = {
         { 0x60000000, 0xe0000000, SGX_TEXTURE_U8_R000, false },
         { 0x60000000, 0xd0000000, SGX_TEXTURE_U8_1RRR, false },
+        { 0x60000000, 0x90000000, SGX_TEXTURE_U8_000R, false },
         { 0x6b000000, 0xe0000000, SGX_TEXTURE_F16_R000, true },
         { 0x6c000000, 0x80000000, SGX_TEXTURE_U8U8U8U8_ABGR, false },
         { 0x6c000000, 0x90000000, SGX_TEXTURE_U8U8U8U8_ARGB, false },
@@ -5148,6 +5767,11 @@ void sgx_texture_decode(const SgxTextureLayout *layout, const uint8_t *indices,
                     /* 1RRR: the texel as red, green and blue, alpha one. */
                     memset(rgba, texel[0], 3);
                     rgba[3] = 0xff;
+                    break;
+                case SGX_TEXTURE_U8_000R:
+                    /* 000R: the texel as red, zero green, blue and alpha. */
+                    rgba[0] = texel[0];
+                    memset(rgba + 1, 0, 3);
                     break;
                 case SGX_TEXTURE_F16_R000:
                     memset(rgba, 0, 6);

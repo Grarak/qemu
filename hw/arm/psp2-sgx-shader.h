@@ -17,7 +17,7 @@
  * Texture coordinate sets a host draw iterates, each at two locations: Vulkan
  * guarantees 64 vertex output and fragment input components.
  */
-#define SGX_VERTEX_SETS     8
+#define SGX_VERTEX_SETS     10
 
 typedef struct SgxVertexOutput {
     float position[4];      /* clip space, Y negated for Vulkan's downward axis */
@@ -49,6 +49,7 @@ typedef enum SgxTextureFormat {
     SGX_TEXTURE_P8_1BGR,
     SGX_TEXTURE_U8_R000,
     SGX_TEXTURE_U8_1RRR,
+    SGX_TEXTURE_U8_000R,
     SGX_TEXTURE_F16_R000,
     SGX_TEXTURE_U8U8U8U8_ABGR,
     SGX_TEXTURE_U8U8U8U8_ARGB,
@@ -82,6 +83,8 @@ typedef struct SgxVertexProgram {
     bool samples;           /* the program reads a texture */
     /* PA words read before the program writes them, bit n % 32 of element n / 32. */
     uint32_t primary[4];
+    /* The instruction offset of the first read of each PA word in primary. */
+    uint16_t primary_reader[128];
     /* First SA word of each texture's state, in first-read order, or -1. */
     int texture_state[SGX_VERTEX_TEXTURES];
 } SgxVertexProgram;
@@ -156,7 +159,7 @@ bool sgx_vertex_execute(const uint64_t *code, uint32_t entry_pc, const uint32_t 
                         const uint32_t *primary, unsigned count, SgxVertexOutput *out,
                         Error **errp);
 
-#define SGX_FRAGMENT_ISSUES 4
+#define SGX_FRAGMENT_ISSUES 16
 
 /*
  * One PDS iterator issue (DOUTI) of a fragment task, as its PA words receive it:
@@ -168,8 +171,11 @@ typedef struct SgxFragmentIssue {
     uint8_t use_lanes;      /* 1 to 4 */
     bool use_f16;           /* two lanes a word, an odd last one alone; else one F32 lane a word */
     bool use_linear;        /* linear in screen space, otherwise perspective-correct */
+    bool use_zero;          /* a set the vertex program does not write: zero words */
+    bool use_position;      /* USEISSUE_POSITION: the pixel centre, depth and 1/w, no set */
     uint8_t texture_set;    /* coordinates of the texture issue, perspective-correct */
     uint8_t texture_words;  /* the sample's 2 F16 or 4 F32 words */
+    bool texture_zero;      /* a set the vertex program does not write: sampled at (0, 0) */
 } SgxFragmentIssue;
 
 /* The PDS issues in order and the format of the render target. */
@@ -270,11 +276,20 @@ typedef enum SgxVecOp {
 
 enum { SGX_VEC_NEGATE = 1, SGX_VEC_ABS = 2 };
 
+/*
+ * A VPCK.scl destination byte (lane n is byte n of the word): U8 stores
+ * round(v * 255) of v in 0..1, S8 round(v * 127) of v in -1..1 as two's
+ * complement, and O8 round((v + 1) / 2 * 255), the byte an O8 unpack reads
+ * back as byte / 255 * 2 - 1.
+ */
+enum { SGX_VEC_NORM8_NONE, SGX_VEC_NORM8_U8, SGX_VEC_NORM8_S8, SGX_VEC_NORM8_O8 };
+
 typedef struct SgxVecOperand {
     uint8_t bank;
     bool f16;               /* unified-store words and constants hold half floats */
     bool u8;                /* the word at number holds four bytes */
     bool u8_unscaled;       /* VPCK without SCALE converts the byte to a float integer */
+    uint8_t norm8;          /* a destination word of four normalised bytes, SGX_VEC_NORM8_* */
     uint8_t modifier;       /* SGX_VEC_ABS, then SGX_VEC_NEGATE */
     uint16_t number;        /* first word, internal register or constant */
     uint8_t lane[4];        /* per destination lane: x, y, z, w, 0, 1, 2 or 0.5 */
