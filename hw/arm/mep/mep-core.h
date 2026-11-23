@@ -169,6 +169,14 @@ struct MepCpu {
 
     const MepOps *ops;
     void *opaque;
+    /*
+     * Optional direct RAM window: fetches and loads and stores that lie wholly
+     * in [ram_base, ram_base + ram_size) use ram_host, little-endian, instead of
+     * ops->read and ops->write. The device sets it only over plain RAM, with no
+     * side effects on access, and only when it does not watch accesses itself.
+     */
+    uint8_t *ram_host;
+    uint32_t ram_base, ram_size;
 
     uint64_t icount;
     bool trace;
@@ -185,6 +193,11 @@ bool mep_ivc2_slot(MepCpu *cpu, MepSlot slot, uint32_t insn);
 
 void mep_reset(MepCpu *cpu, uint32_t vector_base);
 void mep_step(MepCpu *cpu);
+/*
+ * Up to max mep_step()s in one call, stopping after the first that leaves the
+ * core not running. Returns how many left it running.
+ */
+unsigned mep_run(MepCpu *cpu, unsigned max);
 void mep_raise_irq(MepCpu *cpu, uint32_t num);
 void mep_clear_irq(MepCpu *cpu, uint32_t num);
 void mep_set_irq_level(MepCpu *cpu, uint32_t num, bool asserted);

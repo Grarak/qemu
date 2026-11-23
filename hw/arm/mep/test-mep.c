@@ -143,7 +143,7 @@ int main(int argc, char **argv)
     uint32_t load = 0x40000, pc = 0;
     uint64_t max_insns = 200 * 1000 * 1000;
     uint32_t opt = 0, id = 0;
-    bool have_pc = false, have_opt = false, venezia = false, trace = false;
+    bool have_pc = false, have_opt = false, venezia = false, trace = false, window = false;
     FILE *f;
     long len;
 
@@ -162,6 +162,8 @@ int main(int argc, char **argv)
             have_opt = true;
         } else if (!strcmp(argv[i], "--id") && i + 1 < argc) {
             id = strtoul(argv[++i], NULL, 0);
+        } else if (!strcmp(argv[i], "--window")) {
+            window = true;      /* local memory through the core's RAM window */
         } else if (!strcmp(argv[i], "--venezia")) {
             venezia = true;
         } else if (!strcmp(argv[i], "--cores") && i + 1 < argc) {
@@ -257,6 +259,11 @@ loaded:
         if (id && ncores == 1) {
             cores[c].control.id = id;
         }
+        if (window && venezia) {
+            cores[c].ram_host = find_region(0x00800000, 1)->data;
+            cores[c].ram_base = 0x00800000;
+            cores[c].ram_size = 0x00200000;
+        }
     }
 
     /* Round robin, a slice at a time, so the cores can rendezvous. */
@@ -265,8 +272,8 @@ loaded:
         bool any_running = false;
 
         for (c = 0; c < ncores; c++) {
-            for (unsigned n = 0; n < 1024 && cores[c].state == MEP_RUNNING; n++) {
-                mep_step(&cores[c]);
+            if (cores[c].state == MEP_RUNNING) {
+                mep_run(&cores[c], 1024);
             }
             total += cores[c].icount;
             if (cores[c].state == MEP_RUNNING) {

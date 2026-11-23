@@ -24,17 +24,52 @@
 #define SetBit(x, off, value) \
     (((x) & ~(1u << (off))) | ((uint32_t)(value) << (off)))
 
-#define Load1(addr)     ((uint32_t)cpu->ops->read(cpu->opaque, (addr), 1))
-#define Load2(addr)     ((uint32_t)cpu->ops->read(cpu->opaque, (addr), 2))
-#define Load4(addr)     ((uint32_t)cpu->ops->read(cpu->opaque, (addr), 4))
-#define Load8(addr)     (cpu->ops->read(cpu->opaque, (addr), 8))
+#define Load1(addr)     ((uint32_t)mep_load(cpu, (addr), 1))
+#define Load2(addr)     ((uint32_t)mep_load(cpu, (addr), 2))
+#define Load4(addr)     ((uint32_t)mep_load(cpu, (addr), 4))
+#define Load8(addr)     (mep_load(cpu, (addr), 8))
 
-#define Store1(value, addr) cpu->ops->write(cpu->opaque, (addr), 1, (value))
-#define Store2(value, addr) cpu->ops->write(cpu->opaque, (addr), 2, (value))
-#define Store4(value, addr) cpu->ops->write(cpu->opaque, (addr), 4, (value))
-#define Store8(value, addr) cpu->ops->write(cpu->opaque, (addr), 8, (value))
+#define Store1(value, addr) mep_store(cpu, (addr), 1, (value))
+#define Store2(value, addr) mep_store(cpu, (addr), 2, (value))
+#define Store4(value, addr) mep_store(cpu, (addr), 4, (value))
+#define Store8(value, addr) mep_store(cpu, (addr), 8, (value))
 
 #define LOG(...)        fprintf(stderr, __VA_ARGS__)
+
+/* The RAM window's host pointer for [addr, addr + size), or NULL outside it. */
+static inline uint8_t *mep_ram(MepCpu *cpu, uint32_t addr, unsigned size)
+{
+    return cpu->ram_host && cpu->ram_size >= size &&
+           addr - cpu->ram_base <= cpu->ram_size - size ?
+           cpu->ram_host + (addr - cpu->ram_base) : NULL;
+}
+
+static inline uint64_t mep_load(MepCpu *cpu, uint32_t addr, unsigned size)
+{
+    const uint8_t *p = mep_ram(cpu, addr, size);
+    uint64_t v = 0;
+
+    if (!p) {
+        return cpu->ops->read(cpu->opaque, addr, size);
+    }
+    for (unsigned i = 0; i < size; i++) {
+        v |= (uint64_t)p[i] << (8 * i);
+    }
+    return v;
+}
+
+static inline void mep_store(MepCpu *cpu, uint32_t addr, unsigned size, uint64_t value)
+{
+    uint8_t *p = mep_ram(cpu, addr, size);
+
+    if (!p) {
+        cpu->ops->write(cpu->opaque, addr, size, value);
+        return;
+    }
+    for (unsigned i = 0; i < size; i++) {
+        p[i] = value >> (8 * i);
+    }
+}
 
 /*
  * Instructions still to be traced, and on which core. A host device arms these
@@ -281,7 +316,7 @@ static uint32_t mep_mod(MepCpu *cpu, uint32_t addr, int32_t disp, int which)
 
 /* ------------------------------------------------------------------ */
 
-static const MepInsn *mep_decode(uint32_t insn)
+static const MepInsn *mep_decode_slow(uint32_t insn)
 {
     unsigned major = (insn >> 12) & 0xf;
     unsigned lo = mep_insn_major[major][0], hi = mep_insn_major[major][1];
@@ -292,6 +327,43 @@ static const MepInsn *mep_decode(uint32_t insn)
         }
     }
     return NULL;
+}
+
+/*
+ * Decoded words, direct-mapped: the word in the high half, its table index plus
+ * one in the low half. Decoding depends on the word alone, so code that changes
+ * needs no invalidation. The Cmep and Venezia threads share the cache, and one
+ * 64-bit atomic per entry keeps a word and its index together.
+ */
+#define MEP_DECODE_CACHE_BITS 12
+static uint64_t mep_decode_cache[1u << MEP_DECODE_CACHE_BITS];
+
+static const MepInsn *mep_decode(uint32_t insn)
+{
+    const unsigned idx = (insn * 0x9e3779b1u) >> (32 - MEP_DECODE_CACHE_BITS);
+    const uint64_t e = __atomic_load_n(&mep_decode_cache[idx], __ATOMIC_RELAXED);
+    const MepInsn *found;
+
+    if ((uint32_t)e && (uint32_t)(e >> 32) == insn) {
+        return &mep_insn_table[(uint32_t)e - 1];
+    }
+    found = mep_decode_slow(insn);
+    if (found) {
+        __atomic_store_n(&mep_decode_cache[idx],
+                         (uint64_t)insn << 32 | (uint32_t)(found - mep_insn_table + 1),
+                         __ATOMIC_RELAXED);
+    }
+    return found;
+}
+
+/* One instruction halfword, from the RAM window when it covers the bundle. */
+static inline uint32_t mep_fetch16(MepCpu *cpu, const uint8_t *bundle, uint32_t addr,
+                                   uint32_t pc)
+{
+    if (bundle) {
+        return bundle[addr - pc] | (uint32_t)bundle[addr - pc + 1] << 8;
+    }
+    return (uint32_t)cpu->ops->read(cpu->opaque, addr, 2);
 }
 
 void mep_reset(MepCpu *cpu, uint32_t vector_base)
@@ -366,7 +438,7 @@ static MepBundle mep_bundle(MepCpu *cpu, uint32_t hw0)
     return (hw0 & 0xc000) == 0xc000 ? MEP_BUNDLE_CORE32 : MEP_BUNDLE_CORE16;
 }
 
-void mep_step(MepCpu *cpu)
+static inline __attribute__((always_inline)) void mep_step_one(MepCpu *cpu)
 {
     uint32_t insn_word, pc, hw0, hw1, hw2, hw3;
     uint32_t core_word = 0, p0 = 0, p1 = 0;
@@ -385,9 +457,13 @@ void mep_step(MepCpu *cpu)
                                               __ATOMIC_ACQUIRE),
                           __ATOMIC_ACQ_REL);
     }
-    __atomic_fetch_or(&cpu->cbus[MEP_CBUS_ISR],
-                      __atomic_load_n(&cpu->irq_level, __ATOMIC_ACQUIRE),
-                      __ATOMIC_ACQ_REL);
+    {
+        uint32_t level = __atomic_load_n(&cpu->irq_level, __ATOMIC_ACQUIRE);
+
+        if (level) {
+            __atomic_fetch_or(&cpu->cbus[MEP_CBUS_ISR], level, __ATOMIC_ACQ_REL);
+        }
+    }
 
     /* SWI requests remain pending while masked, just like the MeP SID model.
      * PSW bits 4..7 enable EXC's corresponding software interrupt sources;
@@ -405,7 +481,11 @@ void mep_step(MepCpu *cpu)
     if (cpu->rpb_in <= 0 && (CRN(psw) & MEP_PSW_IEC)) {
         uint32_t pending =
             __atomic_load_n(&cpu->cbus[MEP_CBUS_ISR], __ATOMIC_ACQUIRE) &
-            cpu->cbus[MEP_CBUS_IER] & mep_irq_accepts(cpu);
+            cpu->cbus[MEP_CBUS_IER];
+
+        if (pending) {
+            pending &= mep_irq_accepts(cpu);
+        }
         if (pending) {
             unsigned num = 0;
             while (!(pending & (1u << num))) {
@@ -428,7 +508,10 @@ void mep_step(MepCpu *cpu)
     pc = CRN(pc);
     cpu->insn_pc = pc;
     cpu->history[cpu->history_pos++ & 63] = pc | ((CRN(psw) & MEP_PSW_OM) ? 1 : 0);
-    hw0 = (uint32_t)cpu->ops->read(cpu->opaque, pc, 2);
+    /* Eight bytes, the longest bundle, inside the window. */
+    const uint8_t *direct = mep_ram(cpu, pc, 8);
+
+    hw0 = mep_fetch16(cpu, direct, pc, pc);
     bundle = mep_bundle(cpu, hw0);
 
     /*
@@ -445,14 +528,14 @@ void mep_step(MepCpu *cpu)
     case MEP_BUNDLE_CORE32:
     case MEP_BUNDLE_COP32:
         size = 4;
-        hw1 = (uint32_t)cpu->ops->read(cpu->opaque, pc + 2, 2);
+        hw1 = mep_fetch16(cpu, direct, pc + 2, pc);
         core_word = hw0 | (hw1 << 16);
         break;
     default:
         size = 8;
-        hw1 = (uint32_t)cpu->ops->read(cpu->opaque, pc + 2, 2);
-        hw2 = (uint32_t)cpu->ops->read(cpu->opaque, pc + 4, 2);
-        hw3 = (uint32_t)cpu->ops->read(cpu->opaque, pc + 6, 2);
+        hw1 = mep_fetch16(cpu, direct, pc + 2, pc);
+        hw2 = mep_fetch16(cpu, direct, pc + 4, pc);
+        hw3 = mep_fetch16(cpu, direct, pc + 6, pc);
         p1 = (hw2 << 20) | (hw3 << 4);
         slots = 1;
         if (bundle == MEP_BUNDLE_IVC2_V1) {
@@ -551,6 +634,25 @@ repeat_check:
             CRN(rpc)--;
         }
     }
+}
+
+void mep_step(MepCpu *cpu)
+{
+    mep_step_one(cpu);
+}
+
+unsigned mep_run(MepCpu *cpu, unsigned max)
+{
+    unsigned ran = 0;
+
+    while (ran < max) {
+        mep_step_one(cpu);
+        if (cpu->state != MEP_RUNNING) {
+            break;
+        }
+        ran++;
+    }
+    return ran;
 }
 
 static const char *const creg_names[32] = {
