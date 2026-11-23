@@ -318,6 +318,7 @@ static void psp2_init(MachineState *machine)
     psp2_add_secmon(sysmem);
     psp2_add_io(sysmem, pic);
     psp2_add_lpddr(sysmem);
+    psp2_add_debug_sdio(sysmem);
     psp2_add_dmacs(sysmem, pic);
     psp2_add_display(sysmem, pic);
     psp2_add_sgx(sysmem, pic);
