@@ -5950,6 +5950,14 @@ static const ARMCPRegInfo jazelle_regs[] = {
       .cp = 14, .crn = 2, .crm = 0, .opc1 = 7, .opc2 = 0,
       .accessfn = access_joscr_jmcr,
       .access = PL1_RW, .type = ARM_CP_CONST, .resetvalue = 0 },
+    /*
+     * Jazelle Parameters Register: read as zero with the trivial Jazelle
+     * extension. The PS Vita kernel's crash dump reads it unconditionally.
+     */
+    { .name = "JPR",
+      .cp = 14, .crn = 3, .crm = 0, .opc1 = 7, .opc2 = 0,
+      .accessfn = access_jazelle,
+      .access = PL1_R, .type = ARM_CP_CONST, .resetvalue = 0 },
 };
 
 static const ARMCPRegInfo contextidr_el2 = {

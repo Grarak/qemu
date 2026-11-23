@@ -102,6 +102,39 @@ int64_t icount_percpu_budget(int cpu_count)
     return timeslice;
 }
 
+/* Bound turns only when another CPU can execute. Sleeping peers cannot
+ * observe intermediate state. A SEV ends the sender's TB before any peer
+ * woken by it can be lapped; MMIO and timer deadlines also end execution.
+ */
+static int64_t psp2_icount_budget(CPUState *cpu, int64_t budget)
+{
+    static int64_t quantum = -1;
+    CPUState *peer;
+
+    if (quantum < 0) {
+        const char *value = getenv("PSP2_ICOUNT_QUANTUM");
+        char *end;
+
+        quantum = 0;
+        if (value) {
+            errno = 0;
+            quantum = g_ascii_strtoll(value, &end, 0);
+            if (errno || end == value || *end || quantum < 1) {
+                error_report("PSP2_ICOUNT_QUANTUM must be a positive integer");
+                exit(EXIT_FAILURE);
+            }
+        }
+    }
+    if (quantum) {
+        CPU_FOREACH(peer) {
+            if (peer != cpu && !cpu_thread_is_idle(peer)) {
+                return MIN(budget, quantum);
+            }
+        }
+    }
+    return budget;
+}
+
 void icount_prepare_for_run(CPUState *cpu, int64_t cpu_budget)
 {
     int insns_left;
@@ -116,7 +149,8 @@ void icount_prepare_for_run(CPUState *cpu, int64_t cpu_budget)
 
     replay_mutex_lock();
 
-    cpu->icount_budget = MIN(icount_get_limit(), cpu_budget);
+    cpu->icount_budget = psp2_icount_budget(cpu,
+                                          MIN(icount_get_limit(), cpu_budget));
     insns_left = MIN(0xffff, cpu->icount_budget);
     cpu->neg.icount_decr.u16.low = insns_left;
     cpu->icount_extra = cpu->icount_budget - insns_left;
@@ -152,7 +186,14 @@ void icount_handle_interrupt(CPUState *cpu, int mask)
     int old_mask = cpu->interrupt_request;
 
     tcg_handle_interrupt(cpu, mask);
-    if (qemu_cpu_is_self(cpu) &&
+    /* An MMIO write by a solo RR CPU can wake a peer. End the sender's
+     * long turn too, so the next turn rechecks which CPUs can execute.
+     * Thread identity alone is not CPU identity in single-thread TCG.
+     */
+    if (current_cpu && cpu != current_cpu && qemu_cpu_is_self(cpu)) {
+        cpu_exit(current_cpu);
+    }
+    if (cpu == current_cpu &&
         !cpu->neg.can_do_io
         && (mask & ~old_mask) != 0) {
         cpu_abort(cpu, "Raised interrupt while not in I/O function");

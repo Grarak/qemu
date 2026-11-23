@@ -112,4 +112,5 @@ arm_common_ss.add(when: 'CONFIG_VEXPRESS', if_true: files('vexpress.c'))
 
 arm_common_ss.add(files('boot.c'))
 
+arm_common_ss.add(when: 'CONFIG_PSP2', if_true: files('psp2.c', 'psp2-secmon.c', 'psp2-timer.c', 'psp2-io.c', 'psp2-display.c', 'psp2-dmac.c', 'psp2-cmep.c', 'psp2-maika.c', 'psp2-venezia.c', 'psp2-sgx.c', 'mep/mep-core.c', 'mep/mep-ivc2.c'))
 hw_common_arch += {'arm': arm_common_ss}

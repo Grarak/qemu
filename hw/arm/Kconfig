@@ -727,3 +727,12 @@ config ARMSSE
     select UNIMP
     select SSE_COUNTER
     select SSE_TIMER
+
+config PSP2
+    bool
+    default y
+    depends on TCG && ARM
+    select A9MPCORE
+    select PL310
+    select SDHCI
+    select UNIMP

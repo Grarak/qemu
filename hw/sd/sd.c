@@ -420,6 +420,9 @@ static void sd_set_ocr(SDState *sd)
 {
     /* All voltages OK */
     sd->ocr = R_OCR_VDD_VOLTAGE_WIN_HI_MASK;
+    if (sd_is_emmc(sd)) {
+        sd->ocr |= R_OCR_DUAL_VOLTAGE_CARD_MASK; /* psp2: eMMC low voltage window */
+    }
 
     if (sd_is_spi(sd)) {
         /*

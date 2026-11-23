@@ -472,13 +472,27 @@ void HELPER(wfit)(CPUARMState *env, uint32_t rd)
 #endif
 }
 
+/* Single-thread TCG uses instruction-counted round-robin scheduling. */
 void HELPER(sev)(CPUARMState *env)
 {
-    CPUState *cs = env_cpu(env);
+    CPUState *self = env_cpu(env);
+    CPUState *cs;
+
     CPU_FOREACH(cs) {
-        ARMCPU *target_cpu = ARM_CPU(cs);
-        target_cpu->env.event_register = true;
-        if (!qemu_cpu_is_self(cs)) {
+        qatomic_set(&ARM_CPU(cs)->env.event_register, true);
+        if (cs == self || qemu_cpu_is_self(cs)) {
+            /* RR peers run on this host thread when their instruction turn starts. */
+            continue;
+        }
+        /* Publish before testing halted. A sleeping peer's condition-variable
+         * notification must be serialized with its work check under the BQL.
+         */
+        smp_mb();
+        if (qatomic_read(&cs->halted) && !bql_locked()) {
+            bql_lock();
+            qemu_cpu_kick(cs);
+            bql_unlock();
+        } else {
             qemu_cpu_kick(cs);
         }
     }

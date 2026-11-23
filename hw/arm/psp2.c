@@ -1,0 +1,420 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-only
+ * Copyright (c) 2026 Willi Ye
+ */
+/*
+ * PlayStation Vita ("psp2") machine: boots the decrypted non-secure kernel boot loader
+ * (slb2/nsbl.bin from the 3.65 firmware dump) on a 4-core Cortex-A9 with the state the
+ * secure bootloader (SBL) leaves behind.
+ *
+ *   qemu-system-arm -M psp2 -bios nsbl.bin -serial stdio [-drive if=sd,format=raw,file=emmc.img]
+ *
+ * What SBL leaves and this machine reproduces:
+ *   - NSKBL at physical 0x51000000, all four cores released at its reset vector
+ *   - kbl_param (SceBootArgs, 0x200 bytes) at physical 0x40200100
+ *   - VFP/NEON enabled (CPACR cp10/cp11, FPEXC.EN), CPUs in non-secure state
+ *   - a secure monitor: SMC trampoline at MVBAR into the psp2.secmon HLE device
+ *
+ * Hardware modelled includes the Cortex-A9 MPCore private block at 0x1A000000 and PL310 at
+ * +0x2000, the documented SRAM/scratch/VRAM banks, and the peripheral models registered below.
+ * Unimplemented holes in 0xE0000000..0xEFFFFFFF read as zero and log with -d unimp.
+ */
+
+
+#include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qemu/error-report.h"
+#include "qemu/log.h"
+#include "qapi/error.h"
+#include "qapi/visitor.h"
+#include "exec/icount.h"
+#include "chardev/char-fe.h"
+#include "hw/core/boards.h"
+#include "hw/core/loader.h"
+#include "hw/core/sysbus.h"
+#include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "hw/arm/machines-qom.h"
+#include "hw/arm/boot.h"
+#include "hw/cpu/a9mpcore.h"
+#include "hw/misc/unimp.h"
+#include "hw/sd/sd.h"
+#include "hw/sd/sdhci.h"
+#include "system/blockdev.h"
+#include "system/reset.h"
+#include "system/system.h"
+#include "qemu/timer.h"
+#include "qemu/guest-random.h"
+#include "system/memory.h"
+#include "hw/core/cpu.h"
+#include "target/arm/cpu.h"
+#include "target/arm/cpu-qom.h"
+#include "psp2.h"
+
+/*
+ * Console type, as it lands in kbl_param + 0xa2.  Byte-swapped this is the
+ * "product code" the aimgr predicates compare against - see psp2_build_kbl_param.
+ * The names are Sony's own, from the SceSblAIMgr exports in SceSysmem.
+ */
+static const struct { const char *name; uint16_t dtype; } psp2_kits[] = {
+    { "testkit", 0x0201 },      /* ksceSblAimgrIsDEX  - PTEL, a handheld     */
+    { "dex",     0x0201 },
+    { "devkit",  0x0101 },      /* ksceSblAimgrIsTool - PDEL/DEM-3000        */
+    { "tool",    0x0101 },
+    { "cex",     0x0301 },      /* ksceSblAimgrIsCEX  - retail               */
+    { "retail",  0x0301 },
+    { "test",    0x0001 },      /* ksceSblAimgrIsTest                        */
+};
+static uint16_t psp2_dtype = 0x0101;    /* the firmware booted is the DevKit build */
+
+/* --------------------------------------------------------------------------------------
+ * kbl_param: SceBootArgs as SBL leaves it (layout: vitasdk psp2kern/kernel/kbl/kbl.h, enso_ex
+ * core/nskbl.h).
+ */
+static void psp2_build_kbl_param(uint8_t *b)
+{
+    memset(b, 0, 0x200);
+    stw_le_p(b + 0x00, 1);                 /* version */
+    stw_le_p(b + 0x02, 0x200);             /* size */
+    stl_le_p(b + 0x04, 0x03650000);        /* fw_version */
+    stl_le_p(b + 0x08, 0x03650000);        /* minimum firmware version (IdStorage SMI leaf) */
+    b[0x2d] |= 1;                          /* debug_flags[1] bit 0: verbose boot messages */
+    b[0x40 + (0xc4 >> 3)] |= 1 << (0xc4 & 7); /* dip switch 0xc4: UART debug output on */
+    /* NSKBL selects 0x3fe00000 rather than 0x1fe00000 usable DRAM
+     * through SCE_DIPSW_ENABLE_TOOL_PHYMEMPART, independently of +0x64. */
+    b[0x40 + (0xd2 >> 3)] |= 1 << (0xd2 & 7);
+    stl_le_p(b + 0x60, 0x40200000);        /* dram_base */
+    stl_le_p(b + 0x64, PSP2_DRAM_SIZE - 2 * MiB); /* non-secure DRAM */
+    stl_le_p(b + 0x80, 0x40000000);        /* secure_kernel_enp_addr (handed to F00D, unused) */
+    stl_le_p(b + 0x84, 0x8400);
+    stl_le_p(b + 0x90, 0x40010000);        /* kprx_auth_sm_self_addr */
+    stl_le_p(b + 0x94, 0x9c00);
+    stl_le_p(b + 0x98, 0x40020000);        /* prog_rvk_srvk_addr */
+    stl_le_p(b + 0x9c, 0x780);
+    stw_le_p(b + 0xa0, 0x0100);            /* pscode: model */
+    /*
+     * Device type, read as a big-endian halfword: SceSblAIMgr inside SceSysmem
+     * loads the word at +0xa0 and byte-swaps its upper half into
+     * ksceSblAimgrGetProductCode(), then compares - 0x100 IsTest, 0x101 IsTool,
+     * 0x102 IsDEX, 0x103..0x111 IsCEX.  The firmware is the 3.65 DevKit build, so 0x0101.
+     * enso_ex's lv0 type-spoof patch uses the same stored constants and also
+     * rewrites Cmep key slot 0x509, which is where the value comes from on
+     * hardware; that slot is First Loader's and is in no dump.
+     * Left at zero this reads as no console type at all, and
+     * ksceSblAimgrIsGenuineVITA() answers false.
+     */
+    stw_le_p(b + 0xa2, psp2_dtype);        /* device type, -M psp2,kit=... */
+    /*
+     * hardware_info (vitasdk SceKblParam +0xd4) is the captured PDEL value in
+     * PSP2_HARDWARE_INFO. Keep this and Syscon command 0x0005 on one constant.
+     */
+    /* What the boot chain copies out of Syscon, with the values a cold boot gives */
+    /*
+     * boot_flags (+0x30): Syscon NVS 0x4A0 (update mode), 0x481 (extra UART), -, 0x483 (safe
+     * mode), 0x487, 0x486 (memory card emulation). 0xFF means not set, and a cold boot gives
+     * FF FF 00 FF FF FF. Left at zero, ksceSysrootIsSafeMode
+     * (+0x33 != 0xFF) and ksceSysrootIsUpdateMode (+0x30) both answer true, and psp2config
+     * spawns os0:ue/safemode.self instead of the shell. The extra UART flag stays set (0x00), a
+     * debug choice like dip switch 0xc4: SceSysmem reads it (0x81018e34, through
+     * SceSysrootForKernel_AE7A8F1D), and a boot with 0xFF printed nothing after the NSKBL-stage
+     * modules.
+     */
+    static const uint8_t boot_flags[] = { 0xff, 0x00, 0x00, 0xff, 0xff, 0xff };
+    memcpy(b + 0x30, boot_flags, sizeof(boot_flags));
+    stl_le_p(b + 0xa8, 0x1d3a5b7f);        /* __stack_chk_guard, re-exported by SceSysmem */
+    stl_le_p(b + 0xc0, 0x00000010);        /* sleep factor */
+    stl_le_p(b + 0xc4, 0x0000ff14);        /* wakeup factor: cold boot */
+    stl_le_p(b + 0xc8, 0x00000040);        /* USB info */
+    stl_le_p(b + 0xcc, 0x74ffbfff);        /* controls: no button held */
+    stl_le_p(b + 0xd4, PSP2_HARDWARE_INFO);
+    stl_le_p(b + 0xd8, 0x00000004);        /* power info: started by the power button, no charger */
+    stl_le_p(b + 0xfc, 0xcbac03aa);        /* magic */
+}
+
+static void psp2_cpu_reset(void *opaque)
+{
+    ARMCPU *cpu = opaque;
+    CPUARMState *env = &cpu->env;
+
+    cpu_reset(CPU(cpu));
+
+    /* SBL hands NSKBL a non-secure CPU with VFP/NEON usable and a monitor behind SMC. */
+    /* non-secure, FIQs to monitor mode as SKBL leaves it (NSKBL never sets up an FIQ stack) */
+    env->cp15.scr_el3 |= SCR_NS | SCR_FIQ | SCR_AW | SCR_FW;
+    env->cp15.mvbar = PSP2_MONITOR_STUB;
+    env->cp15.nsacr |= 3u << 10;                    /* cp10, cp11 usable from non-secure */
+    env->cp15.cpacr_el1 |= 0x00F00000;             /* cp10, cp11 full access */
+    env->vfp.xregs[ARM_VFP_FPEXC] = 1u << 30;      /* FPEXC.EN */
+    cpu_set_pc(CPU(cpu), PSP2_NSBL_BASE);
+}
+
+static void psp2_add_sdhci(hwaddr base, qemu_irq irq, DriveInfo *dinfo, bool emmc)
+{
+    DeviceState *dev = qdev_new(TYPE_SYSBUS_SDHCI);
+
+    qdev_prop_set_uint8(dev, "sd-spec-version", 2);
+    /*
+     * NSKBL powers the eMMC slot at 1.8V (PWRCON = 0x0b); the SDHCI model drops SD bus power
+     * (and every command with it) unless the capabilities advertise that voltage, so claim
+     * 3.3V/3.0V/1.8V (bits 24..26).
+     */
+    qdev_prop_set_uint64(dev, "capareg", 0x6fec0080);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, irq);
+
+    if (dinfo) {
+        DeviceState *card = qdev_new(emmc ? TYPE_EMMC : TYPE_SD_CARD);
+        qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo), &error_fatal);
+        qdev_realize_and_unref(card, qdev_get_child_bus(dev, "sd-bus"), &error_fatal);
+    }
+}
+
+static char *cmep_firmware;
+
+static void psp2_init(MachineState *machine)
+{
+    DeviceState *cmep;
+    MemoryRegion *sysmem = get_system_memory();
+    MemoryRegion *lowram = g_new(MemoryRegion, 1);
+    MemoryRegion *sram = g_new(MemoryRegion, 1);
+    MemoryRegion *spad32 = g_new(MemoryRegion, 1);
+    MemoryRegion *spad128 = g_new(MemoryRegion, 1);
+    DeviceState *mpcore, *dev;
+    qemu_irq pic[PSP2_GIC_EXT_IRQS];
+    uint8_t kbl_param[0x200];
+    int n;
+
+    if (machine->smp.cpus != PSP2_NCPUS) {
+        error_report("psp2: this machine has exactly %d CPUs (use -smp %d)", PSP2_NCPUS, PSP2_NCPUS);
+        exit(1);
+    }
+    if (!machine->firmware) {
+        error_report("psp2: -bios nsbl.bin (the decrypted kernel_boot_loader) is required");
+        exit(1);
+    }
+
+    /* Memory */
+    if (machine->ram_size != PSP2_DRAM_SIZE) {
+        error_report("psp2: the devkit memory model requires 1 GiB RAM");
+        exit(1);
+    }
+    memory_region_add_subregion(sysmem, PSP2_DRAM_BASE, machine->ram);
+    memory_region_init_ram(lowram, NULL, "psp2.lowram", PSP2_LOWRAM_SIZE, &error_fatal);
+    memory_region_add_subregion(sysmem, 0, lowram);
+    memory_region_init_ram(sram, NULL, "psp2.sram", PSP2_SRAM_SIZE, &error_fatal);
+    memory_region_add_subregion(sysmem, PSP2_SRAM_BASE, sram);
+    memory_region_init_alias(spad32, NULL, "psp2.spad32", lowram, 0,
+                             PSP2_SPAD32_SIZE);
+    memory_region_add_subregion(sysmem, PSP2_SPAD32_BASE, spad32);
+    memory_region_init_ram(spad128, NULL, "psp2.spad128", PSP2_SPAD128_SIZE,
+                           &error_fatal);
+    memory_region_add_subregion(sysmem, PSP2_SPAD128_BASE, spad128);
+    {
+        MemoryRegion *vram = g_new(MemoryRegion, 1);
+        memory_region_init_ram(vram, NULL, "psp2.vram", PSP2_VRAM_SIZE, &error_fatal);
+        memory_region_add_subregion(sysmem, PSP2_VRAM_BASE, vram);
+    }
+
+    /* CPUs: four Cortex-A9, EL3 kept so SMC has somewhere to go, periphbase 0x1A000000 */
+    for (n = 0; n < PSP2_NCPUS; n++) {
+        Object *cpuobj = object_new(machine->cpu_type);
+
+        object_property_set_int(cpuobj, "reset-cbar", PSP2_MPCORE_BASE, &error_abort);
+        qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
+        qemu_register_reset(psp2_cpu_reset, ARM_CPU(cpuobj));
+    }
+
+    mpcore = qdev_new(TYPE_A9MPCORE_PRIV);
+    qdev_prop_set_uint32(mpcore, "num-cpu", PSP2_NCPUS);
+    qdev_prop_set_uint32(mpcore, "num-irq", PSP2_GIC_EXT_IRQS + GIC_INTERNAL);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(mpcore), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(mpcore), 0, PSP2_MPCORE_BASE);
+    for (n = 0; n < PSP2_GIC_EXT_IRQS; n++) {
+        pic[n] = qdev_get_gpio_in(mpcore, n);
+    }
+    for (n = 0; n < PSP2_NCPUS; n++) {
+        DeviceState *cpudev = DEVICE(qemu_get_cpu(n));
+
+        sysbus_connect_irq(SYS_BUS_DEVICE(mpcore), n, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
+        sysbus_connect_irq(SYS_BUS_DEVICE(mpcore), n + PSP2_NCPUS, qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
+    }
+
+    /* PL310 L2 cache controller */
+    dev = qdev_new("l2x0");
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, PSP2_L2CC_BASE);
+
+    /* Peripheral space: unknown registers read as zero and are logged with -d unimp */
+    create_unimplemented_device("psp2.mmio", PSP2_MMIO_BASE, PSP2_MMIO_SIZE);
+
+    psp2_add_secmon(sysmem);
+    psp2_add_io(sysmem, pic);
+    psp2_add_dmacs(sysmem, pic);
+    psp2_add_display(sysmem, pic);
+    psp2_add_sgx(sysmem, pic);
+    /*
+     * The Cmep security processor and the MAIKA register file it shares with
+     * the ARM.  With -M psp2,cmep=slb2/secure_kernel.bin the core is loaded and
+     * released here, standing in for First Loader - the Cmep boot ROM, which is
+     * in no dump - so that Sony's own secure kernel runs.  Without it the core
+     * stays in reset and psp2-secmon's HLE answers the ARM as before.
+     */
+    cmep = psp2_add_cmep(cmep_firmware);
+    psp2_add_maika(sysmem, pic, cmep);
+
+    /*
+     * Venezia stays in reset until ScePervasive releases it; without a firmware
+     * path it is instantiated anyway so the release is still observable.
+     */
+    psp2_io_set_venezia(psp2_add_venezia());
+    psp2_add_timers(sysmem, pic);
+
+    /* UARTs */
+    for (n = 0; n < PSP2_NUARTS; n++) {
+        dev = qdev_new(TYPE_PSP2_UART);
+        qdev_prop_set_chr(dev, "chardev", serial_hd(n));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, PSP2_UART_BASE + n * PSP2_UART_STRIDE);
+    }
+
+    /*
+     * SDIF hosts: SDIF0 carries the eMMC (-drive if=sd,index=0), SDIF1 the game card slot,
+     * SDIF2 the WLAN/Bluetooth SDIO function, SDIF3 is enumerated by the driver but unused.
+     */
+    psp2_add_sdhci(0xE0B00000, PSP2_IRQ(pic, PSP2_IRQ_SDIF0), drive_get(IF_SD, 0, 0), true);
+    psp2_add_sdhci(0xE0C00000, PSP2_IRQ(pic, PSP2_IRQ_SDIF1), drive_get(IF_SD, 0, 1), false);
+    psp2_add_sdhci(0xE0C10000, PSP2_IRQ(pic, PSP2_IRQ_SDIF2), NULL, false);
+    psp2_add_sdhci(0xE0C20000, PSP2_IRQ(pic, PSP2_IRQ_SDIF3), NULL, false);
+
+    /* Boot state */
+    if (load_image_targphys(machine->firmware, PSP2_NSBL_BASE, PSP2_NSBL_MAX, NULL) < 0) {
+        error_report("psp2: cannot load '%s'", machine->firmware);
+        exit(1);
+    }
+    psp2_build_kbl_param(kbl_param);
+    rom_add_blob_fixed("psp2.kbl_param", kbl_param, sizeof(kbl_param), PSP2_KBL_PARAM);
+}
+
+static char *psp2_get_cmep(Object *obj, Error **errp)
+{
+    return g_strdup(cmep_firmware);
+}
+
+static void psp2_set_cmep(Object *obj, const char *value, Error **errp)
+{
+    g_free(cmep_firmware);
+    cmep_firmware = g_strdup(value);
+}
+
+static char *psp2_get_kit(Object *obj, Error **errp)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(psp2_kits); i++) {
+        if (psp2_kits[i].dtype == psp2_dtype) {
+            return g_strdup(psp2_kits[i].name);
+        }
+    }
+    return g_strdup_printf("0x%04x", psp2_dtype);
+}
+
+static void psp2_set_kit(Object *obj, const char *value, Error **errp)
+{
+    for (unsigned i = 0; i < ARRAY_SIZE(psp2_kits); i++) {
+        if (!strcmp(value, psp2_kits[i].name)) {
+            psp2_dtype = psp2_kits[i].dtype;
+            return;
+        }
+    }
+    error_setg(errp, "psp2: unknown kit '%s'", value);
+    error_append_hint(errp, "one of devkit, testkit, cex, test\n");
+}
+
+/* Read-only diagnostic clocks. Unlike guest MMIO reads, these cannot
+ * acknowledge an IRQ or depend on the selected ARM CPU's register bank.
+ * They describe virtual time, not whole-machine progress or MeP ordering.
+ */
+static void psp2_get_virtual_time(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    int64_t ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    visit_type_int64(v, name, &ns, errp);
+}
+
+static void psp2_get_arm_instruction_count(Object *obj, Visitor *v,
+                                           const char *name, void *opaque,
+                                           Error **errp)
+{
+    int64_t count = icount_enabled() ? icount_get_raw() : -1;
+
+    visit_type_int64(v, name, &count, errp);
+}
+
+static void psp2_get_virtual_event_delay(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    int64_t ns = qemu_clock_deadline_ns_all(QEMU_CLOCK_VIRTUAL,
+                                            QEMU_TIMER_ATTR_ALL);
+
+    visit_type_int64(v, name, &ns, errp);
+}
+
+static void psp2_machine_class_init(ObjectClass *oc, const void *data)
+{
+    static const char * const valid_cpu_types[] = { ARM_CPU_TYPE_NAME("cortex-a9"), NULL };
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "PlayStation Vita (4x Cortex-A9, boots the non-secure kernel boot loader)";
+    mc->init = psp2_init;
+    mc->min_cpus = PSP2_NCPUS;
+    mc->max_cpus = PSP2_NCPUS;
+    mc->default_cpus = PSP2_NCPUS;
+    mc->default_cpu_type = ARM_CPU_TYPE_NAME("cortex-a9");
+    mc->valid_cpu_types = valid_cpu_types;
+    mc->default_ram_size = PSP2_DRAM_SIZE;
+    mc->default_ram_id = "psp2.dram";
+    mc->ignore_memory_transaction_failures = true;
+    mc->no_parallel = 1;
+    mc->no_floppy = 1;
+    mc->no_cdrom = 1;
+
+    object_class_property_add(oc, "virtual-time-ns", "int64",
+        psp2_get_virtual_time, NULL, NULL, NULL);
+    object_class_property_set_description(oc, "virtual-time-ns",
+        "Read-only QEMU virtual clock in nanoseconds");
+    object_class_property_add(oc, "arm-instruction-count", "int64",
+        psp2_get_arm_instruction_count, NULL, NULL, NULL);
+    object_class_property_set_description(oc, "arm-instruction-count",
+        "Accounted aggregate ARM instructions; excludes MeP, -1 without icount");
+    object_class_property_add(oc, "next-virtual-event-delay-ns", "int64",
+        psp2_get_virtual_event_delay, NULL, NULL, NULL);
+    object_class_property_set_description(oc, "next-virtual-event-delay-ns",
+        "Read-only delay to the next virtual timer, -1 when none is scheduled");
+
+    object_class_property_add_str(oc, "kit", psp2_get_kit, psp2_set_kit);
+    object_class_property_set_description(oc, "kit",
+        "console type reported through kbl_param+0xa2: devkit (default, the "
+        "firmware this machine boots), testkit, cex or test.  A devkit os0 "
+        "additionally loads the deci4p modules and hdmi.skprx");
+
+    object_class_property_add_str(oc, "cmep", psp2_get_cmep, psp2_set_cmep);
+    object_class_property_set_description(oc, "cmep",
+        "flat Cmep image to load at 0x00800000 and start, "
+        "normally slb2/secure_kernel.bin");
+}
+
+static const TypeInfo psp2_machine_type = {
+    .name = MACHINE_TYPE_NAME("psp2"),
+    .parent = TYPE_MACHINE,
+    .class_init = psp2_machine_class_init,
+    .interfaces = arm_machine_interfaces,
+};
+
+static void psp2_register_types(void)
+{
+    type_register_static(&psp2_machine_type);
+}
+
+type_init(psp2_register_types)

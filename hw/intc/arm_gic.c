@@ -92,8 +92,17 @@ static inline void gic_get_best_irq(GICState *s, int cpu,
     *best_prio = 0x100;
 
     for (irq = 0; irq < s->num_irq; irq++) {
+        /*
+         * Shared peripheral interrupts follow the 1-N model: only one processor handles one,
+         * and it stops being presented to the others once a target has acknowledged it. The
+         * active state of an SPI is therefore checked across all CPUs, not just this one;
+         * otherwise a level-triggered SPI whose source is still asserted is acknowledged by
+         * every target in turn while the first handler is still running.
+         */
+        int active_cm = irq < GIC_INTERNAL ? cm : ALL_CPU_MASK;
+
         if (GIC_DIST_TEST_ENABLED(irq, cm) && gic_test_pending(s, irq, cm) &&
-            (!GIC_DIST_TEST_ACTIVE(irq, cm)) &&
+            (!GIC_DIST_TEST_ACTIVE(irq, active_cm)) &&
             (irq < GIC_INTERNAL || GIC_DIST_TARGET(irq) & cm)) {
             if (GIC_DIST_GET_PRIORITY(irq, cpu) < *best_prio) {
                 *best_prio = GIC_DIST_GET_PRIORITY(irq, cpu);

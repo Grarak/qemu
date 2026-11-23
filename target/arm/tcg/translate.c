@@ -3264,6 +3264,10 @@ static bool trans_SEV(DisasContext *s, arg_SEV *a)
     if (arm_dc_feature(s, ARM_FEATURE_M) ||
         arm_dc_feature(s, ARM_FEATURE_V6K)) {
         gen_helper_sev(tcg_env);
+        if (!(tb_cflags(s->base.tb) & CF_PARALLEL)) {
+            gen_update_pc(s, curr_insn_len(s));
+            s->base.is_jmp = DISAS_YIELD;
+        }
     }
 #endif
     return true;
@@ -4129,9 +4133,14 @@ static bool op_strex(DisasContext *s, arg_STREX *a, MemOp mop, bool rel)
     /* Some cases stopped being UNPREDICTABLE in v8A (but not v8M) */
     bool v8a = ENABLE_ARCH_8 && !arm_dc_feature(s, ARM_FEATURE_M);
 
-    /* We UNDEF for these UNPREDICTABLE cases.  */
+    /*
+     * We UNDEF for these UNPREDICTABLE cases. Rd == Rt stays allowed for
+     * the single-register forms: the Cortex-A9 stores Rt and then writes the
+     * status to Rd, and the PS Vita kernel's syscall return relies on it
+     * (strex ip, ip, [r3, #0x24] in SceKernelIntrMgr).
+     */
     if (a->rd == 15 || a->rn == 15 || a->rt == 15
-        || a->rd == a->rn || a->rd == a->rt
+        || a->rd == a->rn || (mop == MO_64 && a->rd == a->rt)
         || (!v8a && s->thumb && (a->rd == 13 || a->rt == 13))
         || (mop == MO_64
             && (a->rt2 == 15

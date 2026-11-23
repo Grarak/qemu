@@ -1,0 +1,1340 @@
+/*
+ * SPDX-License-Identifier: GPL-2.0-only
+ * Copyright (c) 2026 Willi Ye
+ */
+/*
+ * PlayStation Vita ("psp2") machine: UART, SPI, GPIO, the Syscon MCU and the pervasive registers
+ */
+
+
+#include "qemu/osdep.h"
+#include "qemu/units.h"
+#include "qemu/error-report.h"
+#include "qemu/log.h"
+#include "qapi/error.h"
+#include "chardev/char-fe.h"
+#include "hw/core/boards.h"
+#include "hw/core/loader.h"
+#include "hw/core/sysbus.h"
+#include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
+#include "hw/core/qdev-properties-system.h"
+#include "hw/arm/machines-qom.h"
+#include "hw/cpu/a9mpcore.h"
+#include "hw/misc/unimp.h"
+#include "hw/sd/sd.h"
+#include "hw/sd/sdhci.h"
+#include "system/blockdev.h"
+#include "system/reset.h"
+#include "system/system.h"
+#include "qemu/timer.h"
+#include "qemu/guest-random.h"
+#include "system/memory.h"
+#include "hw/core/cpu.h"
+#include "target/arm/cpu.h"
+#include "target/arm/cpu-qom.h"
+#include "psp2.h"
+
+/* --------------------------------------------------------------------------------------
+ * psp2-uart: the Vita UART block (register map from the PS Vita developer wiki, "UART
+ * Registers"). Each of the seven ports owns a 0x10000 window in which the
+ * 0x80-byte register file repeats.
+ *
+ *   +0x04 enable, +0x28 status (bit 8 write FIFO not full, bit 9 port ready),
+ *   +0x68 number of words in the read FIFO (bits 0..5), +0x70 write FIFO, +0x78 read FIFO.
+ *
+ * The baud rate lives elsewhere, in the clock generator at 0xE3105000 inside the Pervasive
+ * block, and is irrelevant to a chardev. Transmission has no latency here, so the write FIFO
+ * never fills and the port is always ready; the read side is a real FIFO fed by the chardev.
+ */
+#define PSP2_UART_REGS      0x80
+#define PSP2_UART_RX_DEPTH  64
+#define PSP2_UART_STAT_TXOK (1 << 8)
+#define PSP2_UART_STAT_RDY  (1 << 9)
+
+OBJECT_DECLARE_SIMPLE_TYPE(Psp2UartState, PSP2_UART)
+
+struct Psp2UartState {
+    SysBusDevice parent_obj;
+    MemoryRegion iomem;
+    CharFrontend chr;
+    uint32_t regs[PSP2_UART_REGS / 4];
+    uint8_t rx[PSP2_UART_RX_DEPTH];
+    unsigned rx_head, rx_count;
+};
+
+static int psp2_uart_can_receive(void *opaque)
+{
+    Psp2UartState *s = opaque;
+
+    return PSP2_UART_RX_DEPTH - s->rx_count;
+}
+
+static void psp2_uart_receive(void *opaque, const uint8_t *buf, int size)
+{
+    Psp2UartState *s = opaque;
+    int i;
+
+    for (i = 0; i < size && s->rx_count < PSP2_UART_RX_DEPTH; i++) {
+        s->rx[(s->rx_head + s->rx_count++) % PSP2_UART_RX_DEPTH] = buf[i];
+    }
+}
+
+static uint64_t psp2_uart_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Psp2UartState *s = opaque;
+    uint32_t v;
+
+    switch (addr % PSP2_UART_REGS) {
+    case 0x28:
+        return PSP2_UART_STAT_TXOK | PSP2_UART_STAT_RDY;
+    case 0x68:
+        /* A six-bit level: a full 64-byte FIFO must not read as empty, or
+         * the driver never drains it and input stops for good. */
+        return MIN(s->rx_count, 0x3f);
+    case 0x78:
+        if (!s->rx_count) {
+            return 0;
+        }
+        v = s->rx[s->rx_head];
+        s->rx_head = (s->rx_head + 1) % PSP2_UART_RX_DEPTH;
+        s->rx_count--;
+        qemu_chr_fe_accept_input(&s->chr);
+        return v;
+    default:
+        return s->regs[(addr % PSP2_UART_REGS) / 4];
+    }
+}
+
+static void psp2_uart_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    Psp2UartState *s = opaque;
+    uint8_t ch;
+
+    if (addr % PSP2_UART_REGS == 0x70) {
+        ch = value & 0xff;
+        qemu_chr_fe_write_all(&s->chr, &ch, 1);
+        return;
+    }
+    s->regs[(addr % PSP2_UART_REGS) / 4] = value;
+}
+
+static const MemoryRegionOps psp2_uart_ops = {
+    .read = psp2_uart_read,
+    .write = psp2_uart_write,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+    .endianness = DEVICE_NATIVE_ENDIAN,
+};
+
+static void psp2_uart_init(Object *obj)
+{
+    Psp2UartState *s = PSP2_UART(obj);
+
+    memory_region_init_io(&s->iomem, obj, &psp2_uart_ops, s, TYPE_PSP2_UART, 0x1000);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+}
+
+static void psp2_uart_realize(DeviceState *dev, Error **errp)
+{
+    Psp2UartState *s = PSP2_UART(dev);
+
+    qemu_chr_fe_set_handlers(&s->chr, psp2_uart_can_receive, psp2_uart_receive,
+                             NULL, NULL, s, NULL, true);
+}
+
+static int psp2_uart_post_load(void *opaque, int version_id)
+{
+    Psp2UartState *s = opaque;
+
+    if (s->rx_head >= PSP2_UART_RX_DEPTH || s->rx_count > PSP2_UART_RX_DEPTH) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_psp2_uart = {
+    .name = TYPE_PSP2_UART,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = psp2_uart_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, Psp2UartState, PSP2_UART_REGS / 4),
+        VMSTATE_UINT8_ARRAY(rx, Psp2UartState, PSP2_UART_RX_DEPTH),
+        VMSTATE_UINT32(rx_head, Psp2UartState),
+        VMSTATE_UINT32(rx_count, Psp2UartState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const Property psp2_uart_properties[] = {
+    DEFINE_PROP_CHR("chardev", Psp2UartState, chr),
+};
+
+static void psp2_uart_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    device_class_set_props(dc, psp2_uart_properties);
+    dc->realize = psp2_uart_realize;
+    dc->vmsd = &vmstate_psp2_uart;
+}
+
+static const TypeInfo psp2_uart_info = {
+    .name = TYPE_PSP2_UART,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(Psp2UartState),
+    .instance_init = psp2_uart_init,
+    .class_init = psp2_uart_class_init,
+};
+
+/* --------------------------------------------------------------------------------------
+ * SPI controllers at 0xE0A00000 + n*0x10000, as SceOled and SceSyscon drive them:
+ *   +0x00 RX data (pop), +0x04 TX data (push), +0x08 mode/enable, +0x0c frame config,
+ *   +0x10 start/stop (bit0 acknowledges the enabled transfer state), +0x14 clock divider, +0x20 IRQ mask,
+ *   +0x24 interrupt status (bit 9 = RX FIFO not empty), +0x28 RX FIFO level,
+ *   +0x2c TX FIFO level (0x7f = full).
+ * Full duplex: every 16-bit word shifted out produces one received word taken from the
+ * attached slave's response stream. SPI2 carries the OLED panel on a 9-bit MIPI-DCS link;
+ * SceOled sends read_DDB_start (0xA1) plus dummies and expects the DDB bytes
+ * {supplier 0, 0, id_lo, id_hi, 0xff} as 9-bit frames (bitrev8(byte) << 1, LSB first),
+ * starting after the command and one dummy frame (18 bits).
+ */
+#define PSP2_SPI_BASE       0xE0A00000
+#define PSP2_SPI_UNITS      3
+#define PSP2_SPI_RX_DEPTH   64
+
+typedef struct Psp2Spi {
+    MemoryRegion iomem;
+    int unit;
+    uint32_t regs[0x40];
+    uint16_t rx[PSP2_SPI_RX_DEPTH];
+    int rx_head, rx_count;
+    uint64_t bitpos;        /* position in the slave's response stream (bit-stream slaves) */
+    /* message slaves (Syscon on SPI0): words shifted out are collected, replies come later */
+    bool message_mode;
+    uint16_t tx[64];
+    int tx_count;
+} Psp2Spi;
+
+static void psp2_spi_push_rx(Psp2Spi *s, uint16_t word)
+{
+    if (s->rx_count < PSP2_SPI_RX_DEPTH) {
+        s->rx[(s->rx_head + s->rx_count) % PSP2_SPI_RX_DEPTH] = word;
+        s->rx_count++;
+    }
+}
+
+static const uint8_t psp2_oled_ddb[5] = { 0x00, 0x00, 0x00, 0x00, 0xff };
+
+static int psp2_spi_slave_bit(Psp2Spi *s, uint64_t pos)
+{
+    if (s->unit != 2 || pos < 18) {
+        return 0;
+    }
+    pos -= 18;
+    if (pos / 9 >= ARRAY_SIZE(psp2_oled_ddb)) {
+        return 0;
+    }
+    return (revbit8(psp2_oled_ddb[pos / 9]) << 1 >> (pos % 9)) & 1;
+}
+
+static void psp2_spi_shift(Psp2Spi *s, uint16_t out)
+{
+    uint16_t word = 0;
+    int i;
+
+    if (s->message_mode) {
+        if (s->tx_count < ARRAY_SIZE(s->tx)) {
+            s->tx[s->tx_count++] = out;
+        }
+        return;
+    }
+    for (i = 0; i < 16; i++) {
+        word |= psp2_spi_slave_bit(s, s->bitpos++) << i;
+    }
+    psp2_spi_push_rx(s, word);
+}
+
+static uint64_t psp2_spi_read_value(void *opaque, hwaddr addr, unsigned size)
+{
+    Psp2Spi *s = opaque;
+    uint32_t v;
+
+    switch (addr) {
+    case 0x00:
+        if (!s->rx_count) {
+            return 0;
+        }
+        v = s->rx[s->rx_head];
+        s->rx_head = (s->rx_head + 1) % PSP2_SPI_RX_DEPTH;
+        s->rx_count--;
+        return v;
+    case 0x10:
+        /* MotionDev writes 1 then waits for bit 0 set; Oled writes 0 and
+         * waits for it clear. This is the acknowledged start/stop state,
+         * not a busy flag that can be forced to zero after an instant shift.
+         */
+        return s->regs[4];
+    case 0x24:                          /* bit 9: RX FIFO not empty */
+        return s->regs[0x24 / 4] | (s->rx_count ? (1 << 9) : 0);
+    case 0x28:
+        return s->rx_count;
+    case 0x2c:
+        /* Message-mode words have already shifted into the slave request.
+         * Other ports can have TX words preloaded before the start command.
+         */
+        return s->message_mode ? 0 : s->tx_count;
+    default:
+        return addr < sizeof(s->regs) ? s->regs[addr / 4] : 0;
+    }
+}
+
+static uint64_t psp2_spi_read(void *opaque, hwaddr addr, unsigned size)
+{
+    return psp2_spi_read_value(opaque, addr, size);
+}
+
+static void psp2_spi_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    Psp2Spi *s = opaque;
+
+    switch (addr) {
+    case 0x04:
+        if (!s->message_mode && !(s->regs[4] & 1)) {
+            if (s->tx_count < ARRAY_SIZE(s->tx)) {
+                s->tx[s->tx_count++] = value;
+            }
+        } else {
+            psp2_spi_shift(s, value);
+        }
+        return;
+    case 0x10:
+        if ((value & 1) && !(s->regs[4] & 1)) {
+            s->bitpos = 0;
+            /* MotionDev preloads the TX FIFO before enabling SPI1. Shift
+             * those words now; starting must not discard received data.
+             * OLED instead enables SPI2 before pushing its command frames.
+             * Syscon's message buffer is consumed by its GPIO handshake.
+             */
+            if (!s->message_mode) {
+                for (unsigned i = 0; i < s->tx_count; i++) {
+                    psp2_spi_shift(s, s->tx[i]);
+                }
+                s->tx_count = 0;
+            }
+        }
+        break;
+    default:
+        break;
+    }
+    if (addr < sizeof(s->regs)) {
+        s->regs[addr / 4] = value;
+    }
+}
+
+static const MemoryRegionOps psp2_spi_ops = {
+    .read = psp2_spi_read,
+    .write = psp2_spi_write,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+    .endianness = DEVICE_NATIVE_ENDIAN,
+};
+
+static void psp2_spi_reset(void *opaque)
+{
+    Psp2Spi *s = opaque;
+
+    memset(s->regs, 0, sizeof(s->regs));
+    s->rx_head = s->rx_count = s->tx_count = 0;
+    s->bitpos = 0;
+}
+
+static int psp2_spi_post_load(void *opaque, int version_id)
+{
+    Psp2Spi *s = opaque;
+
+    if (s->rx_head < 0 || s->rx_head >= PSP2_SPI_RX_DEPTH ||
+        s->rx_count < 0 || s->rx_count > PSP2_SPI_RX_DEPTH ||
+        s->tx_count < 0 || s->tx_count > (int)ARRAY_SIZE(s->tx)) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_psp2_spi = {
+    .name = "psp2.spi",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = psp2_spi_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, Psp2Spi, 0x40),
+        VMSTATE_UINT16_ARRAY(rx, Psp2Spi, PSP2_SPI_RX_DEPTH),
+        VMSTATE_INT32(rx_head, Psp2Spi),
+        VMSTATE_INT32(rx_count, Psp2Spi),
+        VMSTATE_UINT64(bitpos, Psp2Spi),
+        VMSTATE_UINT16_ARRAY(tx, Psp2Spi, 64),
+        VMSTATE_INT32(tx_count, Psp2Spi),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static Psp2Spi *psp2_add_spi(MemoryRegion *sysmem, int unit)
+{
+    Psp2Spi *s = g_new0(Psp2Spi, 1);
+    char name[16];
+
+    s->unit = unit;
+    s->message_mode = (unit == 0);
+    qemu_register_reset(psp2_spi_reset, s);
+    vmstate_register(NULL, unit, &vmstate_psp2_spi, s);
+    snprintf(name, sizeof(name), "psp2.spi%d", unit);
+    memory_region_init_io(&s->iomem, NULL, &psp2_spi_ops, s, name, 0x1000);
+    memory_region_add_subregion_overlap(sysmem, PSP2_SPI_BASE + unit * 0x10000, &s->iomem, 1);
+    return s;
+}
+
+/* --------------------------------------------------------------------------------------
+ * GPIO controllers (GPIO0 at 0xE20A0000, GPIO1 at 0xE0100000), register layout from
+ * enso_ex core/misc_bm.c and SceLowio: +0x00 direction (1 = output), +0x04 input level,
+ * +0x08 set output bits, +0x0c clear output bits, +0x1c..+0x2c interrupt masks for the five
+ * gates, +0x34 read fence, +0x38..+0x48 interrupt status per gate (write 1 to clear).
+ * Gate n of GPIO0 raises IRQ 248 + n (SceGpio0Gate0..4); GPIO1 gates use 253, 254, 49..51.
+ *
+ * The Syscon MCU ("Ernie") hangs off SPI0 with two handshake lines on GPIO0: port 3 is the
+ * request strobe driven by the ARM, port 4 is the "reply ready" input; the reply raises
+ * gate 0 (IRQ 248).
+ */
+#define PSP2_GPIO0_BASE         0xE20A0000
+#define PSP2_GPIO1_BASE         0xE0100000
+#define PSP2_GPIO_GATES         5
+#define PSP2_GPIO_SYSCON_OUT    3
+#define PSP2_GPIO_SYSCON_IN     4
+
+typedef struct Psp2Gpio Psp2Gpio;
+typedef struct Psp2Gpio {
+    MemoryRegion iomem;
+    int bus;
+    qemu_irq gate_irq[PSP2_GPIO_GATES];
+    uint32_t dir, out, in, cfg[3];
+    uint32_t mask[PSP2_GPIO_GATES], status[PSP2_GPIO_GATES];
+    void (*output_changed)(Psp2Gpio *g, uint32_t old, uint32_t new);
+    void *slave;
+} Psp2Gpio;
+
+static void psp2_gpio_update_irq(Psp2Gpio *g)
+{
+    int n;
+
+    for (n = 0; n < PSP2_GPIO_GATES; n++) {
+        qemu_set_irq(g->gate_irq[n], (g->status[n] & ~g->mask[n]) != 0);
+    }
+}
+
+/* An input pin event: latch it in gate `gate` and raise its interrupt if unmasked. */
+static void psp2_gpio_input_event(Psp2Gpio *g, int port, int gate, bool level)
+{
+    if (level) {
+        g->in |= 1u << port;
+    } else {
+        g->in &= ~(1u << port);
+    }
+    g->status[gate] |= 1u << port;
+    psp2_gpio_update_irq(g);
+}
+
+static uint64_t psp2_gpio_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Psp2Gpio *g = opaque;
+    int idx = addr / 4;
+
+    switch (idx) {
+    case 0x00: return g->dir;
+    case 0x01: return (g->in & ~g->dir) | (g->out & g->dir);
+    case 0x02: return g->out;
+    case 0x03: return g->out;
+    case 0x07: case 0x08: case 0x09: case 0x0a: case 0x0b:
+        return g->mask[idx - 0x07];
+    case 0x04: case 0x05: case 0x06:    /* enable, interrupt mode for ports 0-15 and 16-31 */
+        return g->cfg[idx - 0x04];
+    case 0x0d:                          /* latched read, used while a port is an output */
+        return (g->in & ~g->dir) | (g->out & g->dir);
+    case 0x0e: case 0x0f: case 0x10: case 0x11: case 0x12:
+        return g->status[idx - 0x0e];
+    default:
+        qemu_log_mask(LOG_UNIMP, "psp2.gpio%d: read offset 0x%" HWADDR_PRIx "\n", g->bus, addr);
+        return 0;
+    }
+}
+
+static void psp2_gpio_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    Psp2Gpio *g = opaque;
+    int idx = addr / 4;
+    uint32_t old = g->out;
+
+    switch (idx) {
+    case 0x00: g->dir = value; break;
+    case 0x02: g->out |= value; break;
+    case 0x03: g->out &= ~value; break;
+    case 0x04: case 0x05: case 0x06: g->cfg[idx - 0x04] = value; break;
+    case 0x07: case 0x08: case 0x09: case 0x0a: case 0x0b:
+        g->mask[idx - 0x07] = value;
+        psp2_gpio_update_irq(g);
+        break;
+    case 0x0e: case 0x0f: case 0x10: case 0x11: case 0x12:
+        g->status[idx - 0x0e] &= ~value;
+        psp2_gpio_update_irq(g);
+        break;
+    default:
+        qemu_log_mask(LOG_UNIMP, "psp2.gpio%d: write offset 0x%" HWADDR_PRIx " value 0x%" PRIx64 "\n",
+                      g->bus, addr, value);
+        break;
+    }
+    if (g->out != old) {
+        if (g->bus == 0 && ((g->out ^ old) & 0x00ff0000)) {
+            qemu_log_mask(LOG_UNIMP, "psp2.gpio0: boot checkpoint 0x%02x\n",
+                          (g->out >> 16) & 0xff);
+        }
+        if (g->output_changed) {
+            g->output_changed(g, old, g->out);
+        }
+    }
+}
+
+static const MemoryRegionOps psp2_gpio_ops = {
+    .read = psp2_gpio_read,
+    .write = psp2_gpio_write,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+    .endianness = DEVICE_NATIVE_ENDIAN,
+};
+
+static const VMStateDescription vmstate_psp2_gpio = {
+    .name = "psp2.gpio",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(dir, Psp2Gpio),
+        VMSTATE_UINT32(out, Psp2Gpio),
+        VMSTATE_UINT32(in, Psp2Gpio),
+        VMSTATE_UINT32_ARRAY(cfg, Psp2Gpio, 3),
+        VMSTATE_UINT32_ARRAY(mask, Psp2Gpio, PSP2_GPIO_GATES),
+        VMSTATE_UINT32_ARRAY(status, Psp2Gpio, PSP2_GPIO_GATES),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static Psp2Gpio *psp2_add_gpio(MemoryRegion *sysmem, int bus, hwaddr base, qemu_irq *pic, const int *irqs)
+{
+    Psp2Gpio *g = g_new0(Psp2Gpio, 1);
+    char name[16];
+    int n;
+
+    g->bus = bus;
+    for (n = 0; n < PSP2_GPIO_GATES; n++) {
+        g->gate_irq[n] = pic[irqs[n] - GIC_INTERNAL];
+        g->mask[n] = 0xffffffff;
+    }
+    snprintf(name, sizeof(name), "psp2.gpio%d", bus);
+    memory_region_init_io(&g->iomem, NULL, &psp2_gpio_ops, g, name, 0x1000);
+    memory_region_add_subregion_overlap(sysmem, base, &g->iomem, 1);
+    vmstate_register(NULL, bus, &vmstate_psp2_gpio, g);
+    return g;
+}
+
+/* --------------------------------------------------------------------------------------
+ * Syscon (Ernie MCU) behind SPI0. Request on the wire (16-bit words, little-endian bytes):
+ * cmd_lo, cmd_hi, length, data[length - 1], ~sum(bytes[0 .. length + 1]). The ARM strobes
+ * GPIO0 port 3 high after the words are out; the MCU answers with
+ * status_lo, status_hi, length, result, data..., checksum and pulses GPIO0 port 4.
+ * Only what the boot asks for is answered; unknown commands get
+ * result 0 with a zero payload of four bytes.
+ */
+typedef struct Psp2Syscon {
+    Psp2Spi *spi;
+    Psp2Gpio *gpio;
+} Psp2Syscon;
+
+static int psp2_syscon_reply(uint16_t cmd, const uint8_t *req, int req_len, uint8_t *data)
+{
+    qemu_log_mask(LOG_UNIMP, "psp2.syscon: cmd 0x%04x len %d\n", cmd, req_len);
+    switch (cmd) {
+    case 0x0001:    /* Ernie firmware version */
+        stl_le_p(data, 0x0100060d);
+        return 4;
+    case 0x0002:    /* Ernie firmware timestamp, 12 ASCII digits */
+        memcpy(data, "201211081704", 12);
+        return 12;
+    case 0x0003:    /* sleep factor */
+        stl_le_p(data, 0x00000010);
+        return 4;
+    case 0x0005:    /* hardware info: captured PDEL DevKit, see kbl_param above */
+        stl_le_p(data, PSP2_HARDWARE_INFO);
+        return 4;
+    case 0x0010:    /* wakeup factor: 0xff14 cold boot, 0xff80 resume */
+        stw_le_p(data, 0xff14);
+        return 2;
+    case 0x0090:    /* read scratch pad: offset, length */
+    case 0x1082:    /* read non-volatile storage: offset (2 bytes), length */
+        {
+            int n = req_len > 2 ? req[2] : 4;
+            memset(data, 0xff, MIN(n, 64));
+            return MIN(n, 64);
+        }
+    case 0x0100:    /* controls: buttons are active low */
+        stl_le_p(data, 0x74ffbfff);
+        return 4;
+    case 0x0103:    /* multi-connector state: nothing connected */
+        stl_le_p(data, 0x00006000);
+        return 4;
+    case 0x0130:
+        stl_le_p(data, 0);
+        return 4;
+    case 0x0800:    /* kbl_param related */
+        stw_le_p(data, 0x0040);
+        return 2;
+    case 0x1100:    /* Ernie downloader version */
+        stl_le_p(data, 0x00130101);
+        return 4;
+    /*
+     * Power and reset setters: they take a value and answer with no payload,
+     * which is what the default below already does.  They are named here
+     * because the boot leans on them heavily and an unnamed 0x88x in a trace
+     * is otherwise a puzzle - SceWlanBt drives both while it retries its reset.
+     */
+    case 0x0888:    /* ksceSysconCtrlSdPower */
+    case 0x0889:    /* ksceSysconCtrlAccPower */
+    case 0x088a:    /* sceSysconCtrlWirelessPower2ForDriver, NID 0xA2E85DB9 */
+    case 0x088b:    /* SceSysconForDriver_5A614349 */
+    case 0x088f:    /* [level, line]: line 2 is the motion MCU's reset */
+        return 0;
+    default:        /* accepted, no payload */
+        return 0;
+    }
+}
+
+static void psp2_syscon_transact(Psp2Syscon *sc)
+{
+    Psp2Spi *spi = sc->spi;
+    uint8_t req[128], rsp[128], data[64];
+    int i, req_len, n, len, sum;
+    uint16_t cmd;
+
+    for (i = 0; i < spi->tx_count; i++) {
+        req[2 * i] = spi->tx[i] & 0xff;
+        req[2 * i + 1] = spi->tx[i] >> 8;
+    }
+    spi->tx_count = 0;
+    cmd = req[0] | (req[1] << 8);
+    req_len = req[2];
+
+    n = psp2_syscon_reply(cmd, req + 3, req_len - 1, data);
+    len = n + 2;                        /* result + data + checksum */
+    memset(rsp, 0, sizeof(rsp));
+    rsp[0] = 0;                         /* Ernie status: normal mode */
+    rsp[1] = 0;
+    rsp[2] = len;
+    rsp[3] = 0;                         /* result: ok (bit 5 = error) */
+    memcpy(rsp + 4, data, n);
+    for (sum = 0, i = 0; i < 4 + n; i++) {
+        sum += rsp[i];
+    }
+    rsp[4 + n] = ~sum;
+    for (i = 0; i < (5 + n + 1) / 2; i++) {
+        psp2_spi_push_rx(spi, rsp[2 * i] | (rsp[2 * i + 1] << 8));
+    }
+    psp2_gpio_input_event(sc->gpio, PSP2_GPIO_SYSCON_IN, 0, true);
+}
+
+static void psp2_syscon_gpio_changed(Psp2Gpio *g, uint32_t old, uint32_t new)
+{
+    Psp2Syscon *sc = g->slave;
+    uint32_t bit = 1u << PSP2_GPIO_SYSCON_OUT;
+
+    if (!(old & bit) && (new & bit)) {
+        psp2_syscon_transact(sc);           /* request strobed: answer */
+    } else if ((old & bit) && !(new & bit)) {
+        g->in &= ~(1u << PSP2_GPIO_SYSCON_IN);  /* ARM done reading: drop "reply ready" */
+    }
+}
+
+static void psp2_add_syscon(Psp2Spi *spi, Psp2Gpio *gpio)
+{
+    Psp2Syscon *sc = g_new0(Psp2Syscon, 1);
+
+    sc->spi = spi;
+    sc->gpio = gpio;
+    gpio->slave = sc;
+    gpio->output_changed = psp2_syscon_gpio_changed;
+}
+
+/* --------------------------------------------------------------------------------------
+ * Pervasive (0xE3100000..0xE310FFFF, from the wiki page of the same name): the SoC's clock,
+ * reset and gate registers, in 4 KB blocks - Misc, Reset, Gate, BaseClk, Vid, UartClkgen,
+ * Mailbox, Tas. Drivers program a clock or ungate a device and read the register back, and
+ * SceLowio's idle loop lowers the ARM clock multiplier (BaseClk +0x00) and divisor (+0x04)
+ * before every WFI and restores what it read afterwards, so the registers must remember what
+ * was written. The only ones with fixed contents are the read-only revision at Misc +0x00 and
+ * the word at Misc +0x04, whose bit 1 would mean a defective L2 cache.
+ *
+ * Names and extents are the wiki's Memory Mapping table: Misc +0x0000, ResetReg +0x1000,
+ * Gate +0x2000, BaseClk +0x3000, Vid +0x4000, MailboxReg +0x6000, Tas0..Tas7 +0x8000..+0xF000.
+ * The eight test-and-set blocks are never touched over a boot, so they stay plain storage.
+ *
+ * The Mailbox block, +0x6000, is the ARM side of the Venezia RPC: +0x110 + slot*4 is the doorbell the ARM writes 0x12345678 to,
+ * +0x010 + slot*4 is the reply status it reads and writes back to clear, and slot n raises
+ * INTID 0x50 + n. Storing the words is enough for the ARM half - SceCodecEngineWrapper rings
+ * the doorbell exactly once per boot - but nothing wakes the MPEs to answer it yet, so
+ * SceAvcodec's module_start never returns. See the plan.
+ */
+#define PSP2_PERVASIVE_BASE     0xE3100000
+#define PSP2_PERVASIVE_SIZE     0x10000
+#define PSP2_PERVASIVE2_BASE    0xE3110000
+#define PSP2_PERVASIVE2_SIZE    0x1000
+/*
+ * ScePervasive2Reg +0x300..+0x400 sets up Venezia's memory windows. 0x81000980
+ * writes +0x300..+0x310, +0x380, +0x390..+0x3BC and +0x400
+ * before releasing the cluster - the words the wiki's restart snippet touches, and
+ * readable per SKGleba's hardware notes. Two groups have a meaning the firmware pins
+ * down and move a window (psp2-venezia.c, VNZ_PUBLIC_BASE); the rest are stored.
+ * Reset values are not modelled: nothing reads these, and every one is written
+ * before the MPEs run.
+ */
+#define PSP2_VNZWIN_BASE        0x300
+#define PSP2_VNZWIN_WORDS       ((0x400 - PSP2_VNZWIN_BASE) / 4 + 1)
+#define PSP2_VNZWIN_PHYS        0x390   /* 4 x 32 MB at Venezia 0xF0000000 */
+#define PSP2_VNZWIN_PUBLIC      0x3A0   /* 4 x 128 MB at Venezia 0xC0000000 */
+#define PSP2_USB_PORTS          3
+#define PSP2_USB_MODE           0x0084
+#define PSP2_USB_POWER          0x017c
+#define PSP2_USB_RESET          0x1090
+#define PSP2_USB_GATE           0x2090
+#define PSP2_USB_PHY_READY      0x0f30
+#define PSP2_USB_PHY_IRQ        0x0f34
+/* Kermit 1.0 ES4 development kit. Bit 31 denotes the non-devkit part;
+ * SKBL clears the extra-DRAM DIP switch when that bit is set. */
+#define PSP2_PERVASIVE_REVISION 0x00000042
+
+/* Mailbox block: reply status at +0x6010 + slot*4, doorbell at +0x6110 + slot*4. */
+#define PSP2_MAILBOX_STATUS             0x6010
+#define PSP2_MAILBOX_DOORBELL           0x6110
+#define PSP2_MAILBOX_SLOTS              16
+
+typedef struct Psp2Pervasive {
+    MemoryRegion iomem;
+    MemoryRegion iomem2;
+    uint32_t regs[PSP2_PERVASIVE_SIZE / 4];
+    uint32_t usb_ready;
+    uint32_t usb_irq_status;
+    qemu_irq usb_irq[PSP2_USB_PORTS];
+    qemu_irq mailbox_irq[PSP2_MAILBOX_SLOTS];
+    bool mailbox_level;     /* the mailbox interrupt into Venezia */
+    uint32_t vnzwin[PSP2_VNZWIN_WORDS];     /* ScePervasive2Reg +0x300..+0x400 */
+    uint8_t vnzwin_set;     /* bit n: +0x390 + n*4 written; bit 4 + n: +0x3A0 + n*4 */
+} Psp2Pervasive;
+
+/*
+ * Firmware contract: lowio selects host/device
+ * through Misc+0x84+port*4, enables gate mask 9/10, then releases the same
+ * reset mask. Both modes require bit 3. Misc+0x17c contains a two-bit power
+ * field per port, cleared before initialization and set to 2 on shutdown.
+ *
+ * Model assumption: a powered PHY becomes ready synchronously once its
+ * selected clocks/resets permit operation. No analog settling time is known.
+ * A rising ready bit latches F34 and raises its dedicated interrupt until
+ * firmware acknowledges it. This models PHY startup, not cable attachment
+ * or USB controller transactions.
+ */
+static void psp2_usb_phy_update(Psp2Pervasive *p)
+{
+    uint32_t ready = 0;
+
+    for (unsigned port = 0; port < PSP2_USB_PORTS; port++) {
+        uint32_t mode = p->regs[(PSP2_USB_MODE + port * 4) / 4] & 1;
+        uint32_t mask = 8 | (mode ? 2 : 1);
+        uint32_t gate = p->regs[(PSP2_USB_GATE + port * 4) / 4];
+        uint32_t reset = p->regs[(PSP2_USB_RESET + port * 4) / 4];
+        uint32_t power = (p->regs[PSP2_USB_POWER / 4] >> (port * 2)) & 3;
+
+        if (!power && (gate & mask) == mask && !(reset & mask)) {
+            ready |= 1u << port;
+        }
+    }
+    p->usb_irq_status |= ready & ~p->usb_ready;
+    p->usb_ready = ready;
+    for (unsigned port = 0; port < PSP2_USB_PORTS; port++) {
+        qemu_set_irq(p->usb_irq[port], (p->usb_irq_status >> port) & 1);
+    }
+}
+
+static DeviceState *psp2_venezia_dev;
+
+static bool psp2_vnzwin_reg(hwaddr addr)
+{
+    return (addr >= 0x300 && addr <= 0x310) || addr == 0x380 ||
+           (addr >= 0x390 && addr <= 0x3bc) || addr == 0x400;
+}
+
+/* Point Venezia's programmable windows where the registers say. */
+static void psp2_vnzwin_apply(Psp2Pervasive *p)
+{
+    if (!psp2_venezia_dev) {
+        return;
+    }
+    for (unsigned n = 0; n < 4; n++) {
+        psp2_venezia_set_window(psp2_venezia_dev, false, n,
+                                p->vnzwin_set & (1u << n),
+                                p->vnzwin[(PSP2_VNZWIN_PHYS - PSP2_VNZWIN_BASE) / 4 + n]);
+        psp2_venezia_set_window(psp2_venezia_dev, true, n,
+                                p->vnzwin_set & (0x10u << n),
+                                p->vnzwin[(PSP2_VNZWIN_PUBLIC - PSP2_VNZWIN_BASE) / 4 + n]);
+    }
+}
+
+static void psp2_vnzwin_reset(void *opaque)
+{
+    Psp2Pervasive *p = opaque;
+
+    memset(p->vnzwin, 0, sizeof(p->vnzwin));
+    p->vnzwin_set = 0;
+    psp2_vnzwin_apply(p);
+}
+
+static uint64_t psp2_pervasive2_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Psp2Pervasive *p = opaque;
+
+    if (psp2_vnzwin_reg(addr)) {
+        return p->vnzwin[(addr - PSP2_VNZWIN_BASE) / 4];
+    }
+    switch (addr) {
+    case PSP2_USB_PHY_READY:
+        return p->usb_ready;
+    case PSP2_USB_PHY_IRQ:
+        return p->usb_irq_status;
+    default:
+        /* Preserve the previous unimplemented behavior for unrelated words,
+         * including the disconnected VBUS and absent memory card inputs.
+         */
+        qemu_log_mask(LOG_UNIMP, "psp2.pervasive2: unimplemented read @0x%03"
+                      HWADDR_PRIx "\n", addr);
+        return 0;
+    }
+}
+
+static void psp2_pervasive2_write(void *opaque, hwaddr addr,
+                                  uint64_t value, unsigned size)
+{
+    Psp2Pervasive *p = opaque;
+
+    if (psp2_vnzwin_reg(addr)) {
+        p->vnzwin[(addr - PSP2_VNZWIN_BASE) / 4] = value;
+        if (addr >= PSP2_VNZWIN_PHYS && addr < PSP2_VNZWIN_PHYS + 16) {
+            p->vnzwin_set |= 1u << ((addr - PSP2_VNZWIN_PHYS) / 4);
+        } else if (addr >= PSP2_VNZWIN_PUBLIC && addr < PSP2_VNZWIN_PUBLIC + 16) {
+            p->vnzwin_set |= 0x10u << ((addr - PSP2_VNZWIN_PUBLIC) / 4);
+        }
+        psp2_vnzwin_apply(p);
+        return;
+    }
+    if (addr == PSP2_USB_PHY_IRQ) {
+        p->usb_irq_status &= ~(uint32_t)value;
+        psp2_usb_phy_update(p);
+    } else if (addr != PSP2_USB_PHY_READY) {
+        qemu_log_mask(LOG_UNIMP, "psp2.pervasive2: unimplemented write @0x%03"
+                      HWADDR_PRIx " = 0x%08" PRIx64 "\n", addr, value);
+    }
+}
+
+static const MemoryRegionOps psp2_pervasive2_ops = {
+    .read = psp2_pervasive2_read,
+    .write = psp2_pervasive2_write,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+    .endianness = DEVICE_NATIVE_ENDIAN,
+};
+
+static void psp2_usb_phy_reset(void *opaque)
+{
+    Psp2Pervasive *p = opaque;
+
+    /* Restore the register backing's cold zero state; gates off => not ready. */
+    for (unsigned port = 0; port < PSP2_USB_PORTS; port++) {
+        p->regs[(PSP2_USB_MODE + port * 4) / 4] = 0;
+        p->regs[(PSP2_USB_RESET + port * 4) / 4] = 0;
+        p->regs[(PSP2_USB_GATE + port * 4) / 4] = 0;
+    }
+    p->regs[PSP2_USB_POWER / 4] = 0;
+    p->usb_ready = 0;
+    p->usb_irq_status = 0;
+    psp2_usb_phy_update(p);
+}
+
+static uint64_t psp2_pervasive_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Psp2Pervasive *p = opaque;
+
+
+    switch (addr) {
+    case 0x0000: return PSP2_PERVASIVE_REVISION;
+    case 0x0004: return 0;
+    default:     return p->regs[addr / 4];
+    }
+}
+
+/*
+ * ScePervasiveReset + 0x30 gates Venezia: ScePervasiveForDriver_A7E64C6F
+ * sets bit 0 of it to release the cluster, which is the
+ * kick SceCodecEngineWrapper gives before waiting for the firmware's 8.
+ */
+#define PSP2_PERVASIVE_RESET_VENEZIA    0x1030
+
+
+void psp2_io_set_venezia(DeviceState *dev)
+{
+    psp2_venezia_dev = dev;
+}
+
+/*
+ * The mailbox interrupt into Venezia is asserted while a doorbell word its MeP
+ * driver serves is set: +0x110..+0x130, the eight slots it walks and the word it
+ * checks first (see psp2_venezia_mailbox_irq()). A word the MeP side never reads
+ * would hold the line asserted forever, so slots 9..15 are stored but do not
+ * drive it.
+ */
+#define PSP2_MAILBOX_MEP_WORDS  9
+
+static void psp2_mailbox_update(Psp2Pervasive *p)
+{
+    bool level = false;
+
+    for (unsigned i = 0; i < PSP2_MAILBOX_MEP_WORDS; i++) {
+        level |= p->regs[(PSP2_MAILBOX_DOORBELL + i * 4) / 4] != 0;
+    }
+    if (level != p->mailbox_level && psp2_venezia_dev) {
+        p->mailbox_level = level;
+        psp2_venezia_mailbox_irq(psp2_venezia_dev, level);
+    }
+}
+
+static void psp2_pervasive_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    Psp2Pervasive *p = opaque;
+
+    /* The mailbox words have their own write semantics; nothing plain-stores them. */
+    if (addr >= PSP2_MAILBOX_STATUS
+        && addr < PSP2_MAILBOX_STATUS + PSP2_MAILBOX_SLOTS * 4) {
+        unsigned slot = (addr - PSP2_MAILBOX_STATUS) / 4;
+
+        /*
+         * The reply register is dual ported. Venezia posts a completion into
+         * it, which raises INTID 0x50 + slot; the ARM handler reads it back and
+         * writes the same value to clear.
+         * Which side we are is decidable here: an MPE reaches this through the
+         * Venezia address space from its own thread, with no current_cpu.
+         */
+        if (current_cpu) {
+            p->regs[addr / 4] &= ~(uint32_t)value;
+        } else {
+            /*
+             * The Venezia firmware posts its completion exactly here. Its
+             * notify routine at 0x00811522 is
+             *     sll3 r1,2; movh r12,0xe310; or3 r12,0x6010;
+             *     add3 r0,r12,r1; sw [r0],r2
+             * i.e. a store to 0xE3106010 + slot*4, which is the register the
+             * ARM handler reads and writes back. A sibling of it stores to the
+             * SPRAM mirror at 0xF1840000 instead; both hang off a jmp_rm
+             * dispatch. Our boot only ever takes the SPRAM one, so this branch
+             * does not fire yet - the firmware never gets that far.
+             */
+            p->regs[addr / 4] |= (uint32_t)value;
+        }
+        qemu_set_irq(p->mailbox_irq[slot], p->regs[addr / 4] != 0);
+        return;
+    }
+    if (addr >= PSP2_MAILBOX_DOORBELL
+        && addr < PSP2_MAILBOX_DOORBELL + PSP2_MAILBOX_SLOTS * 4) {
+        if (current_cpu) {
+            /* The ARM rings a slot by writing its magic word (0x81001e6c). */
+            p->regs[addr / 4] = value;
+        } else {
+            /*
+             * The MeP driver acknowledges a slot by writing back the word it read
+             * and reading it again (0x0084bc3c): write-one-to-clear.
+             */
+            p->regs[addr / 4] &= ~(uint32_t)value;
+        }
+        psp2_mailbox_update(p);
+        return;
+    }
+    if (addr >= 0x0008) {
+        p->regs[addr / 4] = value;
+    }
+    if (addr == PSP2_USB_POWER ||
+        (addr >= PSP2_USB_MODE && addr < PSP2_USB_MODE + PSP2_USB_PORTS * 4) ||
+        (addr >= PSP2_USB_RESET && addr < PSP2_USB_RESET + PSP2_USB_PORTS * 4) ||
+        (addr >= PSP2_USB_GATE && addr < PSP2_USB_GATE + PSP2_USB_PORTS * 4)) {
+        psp2_usb_phy_update(p);
+    }
+    if (addr == PSP2_PERVASIVE_RESET_VENEZIA && psp2_venezia_dev) {
+        /*
+         * ScePervasiveForDriver_A7E64C6F clears bit 0 to release the cluster -
+         * 0x81000464 is *reg &= ~bits.  Bit 0 set is
+         * therefore reset asserted.  The base is confirmed at runtime:
+         * 0x8100b094 reads 0x2802c000, and gva2gpa maps +0x30 to 0xE3101030.
+         */
+        psp2_venezia_set_reset(psp2_venezia_dev, (value & 1) != 0);
+    }
+}
+
+static const MemoryRegionOps psp2_pervasive_ops = {
+    .read = psp2_pervasive_read,
+    .write = psp2_pervasive_write,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+    .endianness = DEVICE_NATIVE_ENDIAN,
+};
+
+/* SceVeneziaMailbox00..15, registered by vnz_wrapper on INTIDs 0x50..0x5F. */
+#define PSP2_IRQ_VENEZIA_MAILBOX0   0x50
+
+static bool psp2_vnzwin_needed(void *opaque)
+{
+    return true;
+}
+
+static int psp2_vnzwin_post_load(void *opaque, int version_id)
+{
+    psp2_vnzwin_apply(opaque);
+    return 0;
+}
+
+/*
+ * A subsection, so snapshots taken before the windows were modelled still load.
+ * Restoring one leaves Venezia's windows unprogrammed, which only matters once the
+ * ARM has released the cluster.
+ */
+static const VMStateDescription vmstate_psp2_pervasive_vnzwin = {
+    .name = "psp2.pervasive/venezia-windows",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = psp2_vnzwin_needed,
+    .post_load = psp2_vnzwin_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(vnzwin, Psp2Pervasive, PSP2_VNZWIN_WORDS),
+        VMSTATE_UINT8(vnzwin_set, Psp2Pervasive),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_psp2_pervasive = {
+    .name = "psp2.pervasive",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, Psp2Pervasive, PSP2_PERVASIVE_SIZE / 4),
+        VMSTATE_UINT32(usb_ready, Psp2Pervasive),
+        VMSTATE_UINT32(usb_irq_status, Psp2Pervasive),
+        VMSTATE_BOOL(mailbox_level, Psp2Pervasive),
+        VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_psp2_pervasive_vnzwin,
+        NULL
+    }
+};
+
+static void psp2_add_pervasive(MemoryRegion *sysmem, qemu_irq *pic)
+{
+    Psp2Pervasive *p = g_new0(Psp2Pervasive, 1);
+    unsigned i;
+    /* udcd!0x81005b0c acknowledges F34 on these exact interrupt IDs. */
+    static const unsigned usb_intid[PSP2_USB_PORTS] = { 0xbe, 0xa4, 0xaa };
+
+    for (i = 0; i < PSP2_USB_PORTS; i++) {
+        p->usb_irq[i] = PSP2_IRQ(pic, usb_intid[i]);
+    }
+    qemu_register_reset(psp2_usb_phy_reset, p);
+    qemu_register_reset(psp2_vnzwin_reset, p);
+    vmstate_register(NULL, 0, &vmstate_psp2_pervasive, p);
+
+    for (i = 0; i < PSP2_MAILBOX_SLOTS; i++) {
+        p->mailbox_irq[i] = PSP2_IRQ(pic, PSP2_IRQ_VENEZIA_MAILBOX0 + i);
+    }
+
+    memory_region_init_io(&p->iomem, NULL, &psp2_pervasive_ops, p, "psp2.pervasive",
+                          PSP2_PERVASIVE_SIZE);
+    memory_region_add_subregion_overlap(sysmem, PSP2_PERVASIVE_BASE, &p->iomem, 1);
+    memory_region_init_io(&p->iomem2, NULL, &psp2_pervasive2_ops, p,
+                          "psp2.pervasive2", PSP2_PERVASIVE2_SIZE);
+    memory_region_add_subregion_overlap(sysmem, PSP2_PERVASIVE2_BASE,
+                                       &p->iomem2, 1);
+}
+
+
+/* --------------------------------------------------------------------------------------
+ * I2C0 and I2C1 (register map and bus inventory from the PS Vita developer wiki, "I2C
+ * Registers"). SceI2c0Reg 0xE0500000 and SceI2c1Reg 0xE0510000,
+ * INTID 142 and 143.
+ *
+ *   +0x00 write FIFO, +0x04 read FIFO, +0x10 device address, +0x14 command,
+ *   +0x18 speed, +0x28 interrupt status (write to clear).
+ *
+ * +0x14 is a 3-bit command in bits 0..2, the direction in bit 4 (1 = device to host) and the
+ * byte count in bits 8..16, and each command raises its own completion interrupt whose status
+ * the driver waits for. SceLowio's ksceI2cTransferWriteRead spells
+ * the sequence out:
+ *
+ *   +0x14 = (wlen << 8) | 2      write data phase        status 1
+ *   +0x14 = 5                    repeated start          status 8
+ *   +0x14 = (rlen << 8) | 0x13   read data phase         status 1
+ *   +0x14 = 4                    stop                    status 4
+ *
+ * ksceI2cTransferWrite is the same without the middle two. Command 7, written by ksceI2cInit
+ * with a zero count, resets the port and completes silently. The status value appears verbatim
+ * in +0x28, which the interrupt handler reads, turns into event flag bits and writes back.
+ *
+ * The device address at +0x10 is the 7-bit address (the driver writes `addr >> 1`): SceClockgen,
+ * which the wiki lists at 0xD2, appears there as 0x69.
+ *
+ * The devices hanging off the bus are a different matter: they are separate chips, none of whose
+ * firmware is in the dump, so what they answer is chosen here. Only the one the boot needs is
+ * modelled - the clock generator at 0xD2 on bus 0, a P1P40167 derivative whose registers
+ * SceClockgen probes at 0x80..0x82. Everything else reads as an idle bus (all ones), which is
+ * what an unpopulated address does.
+ */
+#define PSP2_I2C_BASE       0xE0500000
+#define PSP2_I2C_UNITS      2
+#define PSP2_I2C_FIFO       64
+#define PSP2_I2C_READ       0x10        /* +0x14 bit 4: device to host */
+#define PSP2_I2C_CLOCKGEN   0x69        /* 0xD2 >> 1 */
+
+/* +0x14 commands, and the +0x28 status each one completes with. */
+#define PSP2_I2C_CMD_DATA   2
+#define PSP2_I2C_CMD_DATA2  3           /* the read phase writes 0x13 */
+#define PSP2_I2C_CMD_STOP   4
+#define PSP2_I2C_CMD_RSTART 5
+#define PSP2_I2C_CMD_RESET  7
+#define PSP2_I2C_ST_DATA    1
+#define PSP2_I2C_ST_STOP    4
+#define PSP2_I2C_ST_RSTART  8
+
+typedef struct Psp2I2c {
+    MemoryRegion iomem;
+    int bus;
+    qemu_irq irq;
+    uint32_t regs[0x100 / 4];
+    uint8_t tx[PSP2_I2C_FIFO];
+    int tx_count;
+    uint8_t rx[PSP2_I2C_FIFO];
+    int rx_head, rx_count;
+    uint8_t reg_index[128];         /* register pointer latched per 7-bit address */
+    uint8_t clockgen[256];
+} Psp2I2c;
+
+/* The register file of the device at `addr`, or NULL if nothing is there. */
+static uint8_t *psp2_i2c_device(Psp2I2c *b, uint8_t addr)
+{
+    if (b->bus == 0 && addr == PSP2_I2C_CLOCKGEN) {
+        return b->clockgen;
+    }
+    qemu_log_mask(LOG_UNIMP, "psp2.i2c%d: no device at address 0x%02x\n", b->bus, addr);
+    return NULL;
+}
+
+/* One data phase: the byte count and direction come from the command word. */
+static void psp2_i2c_data(Psp2I2c *b, uint32_t cmd)
+{
+    uint8_t addr = b->regs[0x10 / 4] & 0x7f;    /* the driver writes the 7-bit address */
+    uint32_t n = MIN((cmd >> 8) & 0x1ff, PSP2_I2C_FIFO);
+    uint8_t *dev = psp2_i2c_device(b, addr);
+    uint8_t *idx = &b->reg_index[addr];
+    uint32_t i;
+
+    if (cmd & PSP2_I2C_READ) {
+        b->rx_head = b->rx_count = 0;
+        for (i = 0; i < n; i++) {
+            b->rx[b->rx_count++] = dev ? dev[(uint8_t)(*idx + i)] : 0xff;
+        }
+        *idx += n;
+    } else {
+        /* the first byte written is the register pointer, the rest is data */
+        for (i = 0; i < n && i < (uint32_t)b->tx_count; i++) {
+            if (i == 0) {
+                *idx = b->tx[0];
+            } else if (dev) {
+                dev[(uint8_t)(*idx + i - 1)] = b->tx[i];
+            }
+        }
+    }
+    qemu_log_mask(LOG_UNIMP, "psp2.i2c%d: addr 0x%02x %s %u byte(s) at reg 0x%02x\n",
+                  b->bus, addr, (cmd & PSP2_I2C_READ) ? "read" : "write", n, *idx);
+    b->tx_count = 0;
+}
+
+/* Run one +0x14 command and raise its completion interrupt. */
+static void psp2_i2c_command(Psp2I2c *b, uint32_t cmd)
+{
+    uint32_t status;
+
+    switch (cmd & 7) {
+    case PSP2_I2C_CMD_DATA:
+    case PSP2_I2C_CMD_DATA2:
+        psp2_i2c_data(b, cmd);
+        status = PSP2_I2C_ST_DATA;
+        break;
+    case PSP2_I2C_CMD_RSTART:
+        status = PSP2_I2C_ST_RSTART;
+        break;
+    case PSP2_I2C_CMD_STOP:
+        status = PSP2_I2C_ST_STOP;
+        break;
+    case PSP2_I2C_CMD_RESET:
+        b->tx_count = b->rx_head = b->rx_count = 0;
+        return;                         /* completes without an interrupt */
+    default:
+        qemu_log_mask(LOG_UNIMP, "psp2.i2c%d: unknown command 0x%08x\n", b->bus, cmd);
+        return;
+    }
+    b->regs[0x28 / 4] |= status;
+    qemu_set_irq(b->irq, 1);
+}
+
+static uint64_t psp2_i2c_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Psp2I2c *b = opaque;
+    uint32_t v;
+
+    switch (addr) {
+    case 0x04:
+        v = 0xff;
+        if (b->rx_count) {
+            v = b->rx[b->rx_head++];
+            b->rx_count--;
+        }
+        break;
+    default:
+        v = addr < sizeof(b->regs) ? b->regs[addr / 4] : 0;
+        break;
+    }
+    qemu_log_mask(LOG_UNIMP, "psp2.i2c%d: read  +0x%02" HWADDR_PRIx " = 0x%08x\n",
+                  b->bus, addr, v);
+    return v;
+}
+
+static void psp2_i2c_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
+{
+    Psp2I2c *b = opaque;
+
+    qemu_log_mask(LOG_UNIMP, "psp2.i2c%d: write +0x%02" HWADDR_PRIx " = 0x%08x\n",
+                  b->bus, addr, (uint32_t)value);
+    if (addr >= sizeof(b->regs)) {
+        return;
+    }
+    switch (addr) {
+    case 0x00:                          /* write FIFO */
+        b->regs[addr / 4] = value;
+        if (b->tx_count < PSP2_I2C_FIFO) {
+            b->tx[b->tx_count++] = value;
+        }
+        return;
+    case 0x14:
+        b->regs[addr / 4] = value;
+        psp2_i2c_command(b, value);
+        return;
+    case 0x28:                          /* interrupt status: write back to clear */
+        b->regs[addr / 4] &= ~(uint32_t)value;
+        if (!b->regs[addr / 4]) {
+            qemu_set_irq(b->irq, 0);
+        }
+        return;
+    default:
+        b->regs[addr / 4] = value;
+        return;
+    }
+}
+
+static const MemoryRegionOps psp2_i2c_ops = {
+    .read = psp2_i2c_read,
+    .write = psp2_i2c_write,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 1, .max_access_size = 4 },
+    .endianness = DEVICE_NATIVE_ENDIAN,
+};
+
+static int psp2_i2c_post_load(void *opaque, int version_id)
+{
+    Psp2I2c *b = opaque;
+
+    if (b->tx_count < 0 || b->tx_count > PSP2_I2C_FIFO ||
+        b->rx_head < 0 || b->rx_count < 0 ||
+        b->rx_head + b->rx_count > PSP2_I2C_FIFO) {
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_psp2_i2c = {
+    .name = "psp2.i2c",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = psp2_i2c_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, Psp2I2c, 0x100 / 4),
+        VMSTATE_UINT8_ARRAY(tx, Psp2I2c, PSP2_I2C_FIFO),
+        VMSTATE_INT32(tx_count, Psp2I2c),
+        VMSTATE_UINT8_ARRAY(rx, Psp2I2c, PSP2_I2C_FIFO),
+        VMSTATE_INT32(rx_head, Psp2I2c),
+        VMSTATE_INT32(rx_count, Psp2I2c),
+        VMSTATE_UINT8_ARRAY(reg_index, Psp2I2c, 128),
+        VMSTATE_UINT8_ARRAY(clockgen, Psp2I2c, 256),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void psp2_add_i2c(MemoryRegion *sysmem, int unit, qemu_irq *pic)
+{
+    Psp2I2c *b = g_new0(Psp2I2c, 1);
+    char *name = g_strdup_printf("psp2.i2c%d", unit);
+
+    b->bus = unit;
+    b->irq = PSP2_IRQ(pic, PSP2_IRQ_I2C0 + unit);
+    /*
+     * Clock generator register 0x80 is the vendor id in bits 3:0 and the revision in bits 7:4.
+     * SceClockgen's module_start only proceeds for vendors 3, 4, 7, 8, 9, 0xC and 0xF, and
+     * SceClockgenForDriver_0BA41732 needs the whole byte above 0x2e before it will report
+     * spread-spectrum support, so 0x2f is the lowest value that satisfies both.
+     */
+    b->clockgen[0x80] = 0x2f;
+    vmstate_register(NULL, unit, &vmstate_psp2_i2c, b);
+    memory_region_init_io(&b->iomem, NULL, &psp2_i2c_ops, b, name, 0x10000);
+    memory_region_add_subregion_overlap(sysmem, PSP2_I2C_BASE + unit * 0x10000, &b->iomem, 1);
+}
+
+void psp2_add_io(MemoryRegion *sysmem, qemu_irq *pic)
+{
+    static const int gpio0_irqs[PSP2_GPIO_GATES] = { 248, 249, 250, 251, 252 };
+    static const int gpio1_irqs[PSP2_GPIO_GATES] = { 253, 254, 49, 50, 51 };
+    Psp2Spi *spi[PSP2_SPI_UNITS];
+    Psp2Gpio *gpio0;
+    int n;
+
+    for (n = 0; n < PSP2_SPI_UNITS; n++) {
+        spi[n] = psp2_add_spi(sysmem, n);
+    }
+    for (n = 0; n < PSP2_I2C_UNITS; n++) {
+        psp2_add_i2c(sysmem, n, pic);
+    }
+    gpio0 = psp2_add_gpio(sysmem, 0, PSP2_GPIO0_BASE, pic, gpio0_irqs);
+    psp2_add_gpio(sysmem, 1, PSP2_GPIO1_BASE, pic, gpio1_irqs);
+    psp2_add_syscon(spi[0], gpio0);
+    psp2_add_pervasive(sysmem, pic);
+}
+
+static void psp2_io_register_types(void)
+{
+    type_register_static(&psp2_uart_info);
+}
+
+type_init(psp2_io_register_types)
