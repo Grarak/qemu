@@ -1049,6 +1049,21 @@ void sgx_event_render_end(Psp2Sgx *s)
     }
 }
 
+/*
+ * The event program for a render's end, when MASTER_EVENT_PDS_ENABLE takes either of its
+ * events: Sony's microkernel enables PIXELBE_END_RENDER and DPM_3D_MEM_FREE, Linux's
+ * psp2sgx PIXELBE_END_RENDER alone (0x0004300e). With neither the render still ends.
+ */
+void sgx_render_end_pds(Psp2Sgx *s)
+{
+    if (!(s->regs[0x4a58 / 4] & (SGX_PIXELBE_END_RENDER | SGX_DPM_3D_MEM_FREE))) {
+        return;
+    }
+    sgx_queue_pds(s, s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_EXEC) / 4] & ~15u,
+                  s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_DATA) / 4] & 31,
+                  0xc, 0, 1, sgx_event_sideband(s, SGX_CORE_BANK(0)));
+}
+
 /* Host-clear registers, as clear -> status (write one to clear). */
 static const struct {
     uint16_t clear;

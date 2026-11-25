@@ -2870,8 +2870,7 @@ done:
             isp_frame_record(isp, isp->packet[0], isp->packet[1] & ~3u,
                             ((isp->packet[2] & 0x3fff) + 1) * 2, width, height);
         }
-        failure = s->pds_count == SGX_MAX_PDS ? "PDS queue full" :
-                  (s->regs[0x4a58 / 4] & 0x40001) != 0x40001 ? "event enable" : NULL;
+        failure = s->pds_count == SGX_MAX_PDS ? "PDS queue full" : NULL;
         /*
          * The render returns its pages to the 3D free list in its own memory context,
          * BIF_BANK0 INDEX_3D (isp_directory), the one it read its control stream in.
@@ -2896,9 +2895,7 @@ done:
         s->exec.isp_executing = false;
         if (reclaimed) {
             sgx_event_render_end(s);
-            sgx_queue_pds(s, s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_EXEC) / 4] & ~15u,
-                          s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_DATA) / 4] & 31,
-                          0xc, 0, 1, sgx_event_sideband(s, SGX_CORE_BANK(0)));
+            sgx_render_end_pds(s);
             sgx_update_irq(s);
             s->isp_status = 0;
         } else {

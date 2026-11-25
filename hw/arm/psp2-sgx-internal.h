@@ -632,6 +632,7 @@ static inline void sgx_ta_context_swap(Psp2Sgx *s, SgxTaContext *c)
 
 void sgx_schedule(Psp2Sgx *s);
 void sgx_event_render_end(Psp2Sgx *s);
+void sgx_render_end_pds(Psp2Sgx *s);
 void sgx_event_ta_end(Psp2Sgx *s);
 /*
  * For the worker, between steps of its work: threads waiting for the lock, such as

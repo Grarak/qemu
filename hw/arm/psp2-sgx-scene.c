@@ -2737,15 +2737,12 @@ end_render:
                                 framebuffer, true, meta);
     }
 complete:
-    failure = s->pds_count == SGX_MAX_PDS ? "PDS queue full" :
-              (s->regs[0x4a58 / 4] & 0x40001) != 0x40001 ? "event enable" : NULL;
+    failure = s->pds_count == SGX_MAX_PDS ? "PDS queue full" : NULL;
     if (!failure && sgx_scene_reclaim(s, retained, &failure)) {
         /* Memory-free and pixel-end-render are now results of completed work.
          * The firmware's event handler performs its own fence/host notification. */
         sgx_event_render_end(s);
-        sgx_queue_pds(s, s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_EXEC) / 4] & ~15u,
-                      s->regs[(SGX_CORE_BANK(0) + SGX_OTHER_PDS_DATA) / 4] & 31,
-                      0xc, 0, 1, sgx_event_sideband(s, SGX_CORE_BANK(0)));
+        sgx_render_end_pds(s);
         sgx_update_irq(s);
         s->isp_status = 0;
     }
