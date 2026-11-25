@@ -1318,6 +1318,39 @@ static void psp2_set_headset_mic(Object *obj, bool value, Error **errp)
     psp2_headset_mic = value;
 }
 
+static bool psp2_get_ac_power(Object *obj, Error **errp)
+{
+    return psp2_ac_power;
+}
+
+static void psp2_set_ac_power(Object *obj, bool value, Error **errp)
+{
+    psp2_ac_power = value;
+}
+
+static void psp2_get_battery_level(Object *obj, Visitor *v, const char *name, void *opaque,
+                                   Error **errp)
+{
+    int32_t value = psp2_battery_level;
+
+    visit_type_int32(v, name, &value, errp);
+}
+
+static void psp2_set_battery_level(Object *obj, Visitor *v, const char *name, void *opaque,
+                                   Error **errp)
+{
+    int32_t value;
+
+    if (!visit_type_int32(v, name, &value, errp)) {
+        return;
+    }
+    if (value < 0 || value > 100) {
+        error_setg(errp, "battery-level is a percentage, 0 to 100");
+        return;
+    }
+    psp2_battery_level = value;
+}
+
 static bool psp2_get_hdmi(Object *obj, Error **errp)
 {
     return psp2_hdmi_connected;
@@ -1941,6 +1974,13 @@ static void psp2_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "headset-mic", psp2_get_headset_mic, psp2_set_headset_mic);
     object_class_property_set_description(oc, "headset-mic",
         "a plug in the headphone jack carries a microphone (the codec's detection finds one)");
+    object_class_property_add_bool(oc, "ac-power", psp2_get_ac_power, psp2_set_ac_power);
+    object_class_property_set_description(oc, "ac-power",
+        "an AC adapter on the multi connector: Syscon's power-online bit (default on)");
+    object_class_property_add(oc, "battery-level", "int", psp2_get_battery_level,
+                              psp2_set_battery_level, NULL, NULL);
+    object_class_property_set_description(oc, "battery-level",
+        "the battery's charge in percent, what Syscon's gauge reports (default 100)");
     object_class_property_add_bool(oc, "hdmi", psp2_get_hdmi, psp2_set_hdmi);
     object_class_property_set_description(oc, "hdmi",
         "a TV on the HDMI port: the ADV7533 bridge answers SceHdmi (default off)");

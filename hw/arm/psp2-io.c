@@ -1247,6 +1247,11 @@ static void psp2_syscon_resume(void *opaque)
     g_free(ctx);
 }
 
+#define PSP2_BATTERY_FULL_MAH   2212
+
+bool psp2_ac_power = true;
+int psp2_battery_level = 100;
+
 static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
                              const uint8_t *req, int req_len, uint8_t *data)
 {
@@ -1475,9 +1480,35 @@ static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
     case 0x0130:
         stl_le_p(data, 0);
         return 4;
-    case 0x0800:    /* kbl_param related */
-        stw_le_p(data, 0x0040);
+    case 0x0800:    /* bit 6 a battery, bit 1 charging (ScePower); in the KBL parameters too */
+        stw_le_p(data, 0x0040 | (psp2_ac_power && psp2_battery_level < 100 ? 0x0002 : 0));
         return 2;
+    /*
+     * The battery gauge as ScePower reads it from Syscon newer than 0x70503, at the DevKit's
+     * readings when full: 2212 mAh, 4169 mV, 29.9 C, no current, and a design capacity of 0.
+     * Below 100% the charge and the voltage scale with battery-level; the current stays 0.
+     */
+    case 0x0900:    /* remaining capacity, mAh */
+        stl_le_p(data, PSP2_BATTERY_FULL_MAH * psp2_battery_level / 100);
+        return 4;
+    case 0x0901:    /* voltage, mV */
+        stl_le_p(data, 3600 + (4169 - 3600) * psp2_battery_level / 100);
+        return 4;
+    case 0x0902:    /* charge, percent */
+        stl_le_p(data, psp2_battery_level);
+        return 4;
+    case 0x0981:    /* temperature, 0.01 C */
+        stl_le_p(data, 2990);
+        return 4;
+    case 0x0982:    /* design capacity, mAh */
+        stl_le_p(data, 0);
+        return 4;
+    case 0x0983:    /* current, mA */
+        stw_le_p(data, 0);
+        return 2;
+    case 0x098a:    /* full capacity, mAh */
+        stl_le_p(data, PSP2_BATTERY_FULL_MAH);
+        return 4;
     case 0x1100:    /* Ernie downloader version */
         stl_le_p(data, 0x00130101);
         return 4;
@@ -1520,7 +1551,7 @@ static void psp2_syscon_transact(Psp2Syscon *sc)
     n = MIN(MAX(n, 0), (int)sizeof(data));
     len = n + 2;                        /* result + data + checksum */
     memset(rsp, 0, sizeof(rsp));
-    rsp[0] = 0;                         /* Ernie status: normal mode */
+    rsp[0] = psp2_ac_power ? 0x08 : 0;  /* Ernie status: bit 3 power online */
     rsp[1] = 0;
     rsp[2] = len;
     rsp[3] = failed ? 0x20 : 0;         /* result: bit 5 marks command error */

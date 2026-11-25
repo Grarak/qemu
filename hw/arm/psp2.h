@@ -83,6 +83,12 @@ extern bool psp2_syscon_rtc_lost;
 extern bool psp2_hdmi_connected;
 /* The jack's plug carries a microphone (a headset, not headphones) */
 extern bool psp2_headset_mic;
+/*
+ * The machine's ac-power and battery-level properties: an AC adapter on the multi connector
+ * (the power-online bit of every Syscon reply) and the battery's charge in percent.
+ */
+extern bool psp2_ac_power;
+extern int psp2_battery_level;
 /* The machine's audio-stream property: the file the speaker output is recorded to. */
 extern char *psp2_audio_stream_path;
 /* The machine's camera-back and camera-front properties: framed sensor input files. */
