@@ -903,6 +903,13 @@ static const MemoryRegionOps psp2_srcmix_ops = {
  * reaches the I2S FIFO from a SrcMix output clocked at 48000.
  */
 #define PSP2_I2S_RATE_HZ        48000u
+/*
+ * SPDIF's data port takes the same 16-bit stereo frames at the same rate: from Linux on the
+ * DevKit, memory into it on request 0x1B ran at 48 kHz (docs/audio.md, SPDIF).  The firmware
+ * only feeds it from a paced SrcMix output, so before Linux nothing needed it paced.
+ */
+#define PSP2_SPDIF_PORT         0xE04D8000
+#define PSP2_SPDIF_PORT_SIZE    0x1000
 
 static Psp2AudioState *psp2_aclkgen;
 
@@ -961,6 +968,8 @@ int psp2_audio_dma_rate(hwaddr pa)
     } else if (pa >= PSP2_I2S_WINDOW_FIRST && pa <= PSP2_I2S_WINDOW_LAST &&
                ((pa & 0xffff) & ~(hwaddr)(PSP2_SRCMIX_PORT_SIZE - 1)) ==
                PSP2_I2S_FIFO) {
+        rate = PSP2_I2S_RATE_HZ;
+    } else if (pa >= PSP2_SPDIF_PORT && pa < PSP2_SPDIF_PORT + PSP2_SPDIF_PORT_SIZE) {
         rate = PSP2_I2S_RATE_HZ;
     } else {
         return -1;
