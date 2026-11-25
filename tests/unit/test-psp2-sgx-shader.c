@@ -1644,13 +1644,16 @@ static void test_fragment_paf_primary(void)
     g_assert_false(program.blend.enable);
     g_array_unref(program.spirv);
 
-    /* PA0/PA1 come from the F32 iterator, and the end move needs an F16 target. */
+    /*
+     * PA0/PA1 come from the F32 iterator, and the end move needs an F16 target: into a
+     * U8 target only a byte pack of o0 ends a program.
+     */
     g_assert_false(sgx_fragment_compile(code, 0, &f16_output, &program, &err));
     g_assert_nonnull(strstr(error_get_pretty(err), "+0x8: 00002884f004028a: read of unwritten"));
     error_free(err);
     err = NULL;
     g_assert_false(sgx_fragment_compile(code, 0, &f32_iterator, &program, &err));
-    g_assert_nonnull(strstr(error_get_pretty(err), "needs an F16 target"));
+    g_assert_nonnull(strstr(error_get_pretty(err), "is not a byte pack of output zero"));
     error_free(err);
 }
 
