@@ -1332,40 +1332,28 @@ static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
     case 0x0091:    /* write scratch pad: offset, length, data */
         return psp2_syscon_write_store(sc->scratch, sizeof(sc->scratch),
                                        req, req_len);
-    case 0x089e:    /* power reset: resume context address is scratch word 0x0c */
+    case 0x089e:
+        /*
+         * The charge LED (wiki sceSysconSetChargeLedCtrlForDriver), which ScePower
+         * sends at startup (0) and at a suspend (1) on the boards before the PCH-2000;
+         * the PCH-2000 drives its LED with ksceSysconCtrlDolceLED instead.  Ernie
+         * decides a resume at the power-off edge, command 0x00c0 below.
+         */
         if (req_len != 1) {
             return -1;
         }
         sc->resume_context_pa = ldl_le_p(sc->scratch + 0x0c);
         if (psp2_genuine_boot_chain) {
-            /*
-             * The reset edge: Ernie restarts the SoC, First Loader and Second
-             * Loader run again (psp2.c psp2_second_loader_reset) and SKBL takes
-             * the resume path from the scratch word itself.  A suspend request
-             * with a published context wakes with the resume factor.
-             */
-            if (req[0] == 0) {
-                /* ScePower sends this at startup; it is not a reset edge. */
+            if (req[0] == 0 || req[0] == 1) {
                 return 0;
             }
-            sc->wakeup_factor = (req[0] == 1 && sc->resume_context_pa) ?
-                                0xff80 : 0xff14;
+            sc->wakeup_factor = 0xff14;
             sc->reset_context_pa = sc->resume_context_pa;
             sc->resume_context_pa = 0;
-            if (req[0] == 1) {
-                /*
-                 * Suspend: Ernie only takes note.  The kernel saves its CP15
-                 * state into the context block after this command, then the
-                 * SKBL power-off routine (SMC, scratchpad 0x1f000000) puts
-                 * the DRAM into self refresh and sends command 0x00c0, which
-                 * is the real power-off edge (see below).
-                 */
-                return 0;
-            }
             /*
-             * Other reset requests: the ARM side keeps running for a while.
-             * Hold the reset edge until every CPU has halted, with a bound
-             * in guest time in case one never does.
+             * Other values: the ARM side keeps running for a while.  Hold the
+             * reset edge until every CPU has halted, with a bound in guest time in
+             * case one never does.
              */
             sc->reset_deadline_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                                     500 * (NANOSECONDS_PER_SECOND / 1000);
@@ -1414,6 +1402,15 @@ static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
             psp2_syscon_cp_sense(sc);
             return 0;
         }
+        /*
+         * A suspend (mode 1) or a soft reset (0x11) wakes with the resume factor
+         * when the kernel published its context at scratch word 0x0c (command
+         * 0x0091) before the edge; First and Second Loader then run again (psp2.c
+         * psp2_second_loader_reset) and SKBL resumes from that word.
+         */
+        if (req[0] == 1 || req[0] == 0x11) {
+            sc->wakeup_factor = ldl_le_p(sc->scratch + 0x0c) ? 0xff80 : 0xff14;
+        }
         if (req[0] != 1) {
             /*
              * Not a suspend.  Mode 0x11 is ksceSysconResetDevice type 17,
@@ -1422,9 +1419,8 @@ static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
              * firmware's scePowerRequestSuspendTouchAndGo and xerpi's
              * bare-metal loader use it.  Ernie restarts the SoC by itself, no
              * power button involved.  The wakeup factor it reports afterwards
-             * is not documented; we keep the one decided at 0x089e from the
-             * published context (0xff80), so Second Loader takes the plain
-             * resume path.
+             * is not documented; the model takes the suspend's, decided above,
+             * so Second Loader takes the plain resume path.
              */
             if (req[0] != 0x11) {
                 /*
