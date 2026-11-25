@@ -2547,14 +2547,27 @@ static bool frag_compile(const uint64_t *code, uint32_t entry_pc,
                 if (!operations || !frag_vector(f, vec, operations, &local)) {
                     goto unsupported;
                 }
-                if (vec->end) {
-                    if (!output_f16 && !output_f32) {
-                        FRAG_FAIL("vector end instruction needs an F16 target");
-                    }
+                if (vec->end && (output_f16 || output_f32)) {
                     output = frag_end_float(f, output_f32, &local);
                     if (!output) {
                         goto unsupported;
                     }
+                } else if (vec->end) {
+                    /*
+                     * A U8 target takes o0's bytes as they are: Mesa's programs end on
+                     * a VPCK of the colour into normalised bytes there. An undefined
+                     * half leaves its two bytes' lanes undefined.
+                     */
+                    const uint8_t halves = f->o_initialized[0] ? 0 : f->o_undefined[0];
+
+                    if (vec->dest.norm8 != SGX_VEC_NORM8_U8 ||
+                        vec->dest.bank != SGX_VEC_OUTPUT || vec->dest.number != 0) {
+                        FRAG_FAIL("vector end instruction into a U8 target is not a byte "
+                                  "pack of output zero");
+                    }
+                    output = frag_color(f, SPV_OP(m, SPV_OP_EXT_INST, m->type_vec4, m->glsl,
+                                                  GLSL_UNPACK_UNORM4X8, f->o[0]),
+                                        (halves & 1 ? 3 : 0) | (halves & 2 ? 12 : 0));
                 }
                 continue;
             }
