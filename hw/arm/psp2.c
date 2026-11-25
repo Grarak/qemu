@@ -95,6 +95,8 @@ static char *skbl_auth_self;
 static char *skbl_prog_rvk;
 static char *syscon_nvs_path;
 static char *syscon_input;
+/* The chardev id the Robin's Bluetooth function talks H4 over */
+static char *robin_bt;
 static char *syscon_touch;
 /*
  * The booted firmware's system version, major and minor as BCD (0x03650000 for
@@ -801,6 +803,15 @@ static void psp2_add_sdhci(hwaddr base, qemu_irq irq, DriveInfo *dinfo,
             qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo),
                                     &error_fatal);
         }
+        if (robin && robin_bt) {
+            Chardev *chr = qemu_chr_find(robin_bt);
+
+            if (!chr) {
+                error_report("psp2: robin-bt: no chardev '%s'", robin_bt);
+                exit(1);
+            }
+            qdev_prop_set_chr(card, "bt-hci", chr);
+        }
         qdev_realize_and_unref(card, qdev_get_child_bus(dev, "sd-bus"), &error_fatal);
         if (robin) {
             qdev_connect_gpio_out_named(card, "sdio-irq", 0,
@@ -1284,6 +1295,17 @@ static void psp2_set_syscon_input(Object *obj, const char *value, Error **errp)
 {
     g_free(syscon_input);
     syscon_input = g_strdup(value);
+}
+
+static char *psp2_get_robin_bt(Object *obj, Error **errp)
+{
+    return g_strdup(robin_bt);
+}
+
+static void psp2_set_robin_bt(Object *obj, const char *value, Error **errp)
+{
+    g_free(robin_bt);
+    robin_bt = g_strdup(value);
 }
 
 static bool psp2_get_hdmi(Object *obj, Error **errp)
@@ -1848,6 +1870,10 @@ static void psp2_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "syscon-nvs",
         "raw 0x400-byte secure or 0xb60-byte complete Syscon NVS image; "
         "writes remain local to the running machine and snapshots");
+    object_class_property_add_str(oc, "robin-bt", psp2_get_robin_bt, psp2_set_robin_bt);
+    object_class_property_set_description(oc, "robin-bt",
+        "id of a chardev the WLAN/BT module's Bluetooth function talks H4 over; "
+        "without it the function has no radio");
     object_class_property_add_str(oc, "syscon-input",
                                   psp2_get_syscon_input,
                                   psp2_set_syscon_input);

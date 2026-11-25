@@ -57,6 +57,7 @@
 #include "sdmmc-internal.h"
 #include "trace.h"
 #include "crypto/hmac.h"
+#include "chardev/char-fe.h"
 
 //#define DEBUG_SD 1
 
@@ -3396,6 +3397,7 @@ static void emmc_class_init(ObjectClass *klass, const void *data)
  * 3 = SCO, 4 = HCI event, 0xfe = Marvell vendor command or event. */
 #define ROBIN_BT_PKT_COMMAND     1
 #define ROBIN_BT_PKT_ACL         2
+#define ROBIN_BT_PKT_SCO         3
 #define ROBIN_BT_PKT_EVENT       4
 #define ROBIN_BT_PKT_VENDOR      0xfe
 #define ROBIN_BT_REG_CFG         0x00    /* bit 1: host power up (wake) */
@@ -3500,6 +3502,14 @@ typedef struct Psp2RobinState {
     /* Bluetooth function: the host packet being assembled from 0x80-byte blocks. */
     uint8_t bt_host[ROBIN_WORK_CHUNK];
     unsigned bt_host_len;
+    /*
+     * With the bt-hci chardev, a radio: HCI commands other than Marvell's (OGF 0x3f), ACL and
+     * SCO go out as H4, and what comes back is queued as card packets.
+     */
+    CharFrontend bt_chr;
+    QEMUBH *bt_accept_bh;
+    uint8_t bt_rx[ROBIN_BT_EVENT_SIZE];
+    unsigned bt_rx_len;
     uint16_t upload_len[ROBIN_NUM_FUNCS + 1];
     bool wlan_hs_event_pending;
     bool wlan_scan_event_pending;   /* an extended scan's report is due */
@@ -4137,6 +4147,9 @@ static void robin_bt_upload_locked(Psp2RobinState *s)
     memcpy(s->upload[ROBIN_BT_FUNC], s->bt_events[s->bt_event_head], len);
     s->bt_event_head = (s->bt_event_head + 1) % ROBIN_BT_EVENT_DEPTH;
     s->bt_event_count--;
+    if (s->bt_accept_bh) {
+        qemu_bh_schedule(s->bt_accept_bh);
+    }
     s->upload_len[ROBIN_BT_FUNC] = len;
     /* rx unit register 0x63 reads 1: the length is in two-byte units */
     s->regs[ROBIN_BT_FUNC][ROBIN_BT_REG_RX_LEN] = (len + 1) / 2;
@@ -4199,6 +4212,13 @@ static void robin_bt_command_locked(Psp2RobinState *s, const uint8_t *packet,
         return;
     }
     hdr_len = packet[0] | packet[1] << 8 | packet[2] << 16;
+    if (s->bt_accept_bh && hdr_len > 4 && hdr_len <= length &&
+        (packet[3] == ROBIN_BT_PKT_ACL || packet[3] == ROBIN_BT_PKT_SCO ||
+         (packet[3] == ROBIN_BT_PKT_COMMAND && lduw_le_p(packet + 4) < 0xfc00))) {
+        qemu_chr_fe_write_all(&s->bt_chr, packet + 3, 1);
+        qemu_chr_fe_write_all(&s->bt_chr, packet + 4, hdr_len - 4);
+        return;
+    }
     if (packet[3] == ROBIN_BT_PKT_ACL) {
         return;                         /* no connection can exist: dropped */
     }
@@ -4413,6 +4433,69 @@ static void robin_bt_command_locked(Psp2RobinState *s, const uint8_t *packet,
     default:
         break;
     }
+}
+
+static void robin_bt_accept_bh(void *opaque)
+{
+    Psp2RobinState *s = opaque;
+
+    qemu_chr_fe_accept_input(&s->bt_chr);
+}
+
+static int robin_bt_can_read(void *opaque)
+{
+    Psp2RobinState *s = opaque;
+    int room;
+
+    qemu_mutex_lock(&s->chip_lock);
+    room = s->bt_event_count < ROBIN_BT_EVENT_DEPTH;
+    qemu_mutex_unlock(&s->chip_lock);
+    return room;
+}
+
+/* The whole H4 packet's length once its header is in bt_rx, else 0 */
+static unsigned robin_bt_h4_len(const uint8_t *p, unsigned n)
+{
+    switch (p[0]) {
+    case ROBIN_BT_PKT_EVENT:
+        return n >= 3 ? 3 + p[2] : 0;
+    case ROBIN_BT_PKT_ACL:
+        return n >= 5 ? 5 + lduw_le_p(p + 3) : 0;
+    case ROBIN_BT_PKT_SCO:
+        return n >= 4 ? 4 + p[3] : 0;
+    }
+    return 0;
+}
+
+static void robin_bt_read(void *opaque, const uint8_t *buf, int size)
+{
+    Psp2RobinState *s = opaque;
+    int i;
+
+    qemu_mutex_lock(&s->chip_lock);
+    for (i = 0; i < size; i++) {
+        unsigned want;
+
+        if (!s->bt_rx_len && buf[i] != ROBIN_BT_PKT_EVENT && buf[i] != ROBIN_BT_PKT_ACL &&
+            buf[i] != ROBIN_BT_PKT_SCO) {
+            error_report("psp2.robin: bt-hci sent packet type %u", buf[i]);
+            continue;
+        }
+        s->bt_rx[s->bt_rx_len++] = buf[i];
+        want = robin_bt_h4_len(s->bt_rx, s->bt_rx_len);
+        if (want && want + 3 > ROBIN_BT_EVENT_SIZE) {
+            /* a card packet is the H4 one less its type byte plus a four-byte header */
+            error_report("psp2.robin: bt-hci packet of %u bytes is longer than a card packet",
+                         want);
+            s->bt_rx_len = 0;
+            continue;
+        }
+        if (want && s->bt_rx_len == want) {
+            robin_bt_queue_locked(s, s->bt_rx[0], s->bt_rx + 1, want - 1);
+            s->bt_rx_len = 0;
+        }
+    }
+    qemu_mutex_unlock(&s->chip_lock);
 }
 
 static void robin_service_work_locked(Psp2RobinState *s, unsigned func,
@@ -4951,6 +5034,7 @@ static void robin_reset(DeviceState *dev)
     s->bt_event_head = 0;
     s->bt_event_count = 0;
     s->bt_host_len = 0;
+    s->bt_rx_len = 0;
     timer_del(s->bt_inquiry_timer);
     s->regs[ROBIN_BT_FUNC][0x63] = 1;   /* rx unit: two-byte lengths in 0x62 */
     s->xfer_remaining = 0;
@@ -5016,6 +5100,11 @@ static void robin_realize(DeviceState *dev, Error **errp)
     s->tx_bh = qemu_bh_new(robin_tx_bh, s);
     s->rx_bh = qemu_bh_new(robin_rx_bh, s);
     s->bt_inquiry_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, robin_bt_inquiry_done, s);
+    if (qemu_chr_fe_backend_connected(&s->bt_chr)) {
+        s->bt_accept_bh = qemu_bh_new(robin_bt_accept_bh, s);
+        qemu_chr_fe_set_handlers(&s->bt_chr, robin_bt_can_read, robin_bt_read, NULL, NULL,
+                                 s, NULL, true);
+    }
     qemu_macaddr_default_if_unset(&s->conf.macaddr);
     if (s->conf.peers.ncs[0]) {
         s->nic = qemu_new_nic(&robin_net_info, &s->conf,
@@ -5127,6 +5216,8 @@ static const Property robin_properties[] = {
     /* An open access point for scans to find; none when unset. */
     DEFINE_PROP_STRING("ssid", Psp2RobinState, ssid),
     DEFINE_PROP_UINT8("channel", Psp2RobinState, channel, 6),
+    /* A radio for the Bluetooth function: H4 over a chardev */
+    DEFINE_PROP_CHR("bt-hci", Psp2RobinState, bt_chr),
 };
 
 static void robin_instance_init(Object *obj)
