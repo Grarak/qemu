@@ -277,12 +277,22 @@ typedef struct Psp2Spi {
 } Psp2Spi;
 
 static Psp2Spi *psp2_oled_spi;
+/* The PCH-2000's backlight registers; NULL on the OLED models. */
+static const uint8_t *psp2_lcd_backlight;
 
+static bool psp2_lcd_model(void)
+{
+    return psp2_hardware_info() == PSP2_PCH2000_HARDWARE_INFO;
+}
+
+/* The panel shows its picture: awake and on, and on the LCD with its backlight lit. */
 bool psp2_oled_visible(void)
 {
     return psp2_oled_spi && !psp2_oled_spi->oled_sleep &&
            psp2_oled_spi->oled_on &&
-           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= psp2_oled_spi->oled_ready_ns;
+           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= psp2_oled_spi->oled_ready_ns &&
+           (!psp2_lcd_backlight ||
+            ((psp2_lcd_backlight[0x0e] & 1) && psp2_lcd_backlight[0x05]));
 }
 
 static void psp2_oled_input(Psp2Spi *s, unsigned bit)
@@ -330,7 +340,21 @@ static const uint8_t psp2_oled_ddb[5] = { 0x00, 0x00, 0x00, 0x00, 0xff };
 
 static int psp2_spi_slave_bit(Psp2Spi *s, uint64_t pos)
 {
-    if (s->unit != 2 || s->oled_command != 0xa1 || pos < 18) {
+    if (s->unit != 2 || s->oled_command != 0xa1) {
+        return 0;
+    }
+    /*
+     * The PCH-2000's LCD answers read_DDB_start with plain bytes, most significant bit
+     * first, from the bit after the command's nine: SceLcd drops nine bits of the first
+     * word it receives and bit-reverses each byte after them.
+     */
+    if (psp2_lcd_model()) {
+        if (pos < 9 || (pos - 9) / 8 >= ARRAY_SIZE(psp2_oled_ddb)) {
+            return 0;
+        }
+        return (psp2_oled_ddb[(pos - 9) / 8] >> (7 - (pos - 9) % 8)) & 1;
+    }
+    if (pos < 18) {
         return 0;
     }
     pos -= 18;
@@ -1274,6 +1298,9 @@ static int psp2_syscon_reply(Psp2Syscon *sc, uint16_t cmd,
         return 4;
     case 0x0005:    /* hardware info: captured PDEL DevKit, see kbl_param above */
         stl_le_p(data, psp2_hardware_info());
+        return 4;
+    case 0x0006:    /* hardware info 2, firmware 2.10 on */
+        stl_le_p(data, psp2_hardware_info2());
         return 4;
     case 0x0010:    /* wakeup factor: 0xff14 cold boot, 0xff80 resume */
         stw_le_p(data, sc->wakeup_factor);
@@ -2870,6 +2897,11 @@ static void psp2_add_pervasive(MemoryRegion *sysmem, qemu_irq *pic,
 #define PSP2_I2C_READ       0x10        /* +0x14 bit 4: device to host */
 #define PSP2_I2C_CODEC      0x1a        /* 0x34 >> 1, WM1803E/WM8962-like */
 #define PSP2_I2C_CLOCKGEN   0x69        /* 0xD2 >> 1 */
+/*
+ * The PCH-2000 LCD's backlight on bus 1 (0xC8 >> 1), as SceLcd drives it: register 0x0e
+ * switches it on (1) and off (0), register 0x05 is the level, raised in steps of 0x40.
+ */
+#define PSP2_I2C_BACKLIGHT  0x64
 #define PSP2_CODEC_REGS     0x10000
 #define PSP2_CODEC_WSEQ_STATUS 0x005d
 /*
@@ -2907,6 +2939,7 @@ typedef struct Psp2I2c {
     int rx_head, rx_count;
     uint8_t reg_index[128];         /* register pointer latched per 7-bit address */
     uint8_t clockgen[256];
+    uint8_t backlight[256];         /* bus 1 on the PCH-2000 */
     uint16_t codec_index;
     uint16_t codec[PSP2_CODEC_REGS];
 } Psp2I2c;
@@ -3105,6 +3138,9 @@ static uint8_t *psp2_i2c_device(Psp2I2c *b, uint8_t addr)
 {
     if (b->bus == 0 && addr == PSP2_I2C_CLOCKGEN) {
         return b->clockgen;
+    }
+    if (b->bus == 1 && addr == PSP2_I2C_BACKLIGHT && psp2_lcd_model()) {
+        return b->backlight;
     }
     qemu_log_mask(LOG_UNIMP, "psp2.i2c%d: no device at address 0x%02x\n", b->bus, addr);
     return NULL;
@@ -3335,6 +3371,24 @@ static int psp2_i2c_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool psp2_i2c_backlight_needed(void *opaque)
+{
+    const Psp2I2c *b = opaque;
+
+    return b->bus == 1 && psp2_lcd_model();
+}
+
+static const VMStateDescription vmstate_psp2_i2c_backlight = {
+    .name = "psp2.i2c/backlight",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = psp2_i2c_backlight_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(backlight, Psp2I2c, 256),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_psp2_i2c = {
     .name = "psp2.i2c",
     .version_id = 2,
@@ -3352,6 +3406,10 @@ static const VMStateDescription vmstate_psp2_i2c = {
         VMSTATE_UINT16_V(codec_index, Psp2I2c, 2),
         VMSTATE_UINT16_ARRAY_V(codec, Psp2I2c, PSP2_CODEC_REGS, 2),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_psp2_i2c_backlight,
+        NULL
     }
 };
 
@@ -3372,6 +3430,9 @@ static void psp2_add_i2c(MemoryRegion *sysmem, int unit, qemu_irq *pic)
     if (unit == 1) {
         /* not in the snapshot: an opt-in device, and old snapshots lack it */
         psp2_adv_init();
+        if (psp2_lcd_model()) {
+            psp2_lcd_backlight = b->backlight;
+        }
     }
     /* The DevKit's WM8962: customer id 0, revision D (R1 bits 15:12 and 11:9) */
     b->codec[0x01] = 0x069f;

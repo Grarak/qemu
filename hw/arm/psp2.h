@@ -45,7 +45,12 @@ typedef struct DriveInfo DriveInfo;
  */
 #define PSP2_DEVKIT_HARDWARE_INFO 0x00416000
 #define PSP2_PCH1000_HARDWARE_INFO 0x00406000
+/* USS-1001, the first PCH-2000 board; its hardware info 2 is 7 (the wiki's KBL_Param). */
+#define PSP2_PCH2000_HARDWARE_INFO 0x00805038
+#define PSP2_PCH2000_HARDWARE_INFO2 7
 uint32_t psp2_hardware_info(void);
+/* Syscon command 6 and the KBL parameters' +0xe8: 0 on a PCH-1000 (IRS-002). */
+uint32_t psp2_hardware_info2(void);
 #define PSP2_UART_BASE      0xE2030000
 #define PSP2_UART_STRIDE    0x10000
 #define PSP2_NUARTS         7

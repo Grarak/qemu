@@ -75,12 +75,22 @@ static const struct { const char *name; uint16_t dtype; } psp2_kits[] = {
     { "test",    0x0001 },      /* ksceSblAimgrIsTest                        */
 };
 static uint16_t psp2_dtype = 0x0101;    /* the firmware booted is the DevKit build */
-static bool psp2_pch1000;
+static bool psp2_retail, psp2_pch2000;
 
 uint32_t psp2_hardware_info(void)
 {
-    return psp2_pch1000 ? PSP2_PCH1000_HARDWARE_INFO :
-                         PSP2_DEVKIT_HARDWARE_INFO;
+    return psp2_pch2000 ? PSP2_PCH2000_HARDWARE_INFO :
+           psp2_retail ? PSP2_PCH1000_HARDWARE_INFO : PSP2_DEVKIT_HARDWARE_INFO;
+}
+
+uint32_t psp2_hardware_info2(void)
+{
+    return psp2_pch2000 ? PSP2_PCH2000_HARDWARE_INFO2 : 0;
+}
+
+static const char *psp2_model_name(void)
+{
+    return psp2_pch2000 ? "PCH-2000" : psp2_retail ? "PCH-1000" : "DevKit";
 }
 /*
  * Optional full ARM secure boot.  This names the common prefix of the four
@@ -220,11 +230,11 @@ static void psp2_build_kbl_param(uint8_t *b)
     b[0x40 + (0xc4 >> 3)] |= 1 << (0xc4 & 7); /* dip switch 0xc4: UART debug output on */
     /* NSKBL selects 0x3fe00000 rather than 0x1fe00000 usable DRAM
      * through SCE_DIPSW_ENABLE_TOOL_PHYMEMPART, independently of +0x64. */
-    if (!psp2_pch1000) {
+    if (!psp2_retail) {
         b[0x40 + (0xd2 >> 3)] |= 1 << (0xd2 & 7);
     }
     stl_le_p(b + 0x60, 0x40200000);        /* dram_base */
-    stl_le_p(b + 0x64, (psp2_pch1000 ? PSP2_RETAIL_DRAM_SIZE :
+    stl_le_p(b + 0x64, (psp2_retail ? PSP2_RETAIL_DRAM_SIZE :
                         PSP2_DRAM_SIZE) - 2 * MiB);
     stl_le_p(b + 0x80, 0x40000000);        /* secure_kernel_enp_addr (handed to F00D, unused) */
     stl_le_p(b + 0x84, 0x8400);
@@ -275,6 +285,7 @@ static void psp2_build_kbl_param(uint8_t *b)
     stl_le_p(b + 0xcc, 0x74ffbfff);        /* controls: no button held */
     stl_le_p(b + 0xd4, psp2_hardware_info());
     stl_le_p(b + 0xd8, 0x00000004);        /* power info: started by the power button, no charger */
+    stl_le_p(b + 0xe8, psp2_hardware_info2());
     stl_le_p(b + 0xfc, 0xcbac03aa);        /* magic */
 }
 
@@ -987,19 +998,19 @@ static void psp2_init(MachineState *machine)
     }
 
     /* Memory */
-    uint64_t expected_ram = psp2_pch1000 ? PSP2_RETAIL_DRAM_SIZE :
+    uint64_t expected_ram = psp2_retail ? PSP2_RETAIL_DRAM_SIZE :
                                          PSP2_DRAM_SIZE;
 
     if (machine->ram_size != expected_ram) {
         error_report("psp2: %s requires %" PRIu64 " MiB RAM",
-                     psp2_pch1000 ? "PCH-1000" : "DevKit",
+                     psp2_model_name(),
                      expected_ram / MiB);
         exit(1);
     }
-    if (psp2_pch1000 && (psp2_dtype != 0x0301 || drive_get(IF_SD, 0, 3) ||
+    if (psp2_retail && (psp2_dtype != 0x0301 || drive_get(IF_SD, 0, 3) ||
                         cp_usb || (usb_host && usb_bus != 2))) {
-        error_report("psp2: PCH-1000 requires retail identity and has no "
-                     "CP board or mini-USB port; use usb-bus=2");
+        error_report("psp2: %s requires retail identity and has no "
+                     "CP board or mini-USB port; use usb-bus=2", psp2_model_name());
         exit(1);
     }
     memory_region_add_subregion(sysmem, PSP2_DRAM_BASE, machine->ram);
@@ -1066,7 +1077,7 @@ static void psp2_init(MachineState *machine)
     psp2_add_coresight(sysmem);
     psp2_add_pa(sysmem);
     psp2_add_io(sysmem, pic, syscon_nvs_path, syscon_input, syscon_touch,
-                psp2_dtype == 0x0101, !psp2_pch1000);
+                psp2_dtype == 0x0101, !psp2_retail);
     psp2_add_udcs(sysmem, pic);
     if (usb_host || usb_ip) {
         unsigned ip_bus = usb_ip_bus ? usb_ip_bus : usb_bus;
@@ -1096,7 +1107,7 @@ static void psp2_init(MachineState *machine)
             psp2_add_usb_host(usb_ip ? ip_bus : usb_bus, chr, usb_ip);
         }
     }
-    psp2_add_lpddr(sysmem, !psp2_pch1000);
+    psp2_add_lpddr(sysmem, !psp2_retail);
     /* With the CP board below, the board hosts the debug SDIO cards. */
     psp2_add_debug_sdio(sysmem, pic, drive_get(IF_SD, 0, 3) != NULL, debug_sdio);
     psp2_add_dmacs(sysmem, pic);
@@ -2051,7 +2062,7 @@ static const TypeInfo psp2_machine_type = {
 
 static void psp2_pch1000_instance_init(Object *obj)
 {
-    psp2_pch1000 = true;
+    psp2_retail = true;
     psp2_dtype = 0x0301;
     usb_bus = 2;
 }
@@ -2071,10 +2082,37 @@ static const TypeInfo psp2_pch1000_machine_type = {
     .class_init = psp2_pch1000_class_init,
 };
 
+/*
+ * The PCH-2000: an LCD on the OLED's SPI2 command link and DSI0, its backlight on I2C
+ * bus 1, and the same RAM as the PCH-1000. Hardware info type 0x80 selects SceLcd
+ * instead of SceOled.
+ */
+static void psp2_pch2000_instance_init(Object *obj)
+{
+    psp2_pch1000_instance_init(obj);
+    psp2_pch2000 = true;
+}
+
+static void psp2_pch2000_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "PlayStation Vita PCH-2000 LCD (retail)";
+    mc->default_ram_size = PSP2_RETAIL_DRAM_SIZE;
+}
+
+static const TypeInfo psp2_pch2000_machine_type = {
+    .name = MACHINE_TYPE_NAME("psp2-pch2000"),
+    .parent = MACHINE_TYPE_NAME("psp2"),
+    .instance_init = psp2_pch2000_instance_init,
+    .class_init = psp2_pch2000_class_init,
+};
+
 static void psp2_register_types(void)
 {
     type_register_static(&psp2_machine_type);
     type_register_static(&psp2_pch1000_machine_type);
+    type_register_static(&psp2_pch2000_machine_type);
 }
 
 type_init(psp2_register_types)
