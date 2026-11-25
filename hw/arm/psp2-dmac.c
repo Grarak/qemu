@@ -680,6 +680,15 @@ static void psp2_dmac_audio_tick(Psp2DmacChan *channel)
         channel->audio_pending = false;
         channel->audio_servicing = false;
         if (channel->chaining) {
+            /*
+             * A tag with the interrupt bit raises it as it ends and the chain runs on: Linux's
+             * ring of tags, which never ends, gets one interrupt a period on the DevKit.
+             */
+            if (channel->want_irq) {
+                channel->want_irq = false;
+                channel->intr_status |= PSP2_DMAC_STAT_COMPLETE;
+                psp2_dmac_update_irq(channel);
+            }
             psp2_dmac_run_chain(channel, channel->chain_ref);
         } else {
             psp2_dmac_complete(channel, channel->want_irq);
@@ -726,6 +735,8 @@ static bool psp2_dmac_dispatch(Psp2DmacChan *channel, uint32_t source,
         channel->audio_phase = 0;
         channel->audio_last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         channel->want_irq |= (command & PSP2_DMAC_CMD_INTR) != 0;
+        /* A paced tag takes its time: the hop limit only stops chains of instant ones */
+        channel->chain_hops = 0;
         psp2_dmac_audio_schedule(channel);
         psp2_dmac_audio_trace(channel, "start");
         return true;
@@ -805,6 +816,13 @@ static uint64_t psp2_dmac_read(void *opaque, hwaddr addr, unsigned size)
             break;
         case 0x28:
             value = c->intr_status;
+            break;
+        case 0x48:
+            /* A paced transfer's bytes left, with its modulo fields (DevKit) */
+            value = c->audio_pending ?
+                (c->audio_length & 0xff000000u) |
+                ((c->audio_length & 0x00ffffff) - c->audio_offset) :
+                c->regs[off / 4];
             break;
         case 0x3c:
             if (d->crypto) {
