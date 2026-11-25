@@ -2831,6 +2831,9 @@ static void psp2_add_pervasive(MemoryRegion *sysmem, qemu_irq *pic,
 #define PSP2_I2C_CLOCKGEN   0x69        /* 0xD2 >> 1 */
 #define PSP2_CODEC_REGS     0x10000
 #define PSP2_CODEC_WSEQ_STATUS 0x005d
+/* R15 reads the device ID whatever was written; a write there resets the chip */
+#define PSP2_CODEC_ID       0x000f
+#define PSP2_CODEC_ID_VALUE 0x6243
 
 /* +0x14 commands, and the +0x28 status each one completes with. */
 #define PSP2_I2C_CMD_DATA   2
@@ -3071,7 +3074,7 @@ static void psp2_i2c_codec_data(Psp2I2c *b, uint32_t cmd, uint32_t n)
         b->rx_head = b->rx_count = 0;
         for (i = 0; i < n; i++) {
             uint16_t reg = b->codec_index + i / 2;
-            uint16_t value = b->codec[reg];
+            uint16_t value = reg == PSP2_CODEC_ID ? PSP2_CODEC_ID_VALUE : b->codec[reg];
 
             if (reg == PSP2_CODEC_WSEQ_STATUS) {
                 value &= ~1;       /* WSEQ_BUSY */
@@ -3304,8 +3307,8 @@ static void psp2_add_i2c(MemoryRegion *sysmem, int unit, qemu_irq *pic)
         /* not in the snapshot: an opt-in device, and old snapshots lack it */
         psp2_adv_init();
     }
-    /* WM8962-compatible reset value: customer id 0, chip revision 2. */
-    b->codec[0x01] = 0x049f;
+    /* The DevKit's WM8962: customer id 0, revision D (R1 bits 15:12 and 11:9) */
+    b->codec[0x01] = 0x069f;
     b->codec[PSP2_CODEC_WSEQ_STATUS] = 0;
     vmstate_register(NULL, unit, &vmstate_psp2_i2c, b);
     memory_region_init_io(&b->iomem, NULL, &psp2_i2c_ops, b, name, 0x10000);
