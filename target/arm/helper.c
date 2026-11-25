@@ -9256,6 +9256,8 @@ static void arm_cpu_do_interrupt_aarch32(CPUState *cs)
         }
         break;
     case EXCP_SMC:
+        trace_arm_smc(cs->cpu_index, env->regs[12], env->regs[0], env->regs[1], env->regs[2],
+                      env->regs[3], env->regs[14], env->regs[15]);
         new_mode = ARM_CPU_MODE_MON;
         addr = 0x08;
         mask = CPSR_A | CPSR_I | CPSR_F;
