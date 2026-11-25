@@ -1026,6 +1026,21 @@ static bool frag_vec_write_norm8(FragmentState *f, const SgxVecInsn *vec,
         }
     }
     frag_store(f, dest->bank, word, bits, next);
+    /*
+     * The word now holds bytes, as after the other U8 pack form: a SOP2 or the end
+     * reads it packed, and an F16 read of a primary or temporary takes the undefined
+     * path instead of reading bytes as halves.
+     */
+    if (dest->bank == SGX_VEC_OUTPUT) {
+        f->packed_output[word] = true;
+        f->o_packed_undefined[word] = (next & 1 ? 3 : 0) | (next & 2 ? 12 : 0);
+    } else if (!next && dest->bank == SGX_VEC_PRIMARY) {
+        f->packed[word] = true;
+        f->initialized[word] = false;
+    } else if (!next) {
+        f->packed_temp[word] = true;
+        f->r_initialized[word] = false;
+    }
     return true;
 }
 
@@ -2555,11 +2570,8 @@ static bool frag_compile(const uint64_t *code, uint32_t entry_pc,
                 } else if (vec->end) {
                     /*
                      * A U8 target takes o0's bytes as they are: Mesa's programs end on
-                     * a VPCK of the colour into normalised bytes there. An undefined
-                     * half leaves its two bytes' lanes undefined.
+                     * a VPCK of the colour into normalised bytes there.
                      */
-                    const uint8_t halves = f->o_initialized[0] ? 0 : f->o_undefined[0];
-
                     if (vec->dest.norm8 != SGX_VEC_NORM8_U8 ||
                         vec->dest.bank != SGX_VEC_OUTPUT || vec->dest.number != 0) {
                         FRAG_FAIL("vector end instruction into a U8 target is not a byte "
@@ -2567,7 +2579,7 @@ static bool frag_compile(const uint64_t *code, uint32_t entry_pc,
                     }
                     output = frag_color(f, SPV_OP(m, SPV_OP_EXT_INST, m->type_vec4, m->glsl,
                                                   GLSL_UNPACK_UNORM4X8, f->o[0]),
-                                        (halves & 1 ? 3 : 0) | (halves & 2 ? 12 : 0));
+                                        f->o_packed_undefined[0]);
                 }
                 continue;
             }
