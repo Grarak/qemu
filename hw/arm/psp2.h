@@ -81,6 +81,8 @@ uint32_t psp2_hardware_info(void);
 extern bool psp2_syscon_rtc_lost;
 /* The machine's hdmi property: a TV on the HDMI port, where the ADV7533 bridge answers. */
 extern bool psp2_hdmi_connected;
+/* The jack's plug carries a microphone (a headset, not headphones) */
+extern bool psp2_headset_mic;
 /* The machine's audio-stream property: the file the speaker output is recorded to. */
 extern char *psp2_audio_stream_path;
 /* The machine's camera-back and camera-front properties: framed sensor input files. */

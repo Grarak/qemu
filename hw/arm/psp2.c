@@ -1308,6 +1308,16 @@ static void psp2_set_robin_bt(Object *obj, const char *value, Error **errp)
     robin_bt = g_strdup(value);
 }
 
+static bool psp2_get_headset_mic(Object *obj, Error **errp)
+{
+    return psp2_headset_mic;
+}
+
+static void psp2_set_headset_mic(Object *obj, bool value, Error **errp)
+{
+    psp2_headset_mic = value;
+}
+
 static bool psp2_get_hdmi(Object *obj, Error **errp)
 {
     return psp2_hdmi_connected;
@@ -1928,6 +1938,9 @@ static void psp2_machine_class_init(ObjectClass *oc, const void *data)
                                   psp2_set_msif_card_cert);
     object_class_property_set_description(oc, "msif-card-certificate",
         "60-byte ECDSA memory-card certificate from tools/mkmsif.py");
+    object_class_property_add_bool(oc, "headset-mic", psp2_get_headset_mic, psp2_set_headset_mic);
+    object_class_property_set_description(oc, "headset-mic",
+        "a plug in the headphone jack carries a microphone (the codec's detection finds one)");
     object_class_property_add_bool(oc, "hdmi", psp2_get_hdmi, psp2_set_hdmi);
     object_class_property_set_description(oc, "hdmi",
         "a TV on the HDMI port: the ADV7533 bridge answers SceHdmi (default off)");

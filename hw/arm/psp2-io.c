@@ -925,6 +925,16 @@ static void psp2_syscon_encode_touch(const Psp2Syscon *sc, uint8_t *out)
  */
 static Psp2Syscon *psp2_syscon_live;  /* the handlers below get no opaque pointer */
 
+/* SceCtrl's HEADPHONE bit, held by the schedule or the window */
+#define PSP2_SYSCON_BUTTON_HEADPHONE 0x80000u
+
+static bool psp2_syscon_headphone_plugged(void)
+{
+    Psp2Syscon *sc = psp2_syscon_live;
+
+    return sc && ((sc->buttons | sc->live_buttons) & PSP2_SYSCON_BUTTON_HEADPHONE);
+}
+
 void psp2_syscon_boot_state(uint32_t *context_pa, uint32_t *wakeup_factor)
 {
     Psp2Syscon *sc = psp2_syscon_live;
@@ -2831,6 +2841,16 @@ static void psp2_add_pervasive(MemoryRegion *sysmem, qemu_irq *pic,
 #define PSP2_I2C_CLOCKGEN   0x69        /* 0xD2 >> 1 */
 #define PSP2_CODEC_REGS     0x10000
 #define PSP2_CODEC_WSEQ_STATUS 0x005d
+/*
+ * R0x30's MICDET_STS: with the bias up (R0x19 bit 1) and detection on (R0x30 bit 9), set while the
+ * jack's plug shorts the microphone contact (plain headphones) under the threshold SceCodec sets;
+ * a headset's microphone draws less (SceHpremote reads 0 as a microphone)
+ */
+#define PSP2_CODEC_MICDET       0x0030
+#define PSP2_CODEC_MICDET_STS   0x0080
+#define PSP2_CODEC_MICDET_ENA   0x0200
+#define PSP2_CODEC_PWR_MGMT_1   0x0019
+#define PSP2_CODEC_MICBIAS      0x0002
 /* R15 reads the device ID whatever was written; a write there resets the chip */
 #define PSP2_CODEC_ID       0x000f
 #define PSP2_CODEC_ID_VALUE 0x6243
@@ -2914,6 +2934,7 @@ typedef struct Psp2Adv7533 {
 
 static Psp2Adv7533 psp2_adv;
 bool psp2_hdmi_connected;
+bool psp2_headset_mic;
 
 /*
  * The INT pin: any interrupt in 0x96/0x97 that 0x94/0x95 enable. SceHdmi takes it on
@@ -3066,6 +3087,16 @@ static uint8_t *psp2_i2c_device(Psp2I2c *b, uint8_t addr)
  * model while the ordinary register file remains stateful.  PSP2_CODEC_TRACE
  * prints each register write with the guest time.
  */
+static uint16_t psp2_codec_micdet(Psp2I2c *b)
+{
+    if ((b->codec[PSP2_CODEC_PWR_MGMT_1] & PSP2_CODEC_MICBIAS) &&
+        (b->codec[PSP2_CODEC_MICDET] & PSP2_CODEC_MICDET_ENA) &&
+        psp2_syscon_headphone_plugged() && !psp2_headset_mic) {
+        return PSP2_CODEC_MICDET_STS;
+    }
+    return 0;
+}
+
 static void psp2_i2c_codec_data(Psp2I2c *b, uint32_t cmd, uint32_t n)
 {
     uint32_t i;
@@ -3075,6 +3106,10 @@ static void psp2_i2c_codec_data(Psp2I2c *b, uint32_t cmd, uint32_t n)
         for (i = 0; i < n; i++) {
             uint16_t reg = b->codec_index + i / 2;
             uint16_t value = reg == PSP2_CODEC_ID ? PSP2_CODEC_ID_VALUE : b->codec[reg];
+
+            if (reg == PSP2_CODEC_MICDET) {
+                value = (value & ~PSP2_CODEC_MICDET_STS) | psp2_codec_micdet(b);
+            }
 
             if (reg == PSP2_CODEC_WSEQ_STATUS) {
                 value &= ~1;       /* WSEQ_BUSY */
