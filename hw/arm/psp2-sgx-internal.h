@@ -836,12 +836,16 @@ bool sgx_region_init(Psp2Sgx *s);
 void sgx_ta_tick(Psp2Sgx *s);
 void sgx_isp_tick(Psp2Sgx *s);
 
+typedef struct SgxIspMask SgxIspMask;
+
 /* ISP helper: queues one draw, its native record at the given address, on the
- * renderer's current frame, limited to the x, y, width and height scissor. The
+ * renderer's current frame, limited to the x, y, width and height scissor and to the
+ * pixels the render's mask keeps (a mask update changes the mask instead). The
  * caller selects the 3D MMU, validates the control stream and preserves TA
  * registers. */
 bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t record,
-                     const uint32_t scissor[4], Psp2SgxTargetFormat target);
+                     const uint32_t scissor[4], Psp2SgxTargetFormat target,
+                     SgxIspMask *mask);
 
 /*
  * Reads the texture that four texture state words describe through the current

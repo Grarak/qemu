@@ -559,9 +559,128 @@ static void test_vertex_clip_output(void)
     sgx_vertex_free(&program);
 }
 
+/* Two triangles over the rectangle x0, y0, x1, y1, as Mesa's mask updates draw it. */
+static void mask_rectangle(SgxIspMask *mask, double x0, double y0, double x1, double y1,
+                           bool value)
+{
+    const unsigned clip[4] = { 0, 0, mask->width, mask->height };
+
+    sgx_isp_mask_triangle(mask, (double[]){ x0, x1, x0 }, (double[]){ y0, y0, y1 }, clip, value);
+    sgx_isp_mask_triangle(mask, (double[]){ x1, x1, x0 }, (double[]){ y0, y1, y1 }, clip, value);
+}
+
+static GArray *mask_rectangles(const SgxIspMask *mask, uint32_t x, uint32_t y, uint32_t w,
+                               uint32_t h)
+{
+    GArray *out = g_array_new(false, false, sizeof(uint32_t));
+
+    sgx_isp_mask_rectangles(mask, (const uint32_t[]){ x, y, w, h }, out);
+    return out;
+}
+
+/*
+ * Mesa's exact scissor: the margins of the edge tiles around 10, 5 to 50, 40 cleared leave one
+ * rectangle in those tiles; setting the tiles again leaves none cleared.
+ */
+static void test_mask_scissor(void)
+{
+    g_auto(SgxIspMask) mask = { 0 };
+    g_autoptr(GArray) inside = NULL, outside = NULL, after = NULL;
+
+    sgx_isp_mask_init(&mask, 96, 64, 1, true);
+    mask_rectangle(&mask, 0, 0, 64, 5, false);
+    mask_rectangle(&mask, 0, 40, 64, 64, false);
+    mask_rectangle(&mask, 0, 5, 10, 40, false);
+    mask_rectangle(&mask, 50, 5, 64, 40, false);
+    g_assert_nonnull(mask.bits);
+    g_assert_cmpuint(mask.box[0], ==, 0);
+    g_assert_cmpuint(mask.box[1], ==, 0);
+    g_assert_cmpuint(mask.box[2], ==, 64);
+    g_assert_cmpuint(mask.box[3], ==, 64);
+    inside = mask_rectangles(&mask, 0, 0, 64, 64);
+    g_assert_cmpuint(inside->len, ==, 4);
+    g_assert_cmpuint(g_array_index(inside, uint32_t, 0), ==, 10);
+    g_assert_cmpuint(g_array_index(inside, uint32_t, 1), ==, 5);
+    g_assert_cmpuint(g_array_index(inside, uint32_t, 2), ==, 40);
+    g_assert_cmpuint(g_array_index(inside, uint32_t, 3), ==, 35);
+    /* Right of the box nothing is cleared: the rectangle comes back whole. */
+    outside = mask_rectangles(&mask, 64, 0, 32, 64);
+    g_assert_cmpuint(outside->len, ==, 4);
+    g_assert_cmpuint(g_array_index(outside, uint32_t, 0), ==, 64);
+    g_assert_cmpuint(g_array_index(outside, uint32_t, 2), ==, 32);
+    g_assert_cmpuint(g_array_index(outside, uint32_t, 3), ==, 64);
+    mask_rectangle(&mask, 0, 0, 64, 64, true);
+    sgx_isp_mask_shrink(&mask);
+    g_assert_null(mask.bits);
+    after = mask_rectangles(&mask, 0, 0, 96, 64);
+    g_assert_cmpuint(after->len, ==, 4);
+    g_assert_cmpuint(g_array_index(after, uint32_t, 2), ==, 96);
+}
+
+/* A hole splits the rows around it; a set mask's only change is the rectangle's clip. */
+static void test_mask_hole(void)
+{
+    g_auto(SgxIspMask) mask = { 0 };
+    g_autoptr(GArray) out = NULL;
+    static const uint32_t expected[][4] = {
+        { 0, 0, 16, 4 }, { 0, 4, 4, 4 }, { 12, 4, 4, 4 }, { 0, 8, 16, 8 },
+    };
+
+    sgx_isp_mask_init(&mask, 16, 16, 1, true);
+    mask_rectangle(&mask, 4, 4, 12, 8, false);
+    out = mask_rectangles(&mask, 0, 0, 16, 16);
+    g_assert_cmpuint(out->len, ==, 4 * ARRAY_SIZE(expected));
+    for (unsigned n = 0; n < ARRAY_SIZE(expected); n++) {
+        for (unsigned k = 0; k < 4; k++) {
+            g_assert_cmpuint(g_array_index(out, uint32_t, n * 4 + k), ==, expected[n][k]);
+        }
+    }
+    /* A mask cleared from the start keeps nothing; a set part comes back. */
+    sgx_isp_mask_clear(&mask);
+    sgx_isp_mask_init(&mask, 16, 16, 1, false);
+    g_array_set_size(out, 0);
+    sgx_isp_mask_rectangles(&mask, (const uint32_t[]){ 0, 0, 16, 16 }, out);
+    g_assert_cmpuint(out->len, ==, 0);
+    mask_rectangle(&mask, 2, 3, 7, 9, true);
+    sgx_isp_mask_shrink(&mask);
+    sgx_isp_mask_rectangles(&mask, (const uint32_t[]){ 0, 0, 16, 16 }, out);
+    g_assert_cmpuint(out->len, ==, 4);
+    g_assert_cmpuint(g_array_index(out, uint32_t, 0), ==, 2);
+    g_assert_cmpuint(g_array_index(out, uint32_t, 1), ==, 3);
+    g_assert_cmpuint(g_array_index(out, uint32_t, 2), ==, 5);
+    g_assert_cmpuint(g_array_index(out, uint32_t, 3), ==, 6);
+}
+
+/*
+ * A diagonal through pixel centres is the upper triangle's left edge: the lower triangle
+ * covers the 6 centres below it, the two together all 16.
+ */
+static void test_mask_fill_rule(void)
+{
+    g_auto(SgxIspMask) mask = { 0 };
+    const unsigned clip[4] = { 0, 0, 4, 4 };
+    unsigned cleared = 0;
+
+    sgx_isp_mask_init(&mask, 4, 4, 1, true);
+    sgx_isp_mask_triangle(&mask, (double[]){ 0.5, 4.5, 0.5 }, (double[]){ 0.5, 4.5, 4.5 }, clip,
+                          false);
+    for (unsigned n = 0; n < 16; n++) {
+        cleared += !mask.bits[n];
+    }
+    g_assert_cmpuint(cleared, ==, 6);
+    sgx_isp_mask_triangle(&mask, (double[]){ 0.5, 4.5, 4.5 }, (double[]){ 0.5, 0.5, 4.5 }, clip,
+                          false);
+    for (unsigned n = 0; n < 16; n++) {
+        g_assert_cmpuint(mask.bits[n], ==, 0);
+    }
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+    g_test_add_func("/psp2-sgx/vulkan/mask-scissor", test_mask_scissor);
+    g_test_add_func("/psp2-sgx/vulkan/mask-hole", test_mask_hole);
+    g_test_add_func("/psp2-sgx/vulkan/mask-fill-rule", test_mask_fill_rule);
     g_test_add_func("/psp2-sgx/vulkan/sparse", test_sparse);
     g_test_add_func("/psp2-sgx/vulkan/sparse-loaded", test_sparse_loaded);
     g_test_add_func("/psp2-sgx/vulkan/sparse-msaa", test_sparse_msaa);

@@ -1906,15 +1906,16 @@ static void isp_prim_tile(Isp *isp, uint32_t index)
     if (p->x1 < tile_x0 || p->x0 >= tile_x1 || p->y1 < tile_y0 || p->y0 >= tile_y1) {
         return;
     }
-    if ((pass == 3 || pass > 5) && !warned_pass[pass]) {
+    if (pass > 5 && !warned_pass[pass]) {
         warned_pass[pass] = true;
         isp_warn(isp, "PASSTYPE %u not modelled; drawn as translucent", pass);
     }
     /*
      * A translucent or punch-through object needs what lies under it shaded first: its
      * program reads the colour there, and its visibility decides what later objects hide.
+     * A mask update is never shaded and leaves the tags as they are.
      */
-    if (pass != 0) {
+    if (pass != 0 && pass != 3) {
         isp_flush(isp);
     }
     /* The samples and quads outside the bounding box are passed over, as below. */
@@ -2006,6 +2007,15 @@ static void isp_prim_tile(Isp *isp, uint32_t index)
         } else {
             z = p->zc + p->zx * x + p->zy * y;
         }
+        if (pass == 3) {
+            /*
+             * A mask update (SCE_GXM_PASS_TYPE_MASK_UPDATE): every sample it covers, masked
+             * or not, takes its test's result as the mask. Sony's draws compare depth
+             * ALWAYS and stencil NEVER (clear) or ALWAYS (set).
+             */
+            isp->mask[n] = sgx_isp_test(ispa, ispc, z, isp->depth[n], &isp->stencil[n], true);
+            continue;
+        }
         if (!isp->mask[n] ||
             !sgx_isp_test(ispa, ispc, z, isp->depth[n], &isp->stencil[n], !punch)) {
             continue;
@@ -2092,9 +2102,9 @@ static void isp_prim_tile(Isp *isp, uint32_t index)
  * Every sample has a mask bit: it starts as ISP_BGOBJ's
  * MASK (bit 8, as the stencil starts as its bits 7:0), MLOADEN loads it from bit 31 of an
  * F32 word and MSTOREEN stores it there (libgxm's DF32M), and a sample whose mask is 0
- * rejects every object but the background, whatever the ZLS format. Not
- * modelled: F32ZI8S, which hung the DevKit every time and which libgxm never
- * selects, and the mask update pass (SCE_GXM_PASS_TYPE_MASK_UPDATE).
+ * rejects every object but the background, whatever the ZLS format; a mask update
+ * pass sets it (isp_prim_tile). Not modelled: F32ZI8S, which hung the DevKit every
+ * time and which libgxm never selects.
  * Open: the sample order of a multisampled buffer.
  */
 static void isp_zls(Isp *isp, uint32_t header, bool store)

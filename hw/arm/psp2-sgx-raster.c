@@ -656,8 +656,84 @@ static void raster_log_interface(unsigned draw, const SgxPixelInputs *pixel)
     }
 }
 
+/*
+ * The TA region clip words: MODE in bits 31..30 over
+ * LEFT and RIGHT, then TOP and BOTTOM, inclusive and in 32-pixel tiles. MODE 2
+ * (OUTSIDE, SCE_GXM_REGION_CLIP_OUTSIDE) keeps the tiles inside the rectangle, and so
+ * does MODE 3, which SCE_GXM_REGION_CLIP_INSIDE sends
+ * (DevKit; isp_region_clip). MODE 0 keeps
+ * everything; MODE 1 is unobserved. The scissor (x, y, width, height) clipped to the
+ * region, or false when nothing is left.
+ */
+static bool raster_region(const uint32_t *state, const uint32_t scissor[4], uint32_t rect[4])
+{
+    const unsigned mode = state[10] >> 30;
+    int64_t x0 = scissor[0], y0 = scissor[1];
+    int64_t x1 = x0 + scissor[2], y1 = y0 + scissor[3];
+
+    if (mode >= 2) {
+        x0 = MAX(x0, ((state[10] >> 16) & 0x1ff) * 32);
+        x1 = MIN(x1, ((state[10] & 0x1ff) + 1) * 32);
+        y0 = MAX(y0, ((state[11] >> 16) & 0x1ff) * 32);
+        y1 = MIN(y1, ((state[11] & 0x1ff) + 1) * 32);
+    }
+    if (x0 >= x1 || y0 >= y1) {
+        return false;
+    }
+    rect[0] = x0;
+    rect[1] = y0;
+    rect[2] = x1 - x0;
+    rect[3] = y1 - y0;
+    return true;
+}
+
+/*
+ * A mask update (SCE_GXM_PASS_TYPE_MASK_UPDATE, scene.c's check): never shaded, it sets
+ * the mask of the pixels its triangles cover inside the region to its stencil test's
+ * result, NEVER clearing it and ALWAYS setting it.
+ */
+static bool raster_mask_update(Psp2Sgx *s, unsigned draw, const uint32_t *state,
+                               const uint32_t scissor[4], SgxIspMask *mask,
+                               const float *positions, const float viewport[6],
+                               const uint32_t *index, unsigned indices)
+{
+    const bool value = state[3] >> 25;
+    uint32_t rect[4];
+
+    if (mask->samples != 1) {
+        RASTER_REJECT(s, draw, "mask update in a multisampled render");
+    }
+    if ((state[10] >> 30) == 1) {
+        RASTER_REJECT(s, draw, "region clip mode 1");
+    }
+    if (!raster_region(state, scissor, rect)) {
+        return true;
+    }
+    const unsigned clip[4] = { rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3] };
+
+    for (unsigned triangle = 0; triangle < indices; triangle += 3) {
+        double x[3], y[3];
+
+        for (unsigned vertex = 0; vertex < 3; vertex++) {
+            const float *p = positions + index[triangle + vertex] * 4;
+
+            if (!(p[3] > 0)) {
+                RASTER_REJECT(s, draw, "mask update vertex behind the eye");
+            }
+            x[vertex] = viewport[0] + viewport[1] * ((double)p[0] / p[3]);
+            y[vertex] = viewport[2] + viewport[3] * ((double)p[1] / p[3]);
+        }
+        sgx_isp_mask_triangle(mask, x, y, clip, value);
+    }
+    if (value && mask->bits) {
+        sgx_isp_mask_shrink(mask);
+    }
+    return true;
+}
+
 bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t record,
-                     const uint32_t scissor[4], Psp2SgxTargetFormat target)
+                     const uint32_t scissor[4], Psp2SgxTargetFormat target,
+                     SgxIspMask *mask)
 {
     const uint32_t *state = sgx_draw_state(scene, draw);
     bool textured = state[19] == 0x06001000, ok;
@@ -900,6 +976,13 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
     if (primitive != 1 && primitive != 2) {
         indices = sgx_raster_cull(positions, viewport, index, indices, state[21] & 3);
     }
+    if (((state[1] >> 25) & 7) == 3) {
+        if (primitive == 1 || primitive == 2) {
+            RASTER_REJECT(s, draw, "mask update of lines or points");
+        }
+        return raster_mask_update(s, draw, state, scissor, mask, positions, viewport, index,
+                                  indices);
+    }
     if (!indices) {
         return true;
     }
@@ -1001,41 +1084,19 @@ bool sgx_raster_draw(Psp2Sgx *s, const SgxScene *scene, unsigned draw, uint32_t 
         host.texture[host.textures++] = sgx_host_texture(&layout, texture, content);
     }
     memcpy(host.secondary, s->ta_sa, sizeof(host.secondary));
-    /*
-     * The TA region clip words: MODE in bits 31..30 over
-     * LEFT and RIGHT, then TOP and BOTTOM, inclusive and in 32-pixel tiles. MODE 2
-     * (OUTSIDE, SCE_GXM_REGION_CLIP_OUTSIDE) keeps the tiles inside the rectangle, and so
-     * does MODE 3, which SCE_GXM_REGION_CLIP_INSIDE sends
-     * (DevKit; isp_region_clip). MODE 0 keeps
-     * everything; MODE 1 is unobserved.
-     */
+    /* The region clip, and within it the pixels the mask keeps. */
     {
-        const unsigned mode = state[10] >> 30;
-        const int64_t x0 = scissor[0], y0 = scissor[1];
-        const int64_t x1 = x0 + scissor[2], y1 = y0 + scissor[3];
-        const int64_t left = MAX(x0, ((state[10] >> 16) & 0x1ff) * 32);
-        const int64_t right = MIN(x1, ((state[10] & 0x1ff) + 1) * 32);
-        const int64_t top = MAX(y0, ((state[11] >> 16) & 0x1ff) * 32);
-        const int64_t bottom = MIN(y1, ((state[11] & 0x1ff) + 1) * 32);
-        const bool empty = left >= right || top >= bottom;
-        /* x0, y0, x1, y1 of each rectangle to draw. */
-        int64_t rect[4][4] = { { x0, y0, x1, y1 } };
-        unsigned rects = 1;
+        g_autoptr(GArray) rects = g_array_new(false, false, sizeof(uint32_t));
+        uint32_t region[4];
 
-        if (mode == 1) {
+        if ((state[10] >> 30) == 1) {
             RASTER_REJECT(s, draw, "region clip mode 1");
-        } else if (mode >= 2) {
-            rects = empty ? 0 : 1;
-            memcpy(rect[0], (int64_t[]){ left, top, right, bottom }, sizeof(rect[0]));
         }
-        for (unsigned n = 0; n < rects; n++) {
-            if (rect[n][0] >= rect[n][2] || rect[n][1] >= rect[n][3]) {
-                continue;
-            }
-            host.scissor[0] = rect[n][0];
-            host.scissor[1] = rect[n][1];
-            host.scissor[2] = rect[n][2] - rect[n][0];
-            host.scissor[3] = rect[n][3] - rect[n][1];
+        if (raster_region(state, scissor, region)) {
+            sgx_isp_mask_rectangles(mask, region, rects);
+        }
+        for (unsigned n = 0; n < rects->len / 4; n++) {
+            memcpy(host.scissor, &g_array_index(rects, uint32_t, n * 4), sizeof(host.scissor));
             ok = psp2_sgx_vulkan_draw(s->renderer, &host, &err);
             if (!ok) {
                 qemu_log_mask(LOG_GUEST_ERROR,

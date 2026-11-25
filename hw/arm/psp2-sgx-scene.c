@@ -12,6 +12,7 @@
 #include "qemu/timer.h"
 #include "psp2-frame-stream.h"
 #include "psp2-sgx-shader.h"
+#include "psp2-sgx-raster.h"
 
 /*
  * TE_AA (0x204) bits X (31) and Y (30) take two samples per pixel along an
@@ -1364,8 +1365,14 @@ static bool sgx_scene_allocate(Psp2Sgx *s)
              * A game's frontend has one. A
              * punch-through pass differs only where its pixel program kills pixels,
              * and the fragment decoder refuses the instructions that do.
+             * A mask update (3) as Mesa's and Sony's: TAGWRITEDIS, DWRITEDIS, depth
+             * ALWAYS, and ISP C comparing NEVER (clear) or ALWAYS (set) with every
+             * operation KEEP and no write mask.
              */
-            ((state[1] >> 25) & 7) > 2 ||
+            ((state[1] >> 25) & 7) > 3 ||
+            (((state[1] >> 25) & 7) == 3 &&
+             ((state[1] & 0x0ff00100) != 0x07f00100 ||
+              ((state[3] >> 25) != 0 && (state[3] >> 25) != 7) || (state[3] & 0x01ff00ff))) ||
             state[2] ||
             ((state[1] & 0x100) && state[3] >> 28) ||
             /*
@@ -2336,6 +2343,7 @@ void sgx_isp_tick(Psp2Sgx *s)
     bool full_readback = false;
     g_autofree uint32_t *zstore = NULL;
     g_autofree uint32_t *zload = NULL;
+    g_auto(SgxIspMask) isp_mask = { 0 };
     Error *err = NULL;
     const char *failure = "entry state";
 
@@ -2616,11 +2624,13 @@ void sgx_isp_tick(Psp2Sgx *s)
     }
     scissor[2] = right;
     scissor[3] = height;
+    /* ISP_BGOBJ's MASK starts the mask; no load reaches it (above). */
+    sgx_isp_mask_init(&isp_mask, width, height, samples, s->regs[0x4bc / 4] & 0x100);
     for (unsigned draw = 0; draw < retained->draw_count; draw++) {
         sgx_isp_service(s, &ta);
         if (!sgx_raster_draw(s, retained, draw,
                              base + sgx_scene_address(retained->pages, record[draw]),
-                             scissor, sgx_frame_target(format, bpp, converted))) {
+                             scissor, sgx_frame_target(format, bpp, converted), &isp_mask)) {
             failure = "host raster draw";
             goto done;
         }
