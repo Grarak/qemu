@@ -223,6 +223,35 @@ static void psp2_cam_sensor_write(Psp2CamSensor *s, uint16_t reg, uint8_t value)
     s->regs[reg] = value;
 }
 
+/*
+ * PSP2_CAMERA_TRACE prints the sensors' I2C transfers and the CSI and CIF register writes with
+ * the guest time, to read a driver's start sequence off the firmware.
+ */
+static bool psp2_cam_trace(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        on = getenv("PSP2_CAMERA_TRACE") != NULL;
+    }
+    return on;
+}
+
+static void psp2_cam_trace_bytes(const char *what, int bus, uint16_t reg, const uint8_t *data,
+                                 unsigned n)
+{
+    GString *line = g_string_new(NULL);
+    unsigned i;
+
+    g_string_printf(line, "camera %.6f bus %d %s %04x:",
+                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, bus, what, reg);
+    for (i = 0; i < n; i++) {
+        g_string_append_printf(line, " %02x", data[i]);
+    }
+    fprintf(stderr, "%s\n", line->str);
+    g_string_free(line, true);
+}
+
 static Psp2CamSensor *psp2_cam_sensor(int bus, uint8_t addr)
 {
     if (addr != PSP2_CAM_I2C_ADDR || bus < 0 || bus >= PSP2_CAM_PORTS ||
@@ -247,6 +276,9 @@ void psp2_camera_i2c_write(int bus, uint8_t addr, const uint8_t *data, unsigned 
         return;
     }
     s->index = data[0] << 8 | data[1];
+    if (psp2_cam_trace()) {
+        psp2_cam_trace_bytes("write", bus, s->index, data + 2, n - 2);
+    }
     for (i = 2; i < n; i++) {
         psp2_cam_sensor_write(s, s->index++, data[i]);
     }
@@ -255,10 +287,14 @@ void psp2_camera_i2c_write(int bus, uint8_t addr, const uint8_t *data, unsigned 
 void psp2_camera_i2c_read(int bus, uint8_t addr, uint8_t *data, unsigned n)
 {
     Psp2CamSensor *s = psp2_cam_sensor(bus, addr);
+    uint16_t reg = s ? s->index : 0;
     unsigned i;
 
     for (i = 0; i < n; i++) {
         data[i] = s ? s->regs[s->index++] : 0xff;
+    }
+    if (s && psp2_cam_trace()) {
+        psp2_cam_trace_bytes("read", bus, reg, data, n);
     }
 }
 
@@ -468,6 +504,11 @@ static void psp2_cif_write(void *opaque, hwaddr addr, uint64_t value, unsigned s
     if (psp2_pervasive_csi_in_reset(p->port)) {
         return;
     }
+    if (psp2_cam_trace()) {
+        fprintf(stderr, "camera %.6f cif%u +0x%02x = 0x%08x\n",
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, p->port, (unsigned)addr,
+                (uint32_t)value);
+    }
     switch (addr) {
     case CIF_START:
         p->cif[addr / 4] = value;
@@ -519,6 +560,11 @@ static void psp2_csi_write(void *opaque, hwaddr addr, uint64_t value, unsigned s
     Psp2CamPort *p = opaque;
 
     if (!psp2_pervasive_csi_in_reset(p->port)) {
+        if (psp2_cam_trace()) {
+            fprintf(stderr, "camera %.6f csi%u +0x%02x = 0x%08x\n",
+                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9, p->port, (unsigned)addr,
+                    (uint32_t)value);
+        }
         p->csi[addr / 4] = value;
     }
 }

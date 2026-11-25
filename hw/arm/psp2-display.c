@@ -822,6 +822,31 @@ static uint64_t psp2_iftu2_read(void *opaque, hwaddr addr, unsigned size)
     return addr == 0x40 ? s->status : s->regs[addr / 4];
 }
 
+/* PSP2_IFTU2_TRACE prints the first jobs' non-zero registers, to read a driver's job off the firmware */
+static void psp2_iftu2_trace_job(Psp2Iftu2 *s)
+{
+    static int jobs = -1;
+    GString *line;
+    unsigned i;
+
+    if (jobs < 0) {
+        jobs = getenv("PSP2_IFTU2_TRACE") ? 4 : 0;
+    }
+    if (!jobs) {
+        return;
+    }
+    jobs--;
+    line = g_string_new(NULL);
+    g_string_printf(line, "iftu2 job %.6f:", qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9);
+    for (i = 0; i < ARRAY_SIZE(s->job_regs); i++) {
+        if (s->job_regs[i]) {
+            g_string_append_printf(line, " %03x=%08x", i * 4, s->job_regs[i]);
+        }
+    }
+    fprintf(stderr, "%s\n", line->str);
+    g_string_free(line, true);
+}
+
 static void psp2_iftu2_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
 {
     Psp2Iftu2 *s = opaque;
@@ -835,6 +860,7 @@ static void psp2_iftu2_write(void *opaque, hwaddr addr, uint64_t value, unsigned
                 return;
             }
             memcpy(s->job_regs, s->regs, sizeof(s->job_regs));
+            psp2_iftu2_trace_job(s);
             s->pending = true;
             timer_mod(s->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50 * SCALE_US);
         }
