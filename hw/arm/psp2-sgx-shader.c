@@ -911,11 +911,49 @@ static bool frag_vec_read(FragmentState *f, const SgxVecOperand *op, unsigned la
     uint8_t undefined;
     float constant;
 
-    if (op->u8 || op->integer) {
-        error_setg(errp, "integer unpack in a fragment program not modelled");
-        return false;
-    }
-    if (channel >= CH_ZERO) {
+    if ((op->u8 || op->integer) && channel < CH_ZERO) {
+        /*
+         * A VPCK's byte or signed source, as vec_run_read() converts it: a byte over 255,
+         * or unscaled its integer, or a signed byte or half. A program that blends by
+         * hand unpacks the destination's bytes from o0 this way.
+         */
+        const unsigned word = op->number + (op->u8 ? 0 : channel / 2);
+        const unsigned shift = op->u8 ? channel * 8 : channel & 1 ? 16 : 0;
+        const unsigned half = shift / 16;
+
+        if (op->bank == SGX_VEC_INTERNAL || op->bank == SGX_VEC_CONSTANT) {
+            error_setg(errp, "integer unpack from bank %u", op->bank);
+            return false;
+        }
+        if (!frag_load(f, op->bank, word, &bits, &undefined, errp)) {
+            return false;
+        }
+        if (undefined & (1u << half)) {
+            *value = 0;
+            return true;
+        }
+        if (op->integer) {
+            const unsigned width = op->integer == SGX_VEC_INTEGER_S8 ? 8 : 16;
+
+            *value = SPV_OP(m, SPV_OP_CONVERT_S_TO_F, m->type_float,
+                            SPV_OP(m, SPV_OP_SHIFT_RIGHT_ARITHMETIC, m->type_int,
+                                   SPV_OP(m, SPV_OP_BITCAST, m->type_int,
+                                          SPV_OP(m, SPV_OP_SHIFT_LEFT_LOGICAL, m->type_uint,
+                                                 bits, spv_constant(m, m->type_uint,
+                                                                    32 - width - shift))),
+                                   spv_constant(m, m->type_uint, 32 - width)));
+        } else {
+            const uint32_t byte =
+                SPV_OP(m, SPV_OP_CONVERT_U_TO_F, m->type_float,
+                       SPV_OP(m, SPV_OP_BITWISE_AND, m->type_uint,
+                              SPV_OP(m, SPV_OP_SHIFT_RIGHT_LOGICAL, m->type_uint, bits,
+                                     spv_constant(m, m->type_uint, shift)),
+                              spv_constant(m, m->type_uint, 0xff)));
+
+            *value = op->u8_unscaled ? byte :
+                     SPV_OP(m, SPV_OP_FDIV, m->type_float, byte, spv_float(m, 255.0f));
+        }
+    } else if (channel >= CH_ZERO) {
         *value = spv_float(m, usse_constant[channel]);
     } else if (op->bank == SGX_VEC_INTERNAL) {
         if (f->fpi_lost[op->number * 4 + channel]) {

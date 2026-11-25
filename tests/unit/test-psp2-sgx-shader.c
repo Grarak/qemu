@@ -1976,6 +1976,33 @@ static void test_fragment_two_phases(void)
     error_free(err);
 }
 
+static void test_fragment_unpack_dest(void)
+{
+    /*
+     * Mesa's program that reorders a U8 target's channels in place: VPCK unpacks o0's
+     * bytes (the destination colour) into halves, VMOVs swap them and a VPCK packs them
+     * back at the end. Without a destination read o0 is unwritten.
+     */
+    static const SgxFragmentInterface dest = { .dest_read = true };
+    uint64_t code[SGX_USSE_WINDOW] = { 0 };
+    SgxFragmentProgram program;
+    Error *err = NULL;
+
+    code[0] = UINT64_C(0xfa44070000000000);
+    code[1] = UINT64_C(0xf800094000000000);
+    code[2] = UINT64_C(0x4081018c601d8000);     /* VPCK r0, o0 bytes 0 and 1 */
+    code[3] = UINT64_C(0x4081018c605f8002);     /* VPCK r2, o0 bytes 2 and 3 */
+    code[4] = UINT64_C(0x3880052003080000);
+    code[5] = UINT64_C(0x3880052003000040);
+    code[6] = UINT64_C(0x40840c3d001d8200);     /* VPCK o0, r2, r0 into bytes, END */
+    g_assert_true(sgx_fragment_compile(code, 0, &dest, &program, &error_abort));
+    g_assert_true(program.reads_dest);
+    g_array_unref(program.spirv);
+    g_assert_false(sgx_fragment_compile(code, 0, &no_issues, &program, &err));
+    g_assert_nonnull(strstr(error_get_pretty(err), "unwritten word 0 in bank"));
+    error_free(err);
+}
+
 static void test_fragment_punch_through(void)
 {
     /*
@@ -3946,6 +3973,7 @@ int main(int argc, char **argv)
     g_test_add_func("/psp2-sgx/fragment/paf-lighting", test_fragment_paf_lighting);
     g_test_add_func("/psp2-sgx/fragment/paf-blur", test_fragment_paf_blur);
     g_test_add_func("/psp2-sgx/fragment/two-phases", test_fragment_two_phases);
+    g_test_add_func("/psp2-sgx/fragment/unpack-dest", test_fragment_unpack_dest);
     g_test_add_func("/psp2-sgx/fragment/punch-through", test_fragment_punch_through);
     g_test_add_func("/psp2-sgx/fragment/initialsetup-iris", test_fragment_initialsetup_iris);
     g_test_add_func("/psp2-sgx/fragment/paf-glow", test_fragment_paf_glow);
