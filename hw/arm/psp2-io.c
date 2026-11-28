@@ -302,6 +302,10 @@ static void psp2_oled_input(Psp2Spi *s, unsigned bit)
         s->oled_frame = 0;
     }
     s->oled_frame |= bit << n;
+    if (n == 8) {
+        trace_psp2_oled_frame(s->oled_frame & 1, revbit8(s->oled_frame >> 1),
+                              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    }
     if (n == 8 && !(s->oled_frame & 1)) {
         uint8_t command = revbit8(s->oled_frame >> 1);
         /* DDB dummy command frames must not cancel an active read. */
@@ -644,6 +648,7 @@ static void psp2_gpio_write(void *opaque, hwaddr addr, uint64_t value, unsigned 
         break;
     }
     if (g->out != old) {
+        trace_psp2_gpio_output(g->bus, old, g->out, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
         if (g->bus == 0 && ((g->out ^ old) & 0x00ff0000)) {
             qemu_log_mask(LOG_UNIMP, "psp2.gpio0: boot checkpoint 0x%02x\n",
                           (g->out >> 16) & 0xff);

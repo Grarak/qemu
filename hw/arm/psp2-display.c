@@ -126,6 +126,7 @@ static void psp2_dsi_write(void *opaque, hwaddr addr, uint64_t value, unsigned s
 {
     Psp2Dsi *d = opaque;
 
+    trace_psp2_dsi_write(d->unit, addr, value, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     switch (addr) {
     case 0x000:
         d->regs[0] = value;
