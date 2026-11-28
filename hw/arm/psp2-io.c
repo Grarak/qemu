@@ -629,6 +629,8 @@ static void psp2_gpio_write(void *opaque, hwaddr addr, uint64_t value, unsigned 
     int idx = addr / 4;
     uint32_t old = g->out;
 
+    trace_psp2_gpio_write(g->bus, addr, value, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+
     switch (idx) {
     case 0x00: g->dir = value; break;
     case 0x02: g->out |= value; break;
@@ -2545,6 +2547,8 @@ static void psp2_pervasive_write(void *opaque, hwaddr addr, uint64_t value, unsi
     Psp2Pervasive *p = opaque;
     uint32_t previous = p->regs[addr / 4];
 
+    trace_psp2_pervasive_write(addr, value, previous, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+
     /*
      * Sony's secure ARM firmware writes bit 0 to +0x54/+0x58/+0x5c/+0x60,
      * waits for it to clear, then acknowledges +0xc0 bits 1/2/3/4 respectively.
@@ -2719,6 +2723,9 @@ static void psp2_pervasive_baseclk_write(void *opaque, hwaddr addr, uint64_t val
 {
     Psp2Pervasive *p = opaque;
 
+    trace_psp2_pervasive_write(PSP2_PERVASIVE_BASECLK + addr, value,
+                               p->regs[(PSP2_PERVASIVE_BASECLK + addr) / 4],
+                               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     qatomic_set(&p->regs[(PSP2_PERVASIVE_BASECLK + addr) / 4], value);
 }
 
