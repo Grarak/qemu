@@ -640,6 +640,7 @@ static void psp2_iftu_plane_write(void *opaque, hwaddr addr, uint64_t value, uns
 {
     Psp2IftuPlane *p = opaque;
 
+    trace_psp2_iftu_write(p->index, addr, value, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     if (addr == 0x40) {
         p->status = 0;
         psp2_iftu_plane_update_irq(p);
@@ -670,6 +671,7 @@ static void psp2_iftu_ctl_write(void *opaque, hwaddr addr, uint64_t value, unsig
 {
     Psp2IftuCtl *c = opaque;
 
+    trace_psp2_iftuc_write(c->unit, addr, value, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     if (addr < 0x100) {
         c->regs[addr / 4] = value;
     }

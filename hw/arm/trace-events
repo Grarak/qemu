@@ -109,4 +109,6 @@ psp2_gpio_output(unsigned bus, uint32_t old, uint32_t value, int64_t ns) "bus=%u
 psp2_oled_power(unsigned command, bool sleep, bool on, int64_t ready_ns, int64_t ns) "command=0x%02x sleep=%u on=%u ready_ns=%" PRId64 " ns=%" PRId64
 psp2_syscon_power_request(unsigned mode, unsigned wake_mask, int64_t ns) "mode=0x%02x wake_mask=0x%06x ns=%" PRId64
 psp2_dsi_write(unsigned unit, uint64_t offset, uint64_t value, int64_t ns) "unit=%u offset=0x%03" PRIx64 " value=0x%08" PRIx64 " ns=%" PRId64
+psp2_iftu_write(int plane, uint64_t offset, uint64_t value, int64_t ns) "plane=%d offset=0x%03" PRIx64 " value=0x%08" PRIx64 " ns=%" PRId64
+psp2_iftuc_write(int unit, uint64_t offset, uint64_t value, int64_t ns) "unit=%d offset=0x%03" PRIx64 " value=0x%08" PRIx64 " ns=%" PRId64
 psp2_dsi_control(unsigned unit, uint32_t value, bool streaming, int64_t ns) "unit=%u value=0x%08x streaming=%u ns=%" PRId64
