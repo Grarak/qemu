@@ -2965,8 +2965,10 @@ typedef struct Psp2I2c {
  *   - main map at 0x7A (7-bit 0x3d); the CEC/DSI map at main[0xE1], the EDID map at
  *     main[0x43] and the packet map at main[0x45] (8-bit addresses);
  *   - main 0x42 reads hot plug (bit 6) and monitor sense (bit 5, while powered up);
- *     0x9E reads the input PLL locked (bit 4) and 0x3E the detected VIC (4, 720p) while the
- *     bridge is powered up (0x41 bit 6 clear);
+ *     0x9E reads the input PLL locked (bit 4), 0x3E the detected VIC (4, 720p) and 0xC8
+ *     the DDC controller idle with the EDID read (2; 0, in reset, while powered down)
+ *     while the bridge is powered up (0x41 bit 6 clear); Linux's adv7511 reads the EDID
+ *     at once when 0xC8 is 2 and otherwise waits for EDID ready;
  *   - 0x96/0x97 are write-one-to-clear interrupts: powering up raises hot plug, monitor
  *     sense and EDID ready (0x96 bits 7, 6, 2), enabling HDCP (0xAF bit 7) raises BKSV ready
  *     (0x97 bit 6) with a BKSV of twenty ones at 0xBF..0xC3;
@@ -3093,6 +3095,9 @@ static uint8_t psp2_adv_read(int map, uint8_t reg)
             break;
         case 0x3e:
             v = psp2_adv_powered() ? 4 << 2 : 0;
+            break;
+        case 0xc8:
+            v = psp2_adv_powered() ? 2 : 0;
             break;
         }
     }
