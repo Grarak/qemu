@@ -54,9 +54,15 @@ typedef struct DriveInfo DriveInfo;
  */
 #define PSP2_VTE1000_HARDWARE_INFO 0x00723030
 #define PSP2_VTE1000_HARDWARE_INFO2 0
+/*
+ * The PS TV's product sub code (big-endian at PS code +4, console ID +6): bit 0x200
+ * is what ksceSblAimgrIsGenuineDolce tests. The rest of a PS TV's value is not known.
+ */
+#define PSP2_VTE1000_SUB_CODE 0x0201
 uint32_t psp2_hardware_info(void);
 /* The PS TV: no panel, display 0 is the HDMI head (DSI1 on IFTU1). */
 bool psp2_is_dolce(void);
+uint16_t psp2_product_sub_code(void);
 /* Syscon command 6 and the KBL parameters' +0xe8: 0 on a PCH-1000 (IRS-002). */
 uint32_t psp2_hardware_info2(void);
 #define PSP2_UART_BASE      0xE2030000

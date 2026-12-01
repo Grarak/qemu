@@ -95,6 +95,11 @@ bool psp2_is_dolce(void)
     return psp2_vte1000;
 }
 
+uint16_t psp2_product_sub_code(void)
+{
+    return psp2_vte1000 ? PSP2_VTE1000_SUB_CODE : 0;
+}
+
 static const char *psp2_model_name(void)
 {
     return psp2_vte1000 ? "VTE-1000" : psp2_pch2000 ? "PCH-2000" :
@@ -190,6 +195,7 @@ static void psp2_derive_qa_flags(void)
     /* What the handoff leaves in slot 0x509, and the DIP switches Second Loader consults. */
     console_id[4] = psp2_dtype;
     console_id[5] = psp2_dtype >> 8;
+    stw_be_p(console_id + 6, psp2_product_sub_code());
     if (psp2_dtype == 0x0101) {
         psp2_cp_dipsw(dipsw);
     }
@@ -266,12 +272,9 @@ static void psp2_build_kbl_param(uint8_t *b)
     /*
      * The product sub code (+0xa4, big-endian): ksceSblAimgrIsGenuineDolce (sysmem.skprx
      * 0x8101f2bc) answers true where its bit 0x200 is set, and SceSysStateMgr then loads
-     * psp2config_dolce. The rest of a PS TV's sub code is not known here.
+     * psp2config_dolce. On retail the SKBL takes it from key slot 0x509 instead.
      */
-    if (psp2_vte1000) {
-        b[0xa4] = 0x02;
-        b[0xa5] = 0x01;
-    }
+    stw_be_p(b + 0xa4, psp2_product_sub_code());
     /*
      * hardware_info (vitasdk SceKblParam +0xd4) is the captured PDEL value in
      * PSP2_HARDWARE_INFO. Keep this and Syscon command 0x0005 on one constant.

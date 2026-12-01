@@ -1147,7 +1147,8 @@ void psp2_maika_apply_first_loader_handoff(Psp2Maika *s,
      * secure-system version (the booted firmware's: 3.60's secure_kernel
      * answers the scheduler 0x802f under 3.65's). Slot 0x509 carries the device type as a big-endian
      * halfword at byte 4; secure_kernel classifies it before accepting a secure
-     * module. The remaining key material is deliberately not fabricated.
+     * module. Byte 6 holds the product sub code, which the SKBL copies into the PS code
+     * that ksceSblAimgrIsGenuineDolce reads. The remaining key material is deliberately not fabricated.
      */
     memcpy(&s->keyring[0x501][0], &boot_configuration,
            sizeof(boot_configuration));
@@ -1155,6 +1156,7 @@ void psp2_maika_apply_first_loader_handoff(Psp2Maika *s,
            sizeof(secure_system_version));
     s->keyring[0x509][4] = device_type >> 8;
     s->keyring[0x509][5] = device_type;
+    stw_be_p(&s->keyring[0x509][6], psp2_product_sub_code());
     /* E0062260: ARM DRAM range limit, also recorded in the hardware keyring
      * dump. kprx_auth_sm validates mailbox buffers against this size. */
     memcpy(&s->keyring[0x513][0], &dram_size, sizeof(dram_size));
