@@ -261,7 +261,10 @@ static void psp2_add_dsi(MemoryRegion *sysmem, int unit, qemu_irq irq)
  */
 #define PSP2_IFTU_WIDTH     960
 #define PSP2_IFTU_HEIGHT    544
-#define PSP2_IFTU_BYTES     (PSP2_IFTU_WIDTH * PSP2_IFTU_HEIGHT * 4)
+/* The largest output a head drives: the HDMI head's 1080 lines. */
+#define PSP2_IFTU_MAX_WIDTH  1920
+#define PSP2_IFTU_MAX_HEIGHT 1080
+#define PSP2_IFTU_BYTES     (PSP2_IFTU_MAX_WIDTH * PSP2_IFTU_MAX_HEIGHT * 4)
 
 typedef struct Psp2IftuPlane {
     MemoryRegion iomem;
@@ -309,6 +312,7 @@ typedef struct Psp2IftuRecorder {
     int64_t pending_ns;
     Psp2IftuState state;
     uint8_t *frame, *layer, *recorded;
+    unsigned recorded_width, recorded_height;
     bool have_recorded;
     char *scanout;
 } Psp2IftuRecorder;
@@ -338,34 +342,41 @@ static void psp2_iftu_latch(Psp2IftuCtl *c, Psp2IftuState *s)
 }
 
 /*
- * One plane's live bank as 960x544 RGBA. A blank plane paints black. Supported subset:
- * format 0x10 (RGBA bytes, named A8B8G8R8 in xerpi's header) and 0x20 (BGRA bytes: the
- * wiki calls 0x10 BGRX8888 and 0x20 RGBX8888, so 0x20 is taken to be 0x10 with red and
- * blue swapped; not traced), unscaled, uncropped,
- * unpadded and origin-aligned; other layouts stay black and report false rather than
- * being read with a guessed layout. Invalid or non-RAM addresses are never read as MMIO.
+ * One plane's live bank into the head's WxH RGBA output (plane +0xa4/+0xa8: 960x544 on the
+ * handheld, 720x480 on the PS TV's HDMI head at 480p). A blank plane paints black. Supported
+ * subset: format 0x10 (RGBA bytes, named A8B8G8R8 in xerpi's header) and 0x20 (BGRA bytes:
+ * the wiki calls 0x10 BGRX8888 and 0x20 RGBX8888, so 0x20 is taken to be 0x10 with red and
+ * blue swapped; not traced), no source offset (+0x24/+0x28) or padding (+0x60..+0x6c), and
+ * +0xd0/+0xd4 zero. +0xc0/+0xc4 are 16.16 source steps per output pixel (sampled nearest)
+ * and +0xc8/+0xcc the output position: the PS TV letterboxes SceShell's 960x544 into
+ * 684x456 at (18, 12) of 720x480 with steps 0x1674d/0x13168. Other layouts stay black and
+ * report false rather than being read with a guessed layout. Invalid or non-RAM addresses
+ * are never read as MMIO.
  */
-static bool psp2_iftu_plane_scanout(const uint32_t *b, uint8_t *rgba)
+static bool psp2_iftu_plane_scanout(const uint32_t *b, uint8_t *rgba, unsigned ow,
+                                    unsigned oh)
 {
     unsigned width = b[0x44 / 4], height = b[0x48 / 4];
+    uint32_t step_x = b[0xc0 / 4], step_y = b[0xc4 / 4];
+    unsigned ox = b[0xc8 / 4], oy = b[0xcc / 4], dw, dh;
     uint64_t stride = (uint64_t)width * 4 + b[0x54 / 4];
     bool supported = true, bgra = b[0x40 / 4] == 0x20;
 
-    memset(rgba, 0, PSP2_IFTU_BYTES);
+    memset(rgba, 0, (size_t)ow * oh * 4);
     if (b[0x4c / 4]) {
         return true;
     }
     if ((b[0x40 / 4] != 0x10 && !bgra) || b[0x24 / 4] || b[0x28 / 4] ||
-        b[0xc0 / 4] != 0x10000 || b[0xc4 / 4] != 0x10000 ||
-        b[0xc8 / 4] || b[0xcc / 4] || b[0x60 / 4] || b[0x64 / 4] ||
+        !step_x || !step_y || b[0xd0 / 4] || b[0xd4 / 4] || b[0x60 / 4] || b[0x64 / 4] ||
         b[0x68 / 4] || b[0x6c / 4] || !width || !height ||
-        width > 4096 || height > 4096) {
+        width > 4096 || height > 4096 || ox >= ow || oy >= oh) {
         return false;
     }
-    width = MIN(width, PSP2_IFTU_WIDTH);
-    height = MIN(height, PSP2_IFTU_HEIGHT);
-    for (unsigned y = 0; y < height; y++) {
-        hwaddr addr = (uint64_t)b[0] + y * stride;
+    dw = MIN((((uint64_t)width << 16) + step_x - 1) / step_x, ow - ox);
+    dh = MIN((((uint64_t)height << 16) + step_y - 1) / step_y, oh - oy);
+    for (unsigned y = 0; y < dh; y++) {
+        uint64_t row = MIN((uint64_t)y * step_y >> 16, height - 1);
+        hwaddr addr = (uint64_t)b[0] + row * stride;
         MemoryRegionSection sec = memory_region_find(get_system_memory(),
                                                      addr, width * 4);
 
@@ -373,12 +384,14 @@ static bool psp2_iftu_plane_scanout(const uint32_t *b, uint8_t *rgba)
             int128_get64(sec.size) >= width * 4) {
             const uint8_t *src = memory_region_get_ram_ptr(sec.mr) +
                                  sec.offset_within_region;
-            uint8_t *dst = rgba + y * PSP2_IFTU_WIDTH * 4;
+            uint8_t *dst = rgba + ((size_t)(oy + y) * ow + ox) * 4;
 
-            for (unsigned x = 0; x < width; x++) {
-                dst[x * 4] = src[x * 4 + (bgra ? 2 : 0)];
-                dst[x * 4 + 1] = src[x * 4 + 1];
-                dst[x * 4 + 2] = src[x * 4 + (bgra ? 0 : 2)];
+            for (unsigned x = 0; x < dw; x++) {
+                const uint8_t *t = src + MIN((uint64_t)x * step_x >> 16, width - 1) * 4;
+
+                dst[x * 4] = t[bgra ? 2 : 0];
+                dst[x * 4 + 1] = t[1];
+                dst[x * 4 + 2] = t[bgra ? 0 : 2];
                 dst[x * 4 + 3] = 255;
             }
         } else {
@@ -407,30 +420,46 @@ static bool psp2_iftu_plane_scanout(const uint32_t *b, uint8_t *rgba)
  * saturates, and the other modes are unknown, so those stay black and report false.
  * Presentation never advances guest time or generates completion interrupts.
  */
-static bool psp2_iftu_compose(const Psp2IftuState *s, uint8_t *rgba, uint8_t *layer)
+static bool psp2_iftu_compose(const Psp2IftuState *s, uint8_t *rgba, uint8_t *layer,
+                              unsigned *width, unsigned *height)
 {
+    unsigned ow = s->plane[0].live[0xa4 / 4], oh = s->plane[0].live[0xa8 / 4];
+    bool sized = ow && oh && ow <= PSP2_IFTU_MAX_WIDTH && oh <= PSP2_IFTU_MAX_HEIGHT;
+    size_t bytes;
     bool supported;
 
-    if (!s->dsi || !(s->ctl[0x00 / 4] & 1) || !s->oled) {
-        memset(rgba, 0, PSP2_IFTU_BYTES);
+    if (!sized) {
+        ow = PSP2_IFTU_WIDTH;
+        oh = PSP2_IFTU_HEIGHT;
+    }
+    *width = ow;
+    *height = oh;
+    bytes = (size_t)ow * oh * 4;
+    if (!sized || !s->dsi || !(s->ctl[0x00 / 4] & 1) || !s->oled) {
+        memset(rgba, 0, bytes);
         return false;
     }
-    supported = psp2_iftu_plane_scanout(s->plane[0].live, rgba);
+    supported = psp2_iftu_plane_scanout(s->plane[0].live, rgba, ow, oh);
     if (s->ctl[0x04 / 4] & 1) {
         unsigned alpha = s->plane[1].opaque ? 256 : MIN(s->plane[1].alpha, 255);
         bool blank_b = s->plane[1].live[0x4c / 4];
 
-        supported &= psp2_iftu_plane_scanout(s->plane[1].live, layer);
+        if (!blank_b && (s->plane[1].live[0xa4 / 4] != ow ||
+                         s->plane[1].live[0xa8 / 4] != oh)) {
+            memset(rgba, 0, bytes);
+            return false;
+        }
+        supported &= psp2_iftu_plane_scanout(s->plane[1].live, layer, ow, oh);
         switch (s->ctl[0x20 / 4]) {
         case 0:
             if (!blank_b) {
-                memset(rgba, 0, PSP2_IFTU_BYTES);
+                memset(rgba, 0, bytes);
                 return false;
             }
             break;
         case 2:
             if (alpha != 256) {
-                memset(rgba, 0, PSP2_IFTU_BYTES);
+                memset(rgba, 0, bytes);
                 return false;
             }
             /*
@@ -438,7 +467,7 @@ static bool psp2_iftu_compose(const Psp2IftuState *s, uint8_t *rgba, uint8_t *la
              * leaves SceDisplay's logo buffer on plane a under SceInitialSetup's plane b -
              * the sum is clamped; that the hardware saturates rather than wraps is assumed.
              */
-            for (size_t n = 0; n < PSP2_IFTU_BYTES; n += 4) {
+            for (size_t n = 0; n < bytes; n += 4) {
                 for (unsigned i = 0; i < 3; i++) {
                     rgba[n + i] = MIN(rgba[n + i] + layer[n + i], 255);
                 }
@@ -446,11 +475,11 @@ static bool psp2_iftu_compose(const Psp2IftuState *s, uint8_t *rgba, uint8_t *la
             break;
         case 4:
             if (!blank_b) {
-                memset(rgba, 0, PSP2_IFTU_BYTES);
+                memset(rgba, 0, bytes);
                 return false;
             }
             if (alpha != 256) {
-                for (size_t n = 0; n < PSP2_IFTU_BYTES; n += 4) {
+                for (size_t n = 0; n < bytes; n += 4) {
                     for (unsigned i = 0; i < 3; i++) {
                         rgba[n + i] = rgba[n + i] * alpha / 255;
                     }
@@ -458,7 +487,7 @@ static bool psp2_iftu_compose(const Psp2IftuState *s, uint8_t *rgba, uint8_t *la
             }
             break;
         default:
-            memset(rgba, 0, PSP2_IFTU_BYTES);
+            memset(rgba, 0, bytes);
             return false;
         }
     }
@@ -471,14 +500,20 @@ static bool psp2_iftu_gfx_update(void *opaque)
     DisplaySurface *surface = qemu_console_surface(c->con);
     Psp2IftuState state;
 
+    unsigned width, height;
+
     psp2_iftu_latch(c, &state);
-    psp2_iftu_compose(&state, c->frame, c->layer);
-    for (unsigned y = 0; y < PSP2_IFTU_HEIGHT; y++) {
-        const uint8_t *src = c->frame + y * PSP2_IFTU_WIDTH * 4;
+    psp2_iftu_compose(&state, c->frame, c->layer, &width, &height);
+    if (surface_width(surface) != width || surface_height(surface) != height) {
+        qemu_console_resize(c->con, width, height);
+        surface = qemu_console_surface(c->con);
+    }
+    for (unsigned y = 0; y < height; y++) {
+        const uint8_t *src = c->frame + y * width * 4;
         uint32_t *dst = (uint32_t *)(surface_data(surface) +
                                     y * surface_stride(surface));
 
-        for (unsigned x = 0; x < PSP2_IFTU_WIDTH; x++) {
+        for (unsigned x = 0; x < width; x++) {
             dst[x] = rgb_to_pixel32(src[x * 4], src[x * 4 + 1], src[x * 4 + 2]);
         }
     }
@@ -542,6 +577,7 @@ static void *psp2_iftu_record_thread(void *opaque)
         g_autofree char *summary = NULL;
         g_autofree char *meta = NULL;
         int64_t now;
+        unsigned width, height;
         bool supported;
 
         qemu_mutex_lock(&r->lock);
@@ -553,20 +589,24 @@ static void *psp2_iftu_record_thread(void *opaque)
         r->pending = false;
         qemu_mutex_unlock(&r->lock);
 
-        supported = psp2_iftu_compose(&state, r->frame, r->layer);
+        supported = psp2_iftu_compose(&state, r->frame, r->layer, &width, &height);
         summary = psp2_iftu_describe(&state, supported, false);
         meta = psp2_iftu_describe(&state, supported, true);
         if (g_strcmp0(summary, r->scanout)) {
             g_free(r->scanout);
             r->scanout = g_steal_pointer(&summary);
         }
-        if (r->have_recorded && !memcmp(r->frame, r->recorded, PSP2_IFTU_BYTES)) {
+        if (r->have_recorded && width == r->recorded_width &&
+            height == r->recorded_height &&
+            !memcmp(r->frame, r->recorded, (size_t)width * height * 4)) {
             continue;
         }
-        memcpy(r->recorded, r->frame, PSP2_IFTU_BYTES);
+        memcpy(r->recorded, r->frame, (size_t)width * height * 4);
+        r->recorded_width = width;
+        r->recorded_height = height;
         r->have_recorded = true;
-        psp2_frame_stream_write(PSP2_FRAME_DISPLAY, now, r->frame, PSP2_IFTU_WIDTH,
-                                PSP2_IFTU_HEIGHT, state.plane[0].live[0], supported, meta);
+        psp2_frame_stream_write(PSP2_FRAME_DISPLAY, now, r->frame, width, height,
+                                state.plane[0].live[0], supported, meta);
     }
     return NULL;
 }
