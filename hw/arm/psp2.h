@@ -48,7 +48,15 @@ typedef struct DriveInfo DriveInfo;
 /* USS-1001, the first PCH-2000 board; its hardware info 2 is 7 (the wiki's KBL_Param). */
 #define PSP2_PCH2000_HARDWARE_INFO 0x00805038
 #define PSP2_PCH2000_HARDWARE_INFO2 7
+/*
+ * DOL-1002, the PS TV (docs/boot/kbl-param.md): type 0x72, hardware information 2 present
+ * (byte 0 bit 5). Its hardware information 2 is not known here: 0, no Conexant codec bit.
+ */
+#define PSP2_VTE1000_HARDWARE_INFO 0x00723030
+#define PSP2_VTE1000_HARDWARE_INFO2 0
 uint32_t psp2_hardware_info(void);
+/* The PS TV: no panel, display 0 is the HDMI head (DSI1 on IFTU1). */
+bool psp2_is_dolce(void);
 /* Syscon command 6 and the KBL parameters' +0xe8: 0 on a PCH-1000 (IRS-002). */
 uint32_t psp2_hardware_info2(void);
 #define PSP2_UART_BASE      0xE2030000
@@ -340,6 +348,8 @@ void psp2_syscon_cp_wire(DeviceState *cp);
 extern const VMStateDescription vmstate_psp2_mep_cpu;
 
 bool psp2_oled_visible(void);
+/* The ADV7533 answers on the HDMI port and its transmitter is powered up. */
+bool psp2_hdmi_visible(void);
 /* DSI head @head's Pervasive gate, reset and PLL are set up for it to run. */
 bool psp2_pervasive_dsi_clocked(int head);
 bool psp2_pervasive_csi_clocked(unsigned port);

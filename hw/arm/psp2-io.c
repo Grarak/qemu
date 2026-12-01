@@ -3028,6 +3028,11 @@ static void psp2_adv_update_int(void)
     psp2_adv.int_pending = pending;
 }
 
+bool psp2_hdmi_visible(void)
+{
+    return psp2_adv.present && !(psp2_adv.map[PSP2_ADV_MAP_MAIN][0x41] & 0x40);
+}
+
 static void psp2_adv_init(void)
 {
     uint8_t *m = psp2_adv.map[PSP2_ADV_MAP_MAIN];

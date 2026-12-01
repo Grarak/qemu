@@ -75,22 +75,30 @@ static const struct { const char *name; uint16_t dtype; } psp2_kits[] = {
     { "test",    0x0001 },      /* ksceSblAimgrIsTest                        */
 };
 static uint16_t psp2_dtype = 0x0101;    /* the firmware booted is the DevKit build */
-static bool psp2_retail, psp2_pch2000;
+static bool psp2_retail, psp2_pch2000, psp2_vte1000;
 
 uint32_t psp2_hardware_info(void)
 {
-    return psp2_pch2000 ? PSP2_PCH2000_HARDWARE_INFO :
+    return psp2_vte1000 ? PSP2_VTE1000_HARDWARE_INFO :
+           psp2_pch2000 ? PSP2_PCH2000_HARDWARE_INFO :
            psp2_retail ? PSP2_PCH1000_HARDWARE_INFO : PSP2_DEVKIT_HARDWARE_INFO;
 }
 
 uint32_t psp2_hardware_info2(void)
 {
-    return psp2_pch2000 ? PSP2_PCH2000_HARDWARE_INFO2 : 0;
+    return psp2_vte1000 ? PSP2_VTE1000_HARDWARE_INFO2 :
+           psp2_pch2000 ? PSP2_PCH2000_HARDWARE_INFO2 : 0;
+}
+
+bool psp2_is_dolce(void)
+{
+    return psp2_vte1000;
 }
 
 static const char *psp2_model_name(void)
 {
-    return psp2_pch2000 ? "PCH-2000" : psp2_retail ? "PCH-1000" : "DevKit";
+    return psp2_vte1000 ? "VTE-1000" : psp2_pch2000 ? "PCH-2000" :
+           psp2_retail ? "PCH-1000" : "DevKit";
 }
 /*
  * Optional full ARM secure boot.  This names the common prefix of the four
@@ -256,6 +264,15 @@ static void psp2_build_kbl_param(uint8_t *b)
      */
     stw_le_p(b + 0xa2, psp2_dtype);        /* device type, -M psp2,kit=... */
     /*
+     * The product sub code (+0xa4, big-endian): ksceSblAimgrIsGenuineDolce (sysmem.skprx
+     * 0x8101f2bc) answers true where its bit 0x200 is set, and SceSysStateMgr then loads
+     * psp2config_dolce. The rest of a PS TV's sub code is not known here.
+     */
+    if (psp2_vte1000) {
+        b[0xa4] = 0x02;
+        b[0xa5] = 0x01;
+    }
+    /*
      * hardware_info (vitasdk SceKblParam +0xd4) is the captured PDEL value in
      * PSP2_HARDWARE_INFO. Keep this and Syscon command 0x0005 on one constant.
      */
@@ -281,10 +298,11 @@ static void psp2_build_kbl_param(uint8_t *b)
     stl_le_p(b + 0xa8, 0x1d3a5b7f);        /* __stack_chk_guard, re-exported by SceSysmem */
     stl_le_p(b + 0xc0, 0x00000010);        /* sleep factor */
     stl_le_p(b + 0xc4, 0x0000ff14);        /* wakeup factor: cold boot */
-    stl_le_p(b + 0xc8, 0x00000040);        /* USB info */
+    stl_le_p(b + 0xc8, psp2_vte1000 ? 0x60 : 0x40); /* USB info: 0x60 on a PS TV */
     stl_le_p(b + 0xcc, 0x74ffbfff);        /* controls: no button held */
     stl_le_p(b + 0xd4, psp2_hardware_info());
-    stl_le_p(b + 0xd8, 0x00000004);        /* power info: started by the power button, no charger */
+    /* power info: started by the power button, no charger; a PS TV runs on its adapter */
+    stl_le_p(b + 0xd8, psp2_vte1000 ? 0x0000000c : 0x00000004);
     stl_le_p(b + 0xe8, psp2_hardware_info2());
     stl_le_p(b + 0xfc, 0xcbac03aa);        /* magic */
 }
@@ -2108,11 +2126,38 @@ static const TypeInfo psp2_pch2000_machine_type = {
     .class_init = psp2_pch2000_class_init,
 };
 
+/*
+ * The PS TV (VTE-1000, DOL-1002): the PCH-1000's RAM, no panel, its picture on HDMI alone
+ * through DSI1, IFTU1 and the ADV7533 (a TV connected), and the Dolce identity.
+ */
+static void psp2_vte1000_instance_init(Object *obj)
+{
+    psp2_pch1000_instance_init(obj);
+    psp2_vte1000 = true;
+    psp2_hdmi_connected = true;
+}
+
+static void psp2_vte1000_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "PlayStation TV VTE-1000 (retail, HDMI)";
+    mc->default_ram_size = PSP2_RETAIL_DRAM_SIZE;
+}
+
+static const TypeInfo psp2_vte1000_machine_type = {
+    .name = MACHINE_TYPE_NAME("psp2-vte1000"),
+    .parent = MACHINE_TYPE_NAME("psp2"),
+    .instance_init = psp2_vte1000_instance_init,
+    .class_init = psp2_vte1000_class_init,
+};
+
 static void psp2_register_types(void)
 {
     type_register_static(&psp2_machine_type);
     type_register_static(&psp2_pch1000_machine_type);
     type_register_static(&psp2_pch2000_machine_type);
+    type_register_static(&psp2_vte1000_machine_type);
 }
 
 type_init(psp2_register_types)

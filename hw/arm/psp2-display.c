@@ -57,6 +57,12 @@
  * and its sequencer running (+0x51C = 1). The frame period stays fixed at 59.94 Hz.
  */
 static void psp2_iftu_vsync(int unit);
+
+/* The head QEMU shows: display 0, the panel's DSI0 and IFTU0, or a PS TV's HDMI (DSI1, IFTU1). */
+static int psp2_display_unit(void)
+{
+    return psp2_is_dolce() ? 1 : 0;
+}
 static void psp2_iftu_display_off(void);
 static bool psp2_dsi_enabled;
 
@@ -92,7 +98,7 @@ static void psp2_dsi_frame(void *opaque)
     if (!d->regs[0]) {
         return;
     }
-    if (d->unit == 0) {
+    if (d->unit == psp2_display_unit()) {
         psp2_dsi_enabled = psp2_dsi_streaming(d);
     }
     if (psp2_dsi_streaming(d)) {
@@ -130,7 +136,7 @@ static void psp2_dsi_write(void *opaque, hwaddr addr, uint64_t value, unsigned s
     switch (addr) {
     case 0x000:
         d->regs[0] = value;
-        if (d->unit == 0) {
+        if (d->unit == psp2_display_unit()) {
             psp2_dsi_enabled = value != 0 && psp2_dsi_streaming(d);
         }
         trace_psp2_dsi_control(d->unit, value, psp2_dsi_streaming(d),
@@ -139,7 +145,7 @@ static void psp2_dsi_write(void *opaque, hwaddr addr, uint64_t value, unsigned s
             timer_mod(d->frame, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + PSP2_DSI_FRAME_NS);
         } else {
             timer_del(d->frame);
-            if (d->unit == 0) {
+            if (d->unit == psp2_display_unit()) {
                 psp2_iftu_display_off();
             }
         }
@@ -202,7 +208,7 @@ static const VMStateDescription vmstate_psp2_dsi = {
 static int psp2_dsi_post_load(void *opaque, int version_id)
 {
     Psp2Dsi *d = opaque;
-    if (d->unit == 0) {
+    if (d->unit == psp2_display_unit()) {
         psp2_dsi_enabled = psp2_dsi_streaming(d);
     }
     psp2_dsi_update_irq(d);
@@ -214,7 +220,7 @@ static void psp2_dsi_reset(void *opaque)
     Psp2Dsi *d = opaque;
     memset(d->regs, 0, sizeof(d->regs));
     d->status = d->mask = 0;
-    if (d->unit == 0) {
+    if (d->unit == psp2_display_unit()) {
         psp2_dsi_enabled = false;
     }
     timer_del(d->frame);
@@ -318,7 +324,7 @@ static uint32_t *psp2_iftu_live(Psp2IftuPlane *p)
 static void psp2_iftu_latch(Psp2IftuCtl *c, Psp2IftuState *s)
 {
     s->dsi = psp2_dsi_enabled;
-    s->oled = psp2_oled_visible();
+    s->oled = psp2_is_dolce() ? psp2_hdmi_visible() : psp2_oled_visible();
     memcpy(s->ctl, c->regs, sizeof(s->ctl));
     for (unsigned i = 0; i < 2; i++) {
         Psp2IftuPlane *p = c->plane[i];
@@ -612,7 +618,7 @@ static void psp2_iftu_vsync(int unit)
         p->status |= 0x108;
         psp2_iftu_plane_update_irq(p);
     }
-    if (unit == 0) {
+    if (unit == psp2_display_unit()) {
         psp2_iftu_record(ctl, false);
     }
 }
@@ -620,8 +626,8 @@ static void psp2_iftu_vsync(int unit)
 /* The panel link stopped: no further vsyncs will sample the now-black output. */
 static void psp2_iftu_display_off(void)
 {
-    if (psp2_iftu_ctl[0]) {
-        psp2_iftu_record(psp2_iftu_ctl[0], true);
+    if (psp2_iftu_ctl[psp2_display_unit()]) {
+        psp2_iftu_record(psp2_iftu_ctl[psp2_display_unit()], true);
     }
 }
 
@@ -743,7 +749,7 @@ static void psp2_add_iftu(MemoryRegion *sysmem, int unit, hwaddr base, qemu_irq 
     memory_region_add_subregion_overlap(sysmem, base + 0x2000, &c->iomem, 1);
     psp2_iftu_ctl[unit] = c;
     qemu_register_reset(psp2_iftu_reset, c);
-    if (unit == 0) {
+    if (unit == psp2_display_unit()) {
         c->frame = g_malloc0(PSP2_IFTU_BYTES);
         c->layer = g_malloc0(PSP2_IFTU_BYTES);
         c->con = qemu_graphic_console_create(NULL, 0, &psp2_iftu_gfx_ops, c);
