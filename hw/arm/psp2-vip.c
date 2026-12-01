@@ -544,6 +544,36 @@ void psp2_vip_set_reset(DeviceState *dev, bool assert_reset)
  */
 #define VIP_IRQ_MAILBOX     1
 
+/*
+ * PSP2_VIP_TRACE=1: each mailbox event with the words the ARM reads at the units' state
+ * (block +0xC3580) and the two shared queues (+0x81400, +0x81500), for the protocol.
+ */
+void psp2_vip_trace(DeviceState *dev, const char *what, unsigned n, uint32_t value)
+{
+    static const uint32_t areas[] = { 0xC3580, 0x81400, 0x81500 };
+    static int enabled = -1;
+    Psp2VipState *s = PSP2_VIP(dev);
+    uint8_t *b;
+    unsigned a, i;
+
+    if (enabled < 0) {
+        enabled = getenv("PSP2_VIP_TRACE") != NULL;
+    }
+    if (!enabled) {
+        return;
+    }
+    b = vip_block(s);
+    qemu_log("psp2.vip %s %u = 0x%08x ns=%" PRId64 "\n", what, n, value,
+             qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    for (a = 0; b && a < ARRAY_SIZE(areas); a++) {
+        qemu_log("  +0x%05x:", areas[a]);
+        for (i = 0; i < 16; i++) {
+            qemu_log(" %08x", ldl_le_p(b + ((areas[a] + 4 * i) ^ 4)));
+        }
+        qemu_log("\n");
+    }
+}
+
 void psp2_vip_mailbox_irq(DeviceState *dev, unsigned pu, bool asserted)
 {
     Psp2VipState *s = PSP2_VIP(dev);

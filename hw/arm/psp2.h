@@ -288,6 +288,7 @@ DeviceState *psp2_add_venezia(void);
 DeviceState *psp2_add_vip(void);
 void psp2_vip_set_reset(DeviceState *dev, bool assert_reset);
 void psp2_vip_mailbox_irq(DeviceState *dev, unsigned pu, bool asserted);
+void psp2_vip_trace(DeviceState *dev, const char *what, unsigned n, uint32_t value);
 void psp2_venezia_set_reset(DeviceState *dev, bool assert_reset);
 /* The mailbox interrupt into Venezia (source 15), a level: see psp2-venezia.c. */
 void psp2_venezia_mailbox_irq(DeviceState *dev, bool asserted);

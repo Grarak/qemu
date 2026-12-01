@@ -2580,6 +2580,9 @@ static void psp2_pervasive_write(void *opaque, hwaddr addr, uint64_t value, unsi
         } else {
             p->regs[addr / 4] |= (uint32_t)value;
         }
+        if (psp2_vip_dev) {
+            psp2_vip_trace(psp2_vip_dev, current_cpu ? "reply-ack" : "reply", n, value);
+        }
         qemu_set_irq(p->vip_mailbox_irq[n], p->regs[addr / 4] != 0);
         return;
     }
@@ -2592,6 +2595,7 @@ static void psp2_pervasive_write(void *opaque, hwaddr addr, uint64_t value, unsi
             p->regs[addr / 4] &= ~(uint32_t)value;
         }
         if (psp2_vip_dev) {
+            psp2_vip_trace(psp2_vip_dev, current_cpu ? "doorbell" : "doorbell-ack", pu, value);
             psp2_vip_mailbox_irq(psp2_vip_dev, pu, p->regs[addr / 4] != 0);
         }
         return;
