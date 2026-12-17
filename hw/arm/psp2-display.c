@@ -392,7 +392,7 @@ static bool psp2_iftu_plane_scanout(const uint32_t *b, uint8_t *rgba, unsigned o
                 dst[x * 4] = t[bgra ? 2 : 0];
                 dst[x * 4 + 1] = t[1];
                 dst[x * 4 + 2] = t[bgra ? 0 : 2];
-                dst[x * 4 + 3] = 255;
+                dst[x * 4 + 3] = t[3];
             }
         } else {
             supported = false;
@@ -408,16 +408,14 @@ static bool psp2_iftu_plane_scanout(const uint32_t *b, uint8_t *rgba, unsigned o
  * Display-0 output: plane a is the background and plane b is merged into it.
  * ksceIftuSetMergeSetting sets control +0x04 bit 0 for any mode but 0x80 and writes
  * the mode to the blending control +0x20; ksceIftuSetAlpha writes +0xa0 = 1 for alpha
- * 0x100 (opaque), otherwise +0x8c = alpha.
- *
- * Mode 4 weights plane a by plane b's alpha: SceDisplay (0x81006f9c) gunzips its
- * logo onto plane a and raises the alpha from 0 to 0xff, a step of 3 per vblank, with
- * plane b blank, and the logo stays up after the ramp. Mode 2 is additive (psdevwiki
- * IFTU Registers: blending control bit 1): SceAppMgr pairs it with an opaque plane b
- * and keeps one plane blank, which adds black. SceShell's SGX surfaces are scanned out
- * on plane b over a blank plane a, and SceInitialSetup's on plane a under SceShell's
- * blanked plane b. What a live plane b adds in mode 4, how a sum of two framebuffers
- * saturates, and the other modes are unknown, so those stay black and report false.
+ * 0x100 (per-pixel framebuffer alpha), otherwise +0xa0 = 0 and +0x8c = alpha (constant
+ * plane alpha). Silicon-verified on DevKit IFTU0 & IFTU1:
+ *   +0xa0 = 1, merge = 2: premultiplied Porter-Duff: B + A * (1 - Ba)
+ *   +0xa0 = 1, merge = 0: straight/coverage alpha:   B * Ba + A * (1 - Ba)
+ *   +0xa0 = 0, merge = 2: constant opaque/over:      B (at 0xff) / B + A * (1 - ca)
+ *   +0xa0 = 0, merge = 0: constant cross-fade:       B * ca + A * (1 - ca)
+ *   +0xa0 = 0, merge = 4: additive weighted by ca:   (A + B) * ca (SceDisplay boot fade)
+ * A blank plane b outputs (0, 0, 0, A=0), so under per-pixel alpha plane a passes through.
  * Presentation never advances guest time or generates completion interrupts.
  */
 static bool psp2_iftu_compose(const Psp2IftuState *s, uint8_t *rgba, uint8_t *layer,
@@ -441,7 +439,8 @@ static bool psp2_iftu_compose(const Psp2IftuState *s, uint8_t *rgba, uint8_t *la
     }
     supported = psp2_iftu_plane_scanout(s->plane[0].live, rgba, ow, oh);
     if (s->ctl[0x04 / 4] & 1) {
-        unsigned alpha = s->plane[1].opaque ? 256 : MIN(s->plane[1].alpha, 255);
+        bool per_pixel = s->plane[1].opaque != 0;
+        unsigned ca = MIN(s->plane[1].alpha, 255u);
         bool blank_b = s->plane[1].live[0x4c / 4];
 
         if (!blank_b && (s->plane[1].live[0xa4 / 4] != ow ||
@@ -452,36 +451,33 @@ static bool psp2_iftu_compose(const Psp2IftuState *s, uint8_t *rgba, uint8_t *la
         supported &= psp2_iftu_plane_scanout(s->plane[1].live, layer, ow, oh);
         switch (s->ctl[0x20 / 4]) {
         case 0:
-            if (!blank_b) {
-                memset(rgba, 0, bytes);
-                return false;
+            for (size_t n = 0; n < bytes; n += 4) {
+                unsigned a = per_pixel ? layer[n + 3] : ca;
+                for (unsigned i = 0; i < 3; i++) {
+                    rgba[n + i] = (layer[n + i] * a + rgba[n + i] * (255 - a)) / 255;
+                }
             }
             break;
         case 2:
-            if (alpha != 256) {
-                memset(rgba, 0, bytes);
-                return false;
-            }
-            /*
-             * With one plane blank the sum cannot overflow. With both live - a first boot
-             * leaves SceDisplay's logo buffer on plane a under SceInitialSetup's plane b -
-             * the sum is clamped; that the hardware saturates rather than wraps is assumed.
-             */
             for (size_t n = 0; n < bytes; n += 4) {
+                unsigned a = per_pixel ? layer[n + 3] : ca;
                 for (unsigned i = 0; i < 3; i++) {
-                    rgba[n + i] = MIN(rgba[n + i] + layer[n + i], 255);
+                    unsigned b_c = per_pixel ? layer[n + i] : (layer[n + i] * a / 255);
+                    rgba[n + i] = MIN(b_c + rgba[n + i] * (255 - a) / 255, 255u);
                 }
             }
             break;
         case 4:
-            if (!blank_b) {
-                memset(rgba, 0, bytes);
-                return false;
-            }
-            if (alpha != 256) {
+            if (per_pixel) {
                 for (size_t n = 0; n < bytes; n += 4) {
                     for (unsigned i = 0; i < 3; i++) {
-                        rgba[n + i] = rgba[n + i] * alpha / 255;
+                        rgba[n + i] = MIN(rgba[n + i] + layer[n + i], 255u);
+                    }
+                }
+            } else {
+                for (size_t n = 0; n < bytes; n += 4) {
+                    for (unsigned i = 0; i < 3; i++) {
+                        rgba[n + i] = MIN((rgba[n + i] + layer[n + i]) * ca / 255, 255u);
                     }
                 }
             }
